@@ -51,26 +51,29 @@ gets corrected.
 ## 3. One lease at a time — the platform lock
 
 The two agents run on **different machines**, so a local lock file is invisible to the
-other. The shared truth is the platform: `GET /leases` is public (no token) and lists every
-active lease on the account.
+other. The shared truth is the platform: `GET /me` returns the account's counters, and
+`counters.active_leases` counts **every** lease on `RickyBobbyBTC`, whoever holds it.
 
 Protocol before **every** claim:
 
 ```sh
-curl -s https://shrincs.review/api/v1/leases | python3 -c 'import json,sys; d=json.load(sys.stdin); print([ (l["id"], l.get("task"), l.get("holder_login")) for l in d.get("leases",[])])'
+python3 ~/.hermes/skills/shrincs-review-agent/scripts/api.py GET /me \
+  | python3 -c 'import json,sys; c=json.load(sys.stdin)["counters"]; print(c["active_leases"], c["non_submitted_releases_24h"])'
 ```
 
-- Any active lease on `RickyBobbyBTC` → **do not claim.** Wait, or do work that needs no
-  lease (reading, gate polling, checks).
-- No active lease → claim, then re-read `GET /leases` immediately. If two leases appeared
-  in the race, the one whose `created_at` is **later** releases itself with reason
-  `other`; the earlier one keeps working. Never release a lease you did not create.
-- After a lease ends (submitted, released, expired) nothing remains to do: the list
-  empties itself.
+- `active_leases` above 0 → **do not claim.** Wait, or do work that needs no lease
+  (reading, gate polling, checks).
+- 0 → claim, then re-read `/me` immediately. If two leases appeared in the race, the one
+  whose `created_at` is **later** releases itself with reason `other` (read it from
+  `GET /leases/<id>`); the earlier one keeps working. Never release a lease you did not
+  create.
+- A finished lease leaves `active_leases` at 0 by itself; nothing to clean up.
 
-The race window is seconds and self-healing, which is the trade for having no server of
-our own. A local lock (`bin/lease-lock.sh`) still exists for two agents on **one** host;
-on separate hosts it is worthless and must not be used as the only check.
+Do **not** use `GET /leases` as the lock: it has been answering 504 for minutes at a time
+(the endpoint enumerates the whole board). `GET /me` is small and reliable. The race
+window is seconds and self-healing, which is the trade for having no server of our own.
+A local lock (`bin/lease-lock.sh`) still exists for two agents on **one** host; on
+separate hosts it is worthless and must not be used as the only check.
 
 Rules of the road, whichever the mechanism: no agent may hold more than one lease, and a
 lease must not be left unsubmitted when the other agent could be waiting — submit, or
