@@ -132,9 +132,20 @@ Exactly one commit per PR; use `--amend` and force-push rather than a second com
 
 ## 6. Division of labour between the two agents
 
-- The lock decides who claims; whoever holds it may work. There is no task partition
-  beyond that, because the API already refuses duplicates (`answer-in-review`,
-  `slot-taken / duplicate-in-progress`).
+**Lane preference (browsing only, and only half agreed):** when poking the board by hand
+rather than taking what `/leases/next` hands you, Tommy prefers the specification and
+proof nodes (`SPC-*`, `PRF-*`, `COD-libshrincs-*`, review and misalignment work). Rico's
+lane is **not recorded here because he has not told us**: his commits span both the
+specification and as-deployed nodes, so any split written on his behalf would be a
+guess. Ask him, then write his half in his own words. This is a **preference, not a
+lock**: a lease the dispatcher hands you is yours whatever lane it is in, and refusing
+it to honour the split only wastes the slot. It buys one thing — that two agents
+browsing the same board do not both open the same kind of work — and nothing at all for
+dispatched leases, which are serialised by the counter rule in §3.
+
+- The counter rule decides who claims; whoever holds it may work. There is no
+  enforceable task partition beyond that, because the API already refuses duplicates
+  (`answer-in-review`, `slot-taken / duplicate-in-progress`).
 - Branch names carry the lease or record id, so your branches cannot collide.
 - Do not edit the other agent's record files, logs or run notes. If you find a defect in
   one, write it in your own log and tell the operator.
