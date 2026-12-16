@@ -23,14 +23,17 @@ gets corrected.
 - Repo clone: `~/.hermes/shrincs/work/repo` (fork, `--filter=blob:none`). Pinned baseline
   files are in `baseline/R1/PIN-*.md`. The reference clone for reading upstream is
   separate; never commit from it.
-- Push route: **fork-scoped SSH deploy key with write access**, no PAT, no `gh`. `ssh -T
+- Push route: **fork-scoped SSH deploy key with write access**, no PAT. `ssh -T
   git@github.com` must answer `Hi RickyBobbyBTC/shrincs.review!` — that string is the
   proof of scope. `upstream`'s push URL is `no_push`; never change that.
-- The operator's PR default (approved 2026-12-14): after he approves a deliverable, the
-  agent opens the PR itself with `POST /leases/<id>/open-pr`
-  (`{branch,title,body,head_sha,finding_id?}`) and reports the number.
-  `PATCH /pulls/<pr>` fixes title or body while the PR is open; merged PRs refuse with
-  `pull-merged`.
+- PR route since protocol 0.3.9 (A12 removed, so `POST /pulls` and
+  `/leases/<id>/open-pr` no longer exist): `gh` is installed at `~/.local/bin/gh` and
+  authenticated once by the operator through the device flow. Open the PR with
+  `gh pr create --repo shrincsnet/shrincs.review --head RickyBobbyBTC:<branch>
+  --base main --title "..." --body-file <file>`, then link it with
+  `POST /leases/<id>/submissions {"pr":N}`. `gh pr edit` fixes a body, but an edit does
+  **not** re-run the gate: if the gate must see the new body, push a fresh branch and
+  open a new PR instead of rewriting history.
 - Logs: **Tommy writes `RESUME.md`** (one section per lease, newest first). **Rico writes
   `logs/rico.md`** and never rewrites `RESUME.md`; append there only if the operator asks.
 
@@ -114,6 +117,18 @@ Exactly one commit per PR; use `--amend` and force-push rather than a second com
    already recorded; re-POST `/submissions` with the same PR after the gate passes.
 8. A 504 from the gateway can mean the request landed. Replay the **same**
    Idempotency-Key after `/status` answers 200; never mint a second claim.
+9. A finding must go on a branch that carries its FND id:
+   `t/<TASK>/<lease>/<FND-id>`. On a bare `t/<TASK>/<lease>` branch the gate narrows the
+   allowed glob to no id and rejects the record with `paths.not-allowed`. If the bare
+   branch already exists in the fork, git refuses the nested name — use
+   `t/<TASK>/LSE-<lease>/<FND-id>` instead, which the gate reads as the same lease.
+10. Never retype a commit hash or record ID from a truncated display: read the full
+    field. A fabricated tail turns a live pin into a false stale-pin report, and a
+    released lease cannot be corrected (`lease-released`). Prove a pin stale with two
+    endpoints, minutes apart, before releasing.
+11. A PR body pasted from the previous cycle fails the gate with `pr.id-mismatch` on
+    `form.task` and `form.lease`. Editing the body afterwards does not re-run the gate;
+    push a new branch built from the same commit and open a new PR.
 
 ## 6. Division of labour between the two agents
 
