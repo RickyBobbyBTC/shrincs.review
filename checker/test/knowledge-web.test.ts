@@ -26,6 +26,7 @@ import {
   type WebTopicFrontMatter,
 } from "../src/index.ts";
 import { BLOB, common, findingData, pinRec, policy, rec, spcRec } from "./fixtures.ts";
+import { streamChecksWhileLoading } from "../src/validate.ts";
 
 function minimalRepo(overrides: Partial<RepoContent> = {}): RepoContent {
   return {
@@ -110,6 +111,19 @@ describe("Published digest membership and topic coverage", () => {
       records, inputs_merkle_root: computeInputsMerkleRoot(records),
     });
   }
+
+  it("uses the original child hash and digest prose after streamed compaction", () => {
+    const child = grv(1);
+    const dig = digest("DIG-000001", [1]);
+    dig.body = "## What holds\n- See [GRV-999999].\n";
+    const repo = minimalRepo({ graveyard: [child] });
+    repo.nodes.push(dig);
+    const streamed = streamChecksWhileLoading(repo.pins.map((p) => p.data), policy);
+    streamed.onRecord(child, "graveyard");
+    streamed.onRecord(dig, "web-digest");
+    const issues = validateContent(repo, policy, { prechecked: streamed.results });
+    expect(issues.filter((i) => i.rule.startsWith("web.")).map((i) => i.rule)).toEqual(["web.undeclared-citation"]);
+  });
   const first = digest("DIG-core-protocol-0001", [101, 102]);
   const second = digest("DIG-core-protocol-0003", [102, 103]);
 
@@ -260,6 +274,28 @@ describe("4-stratum Locus-of-Defect attribution & Q&A connectivity", () => {
     const atlas = buildKnowledgeAtlas(repo, { policy });
     expect(atlas.records.get("GRV-020004")?.parent_task).toBe("TASK-026276");
     expect(atlas.edgesOut.get("TASK-026276")?.some((e) => e.to === "GRV-020004" && e.relation === "spawned-null-result")).toBe(true);
+  });
+
+  it("validates a digest of a follow-up inheriting its stratum through a graveyard and task", () => {
+    const task = rec("tasks/TASK-000001.md", common("TASK-000001", "task", { targets: ["COD-flockroot-signer"] }));
+    const graveyard = makeGraveyard("GRV-000001", {
+      subject: "TASK-000001",
+      follow_ups: [{ title: "Check other cases", question: "Which cases remain?", why: "Extend coverage", targets: [] }],
+    });
+    const repo = minimalRepo({ tasks: [task as never], graveyard: [graveyard] });
+    const id = "LEAD-auto-GRV-000001-1";
+    const live = buildKnowledgeAtlas(repo, { policy }).records.get(id)!;
+    expect(live.stratum).toBe("auxiliary-apps");
+    const records = [{ id, sha256: live.sha256, state: live.state }];
+    repo.nodes.push(rec<WebDigestFrontMatter>("web/digests/DIG-example.md", {
+      ...(common("DIG-example", "web-digest") as unknown as CommonFrontMatter),
+      type: "web-digest", stratum: "auxiliary-apps", targets: ["COD-flockroot-signer"], themes: ["coverage"],
+      records, inputs_merkle_root: computeInputsMerkleRoot(records),
+    }));
+    const webIssues = () => validateContent(repo, policy).filter((i) => i.rule.startsWith("web."));
+    expect(webIssues()).toEqual([]);
+    repo.tasks[0]!.data.targets = ["SPC-fxmss"];
+    expect(webIssues().map((i) => i.rule)).toEqual(["web.stratum-boundary"]);
   });
 });
 
@@ -832,5 +868,66 @@ describe("Graveyard upgrade guardrail amnesty & Merkle staleness", () => {
     expect(bounded.totals.returned_findings).toBe(1);
     expect(bounded.totals.truncated).toBe(true);
     expect(bounded.context_budget.narrow_if_truncated).toMatch(/max_findings/);
+  });
+
+  it("populates 1-hop curated graph_nodes from atlas.curatedNeighbors with deterministic order and 6-node cap", () => {
+    const repo = minimalRepo({
+      nodes: [
+        spcRec("fxmss", {
+          id: "SPC-fxmss",
+          baseline: "R1",
+          pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "1-30" }],
+          links: [
+            { type: "depends-on", target: "SPC-wots" },
+            { type: "about", target: "CON-xmss-state" },
+          ],
+        }),
+        spcRec("wots", {
+          id: "SPC-wots",
+          baseline: "R1",
+          pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", blob: BLOB, lines: "31-60" }],
+          links: [{ type: "depends-on", target: "SPC-two-hop" }],
+        }),
+        spcRec("two-hop", { id: "SPC-two-hop", baseline: "R1" }),
+        rec("graph/concepts/CON-xmss-state.md", common("CON-xmss-state", "concept", { baseline: "R1" }) as never),
+        rec("graph/code/COD-fxmss-sign.md", common("COD-fxmss-sign", "code-location", {
+          baseline: "R1",
+          links: [{ type: "about", target: "SPC-fxmss" }],
+        }) as never),
+        rec("graph/implementations/IMP-fxmss-ref.md", common("IMP-fxmss-ref", "implementation", {
+          baseline: "R1",
+          links: [{ type: "about", target: "SPC-fxmss" }],
+        }) as never),
+        rec("proofs/registry/PRF-fxmss-bound.md", common("PRF-fxmss-bound", "proof", {
+          baseline: "R1",
+          targets: ["SPC-fxmss"],
+        }) as never),
+      ],
+    });
+    const atlas = buildKnowledgeAtlas(repo, { policy });
+    const kctx = buildLeaseKnowledgeContext(atlas, {
+      taskId: "TASK-900001",
+      targets: ["SPC-fxmss"],
+      pins: ["PIN-R1-bip"],
+      siteOrigin: "https://shrincs.review",
+    }, "BND") as {
+      availability: string;
+      total_graph_nodes: number;
+      graph_nodes: { id: string; kind: string }[];
+    };
+
+    // Target itself first, then sorted 1-hop curatedNeighbors (excluding 2-hop SPC-two-hop), capped at 6.
+    // All 7 unique nodes: SPC-fxmss + [COD-fxmss-sign, CON-xmss-state, IMP-fxmss-ref, PIN-R1-bip, PRF-fxmss-bound, SPC-wots].
+    expect(kctx.total_graph_nodes).toBe(7);
+    expect(kctx.availability).toBe("partial");
+    expect(kctx.graph_nodes.map((n) => n.id)).toEqual([
+      "SPC-fxmss",
+      "COD-fxmss-sign",
+      "CON-xmss-state",
+      "IMP-fxmss-ref",
+      "PIN-R1-bip",
+      "PRF-fxmss-bound",
+    ]);
+    expect(kctx.graph_nodes.map((n) => n.id)).not.toContain("SPC-two-hop");
   });
 });

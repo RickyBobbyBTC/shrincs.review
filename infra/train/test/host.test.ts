@@ -1,5 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Cause from "effect/Cause";
@@ -15,24 +15,32 @@ import * as References from "effect/References";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { AwsConditionalCheckFailed, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
-import { checkRequest } from "../src/checker-main.ts";
+import { AwsConditionalCheckFailed, AwsFunctionError, AwsRequestError, timeoutFor, TrainAws } from "../src/aws.ts";
+import { checkRequest, MAX_CHECKER_REQUEST_BYTES, serve } from "../src/checker-main.ts";
 import { TrainDynamoState } from "../src/dynamo-state.ts";
 import {
   askChecker,
   CheckerSocketError,
   daemonExitLine,
   drainEvents,
+  HOLD_RECHECK_MS,
+  holdBackoffMs,
   hygieneVerdictLayer,
   LOCK_RENEW_EVERY,
   LockLost,
+  MAX_CHECKER_RESPONSE_BYTES,
   MAX_RECEIVES,
   MAX_STALE_RECEIVES,
   prsFromEvents,
+  pruneStatusBook,
   readHostConfig,
   STALE_MARGIN_MS,
+  syncStatusBookVerdicts,
+  VERDICT_CONCURRENCY,
   withLockHeartbeat,
+  writeContextFileAtomic,
 } from "../src/host.ts";
+import { StatusBook } from "../src/publish.ts";
 import { CAUSE_SUMMARY_MAX, causeSummary, flatJsonLogger } from "../src/log.ts";
 import { GitHubGraphQLError } from "../src/github.ts";
 import { Train, TrainStateError, VerdictProvider } from "../src/train.ts";
@@ -76,6 +84,14 @@ describe("host helpers (ADR 5098)", () => {
     expect(upperBool.ignoreHoldInDryRun).toBe(true);
   });
 
+  it("backs off GitHub rechecks while held, ignoring dry-run-only holds", () => {
+    expect(holdBackoffMs("github-queue-has-3-entries")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("github-queue-entry-waiting-25-min")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("graphql-budget-low-2000")).toBe(HOLD_RECHECK_MS);
+    expect(holdBackoffMs("github-queue-has-2-entries (ignored: dry-run)")).toBe(0);
+    expect(holdBackoffMs(undefined)).toBe(0);
+  });
+
   it("gives Lambda invokes and SQS long polls their own timeouts", () => {
     expect(timeoutFor("https://lambda.us-east-1.amazonaws.com/2015-03-31/functions/h/invocations")).toBe(330_000);
     expect(timeoutFor("https://sqs.us-east-1.amazonaws.com/")).toBe(40_000);
@@ -84,9 +100,23 @@ describe("host helpers (ADR 5098)", () => {
 
   it("takes PR numbers from train events, ignoring junk and tolerating null fields", () => {
     expect(prsFromEvents([JSON.stringify({ pr: { number: 5 }, check: null }), JSON.stringify({ check: { pull_requests: [7, "x", -1] } }), "not json", JSON.stringify({ push: {} })]).sort()).toEqual([5, 7]);
-    // Reviews, and checks on fork PRs (no PR numbers) by head SHA.
+    // Reviews, checks on fork PRs by head SHA, and fork-PR check external_id (`pr:<n>`) even before head is known.
     const byHead = (sha: string) => (sha === "a".repeat(40) ? 11 : undefined);
-    expect(prsFromEvents([JSON.stringify({ review: { pr: 9 } }), JSON.stringify({ check: { pull_requests: [], head_sha: "a".repeat(40) } }), JSON.stringify({ check: { head_sha: "b".repeat(40) } })], byHead).sort((a, b) => a - b)).toEqual([9, 11]);
+    expect(
+      prsFromEvents(
+        [
+          JSON.stringify({ review: { pr: 9 } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "a".repeat(40) } }),
+          JSON.stringify({ check: { head_sha: "b".repeat(40) } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "c".repeat(40), external_id: "pr:99780" } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "d".repeat(40), external_id: "merge-group" } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "e".repeat(40), external_id: "pr:0" } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "f".repeat(40), external_id: "pr:-7" } }),
+          JSON.stringify({ check: { pull_requests: [], head_sha: "0".repeat(40), external_id: "pr:abc" } }),
+        ],
+        byHead,
+      ).sort((a, b) => a - b),
+    ).toEqual([9, 11, 99780]);
   });
 
   it("the lock is a conditional put: free, expired, or already ours", async () => {
@@ -252,21 +282,75 @@ describe("host helpers (ADR 5098)", () => {
     });
   });
 
-  it("checker accepts only WORK_DIR/batch-<sha12> trees and its own context file", () => {
+  it("checker accepts only WORK_DIR/batch-<sha12> real directories and CONTEXT_DIR/implementer-context.json (SEC-03)", () => {
     const work = join(dir, "work");
+    const contextDir = join(dir, "context");
     mkdirSync(join(work, "batch-0123456789ab"), { recursive: true });
-    const ok = checkRequest(JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(work, "implementer-context.json") }), work);
+    mkdirSync(contextDir, { recursive: true });
+    mkdirSync(join(work, "batch-current"), { recursive: true });
+    const ok = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(contextDir, "implementer-context.json") }),
+      work,
+      contextDir,
+    );
+    const okCurrent = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-current"), context: join(contextDir, "implementer-context.json") }),
+      work,
+      contextDir,
+    );
+    expect(Result.isSuccess(okCurrent)).toBe(true);
     expect(Result.isSuccess(ok)).toBe(true);
     if (Result.isSuccess(ok)) {
-      expect(ok.success).toMatchObject({ context: join(work, "implementer-context.json") });
+      expect(ok.success).toMatchObject({ context: join(contextDir, "implementer-context.json") });
     }
-    for (const bad of [{ tree: "/etc" }, { tree: join(work, "../work/batch-0123456789ab/..") }, { tree: join(work, "batch-x") }, { tree: join(work, "batch-0123456789ab"), context: "/etc/shadow" }]) {
-      const res = checkRequest(JSON.stringify(bad), work);
+    // Default contextDir resolves to sibling `../context`.
+    const okDefault = checkRequest(
+      JSON.stringify({ tree: join(work, "batch-0123456789ab"), context: join(contextDir, "implementer-context.json") }),
+      work,
+    );
+    expect(Result.isSuccess(okDefault)).toBe(true);
+
+    // Symlink at WORK_DIR/batch-<sha12> is rejected.
+    const symlinkTarget = join(dir, "real-target");
+    mkdirSync(symlinkTarget, { recursive: true });
+    symlinkSync(symlinkTarget, join(work, "batch-fedcba987654"));
+    const symRes = checkRequest(JSON.stringify({ tree: join(work, "batch-fedcba987654"), context: null }), work, contextDir);
+    expect(Result.isFailure(symRes)).toBe(true);
+
+    for (const bad of [
+      { tree: "/etc" },
+      { tree: join(work, "../work/batch-0123456789ab/..") },
+      { tree: join(work, "batch-x") },
+      { tree: join(work, "batch-0123456789ab"), context: "/etc/shadow" },
+      // Context in WORK_DIR is no longer accepted: must live in read-only CONTEXT_DIR.
+      { tree: join(work, "batch-0123456789ab"), context: join(work, "implementer-context.json") },
+    ]) {
+      const res = checkRequest(JSON.stringify(bad), work, contextDir);
       expect(Result.isFailure(res), JSON.stringify(bad)).toBe(true);
     }
   });
 
-  it("talks to the checker over a Unix socket, one JSON line each way, and fails fast on EOF or error JSON", async () => {
+  it("writeContextFileAtomic stages in 0700 stagingDir, sets 0640, and replaces symlinks without following them (SEC-03)", () => {
+    const staging = join(dir, "ctx-staging");
+    const contextDir = join(dir, "ctx-ro");
+    const contextFile = join(contextDir, "implementer-context.json");
+    const victim = join(dir, "victim.txt");
+    mkdirSync(contextDir, { recursive: true });
+    writeFileSync(victim, "ORIGINAL", { mode: 0o600 });
+    symlinkSync(victim, contextFile);
+
+    writeContextFileAtomic(staging, contextFile, "{\"ok\":true}");
+
+    expect(lstatSync(contextFile).isSymbolicLink()).toBe(false);
+    expect(readFileSync(contextFile, "utf8")).toBe("{\"ok\":true}");
+    expect(statSync(contextFile).mode & 0o777).toBe(0o640);
+    expect(statSync(staging).mode & 0o777).toBe(0o700);
+    // Victim was neither clobbered nor chmodded.
+    expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+    expect(statSync(victim).mode & 0o777).toBe(0o600);
+  });
+
+  it("talks to the checker over a Unix socket, caps response/request buffers, and fails fast on EOF, error JSON, or overflow", async () => {
     const sock = join(dir, "c.sock");
     const server = createServer((c) => c.on("data", () => c.end(JSON.stringify({ ok: true, steps: [{ name: "validate", ok: true, code: 0, ms: 1, tail: "" }] }) + "\n")));
     await new Promise<void>((r) => server.listen(sock, r));
@@ -288,6 +372,68 @@ describe("host helpers (ADR 5098)", () => {
     expect(Exit.isFailure(errExit)).toBe(true);
     if (Exit.isFailure(errExit)) expect(String(errExit.cause)).toMatch(/busy/);
     errServer.close();
+
+    // Response exceeding MAX_CHECKER_RESPONSE_BYTES destroys the socket and fails.
+    const bigSock = join(dir, "big.sock");
+    const bigServer = createServer((c) => {
+      c.on("error", () => {});
+      c.on("data", () => {
+        c.write("x".repeat(MAX_CHECKER_RESPONSE_BYTES + 1024));
+      });
+    });
+    await new Promise<void>((r) => bigServer.listen(bigSock, r));
+    const bigExit = await Effect.runPromiseExit(askChecker(bigSock, { tree: "t", context: null }, 5_000));
+    expect(Exit.isFailure(bigExit)).toBe(true);
+    if (Exit.isFailure(bigExit)) expect(String(bigExit.cause)).toMatch(/exceeded maximum size/);
+    bigServer.close();
+
+    // Checker server destroys client socket when request exceeds MAX_CHECKER_REQUEST_BYTES (64 KiB).
+    const srvSock = join(dir, "srv-cap.sock");
+    const work = join(dir, "work-cap");
+    mkdirSync(work, { recursive: true });
+    const srv = serve(srvSock, work, {});
+    await new Promise<void>((r) => srv.once("listening", r));
+    const closed = await new Promise<boolean>((resolveClose) => {
+      const client = createConnection(srvSock);
+      let gotData = false;
+      client.on("data", () => {
+        gotData = true;
+      });
+      client.on("error", () => {});
+      client.on("close", () => resolveClose(!gotData));
+      client.on("connect", () => {
+        client.write("a".repeat(MAX_CHECKER_REQUEST_BYTES + 1024));
+      });
+    });
+    expect(closed).toBe(true);
+    srv.close();
+  });
+
+  it("train-host install.sh, systemd unit, and train.nft enforce SEC-03 and SEC-04 isolation invariants", () => {
+    const trainHost = join(import.meta.dirname, "../../train-host");
+    const installSh = readFileSync(join(trainHost, "install.sh"), "utf8");
+    const checkerUnit = readFileSync(join(trainHost, "systemd/shrincs-train-checker.service"), "utf8");
+    const nft = readFileSync(join(trainHost, "train.nft"), "utf8");
+
+    // SEC-03: private 0700 staging, 0750 work (not 2770), 0750 read-only context.
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$TRAIN_USER" -m 0700 "\$DATA_DIR\/staging"/);
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$WORK_GROUP" -m 0750 "\$DATA_DIR\/work"/);
+    expect(installSh).toMatch(/install -d -o "\$TRAIN_USER" -g "\$WORK_GROUP" -m 0750 "\$DATA_DIR\/context"/);
+    expect(installSh).not.toMatch(/2770 "\$DATA_DIR\/work"/);
+
+    // SEC-03 + SEC-04 in checker systemd unit.
+    expect(checkerUnit).toMatch(/^PrivateNetwork=yes$/m);
+    expect(checkerUnit).toMatch(/^Environment=CONTEXT_DIR=\/var\/lib\/shrincs-train\/context$/m);
+    expect(checkerUnit).toMatch(/^Environment=SHRINCS_VITEST_CACHE_DIR=\/var\/lib\/shrincs-validate\/vitest-cache$/m);
+    expect(checkerUnit).toMatch(/^Environment=VITEST_FS_MODULE_CACHE_PATH=\/var\/lib\/shrincs-validate\/vitest-cache\/fs-module-cache$/m);
+    expect(checkerUnit).toMatch(/^ReadOnlyPaths=[^\n]*\/var\/lib\/shrincs-train\/work\b/m);
+    expect(checkerUnit).toMatch(/^ReadOnlyPaths=[^\n]*\/var\/lib\/shrincs-train\/context\b/m);
+    expect(checkerUnit).toMatch(/^InaccessiblePaths=[^\n]*\/var\/lib\/shrincs-train\/staging/m);
+    expect(checkerUnit).not.toMatch(/^ReadWritePaths=[^\n]*\/var\/lib\/shrincs-train\/(staging|context|work)/m);
+
+    // SEC-04: nftables rejects ALL IP traffic (including loopback) for shrincs-validate; IPC uses AF_UNIX.
+    expect(nft).toMatch(/meta skuid "shrincs-validate" counter reject/);
+    expect(nft).not.toMatch(/oifname != "lo"/);
   });
 
   describe("draining the events queue", () => {
@@ -308,6 +454,7 @@ describe("host helpers (ADR 5098)", () => {
       readonly receive: (call: number) => Effect.Effect<readonly ReturnType<typeof msg>[]>;
       readonly refreshFails?: boolean;
       readonly scannedFromMs?: number;
+      readonly ackOnly?: boolean;
     }) => {
       const waits: number[] = [];
       const deletes: string[][] = [];
@@ -334,7 +481,7 @@ describe("host helpers (ADR 5098)", () => {
         numberForHead: () => Effect.succeed(Option.none()),
       } as unknown as Train.Interface);
       const exit = Effect.runPromiseExit(
-        drainEvents("q", 20, opts.scannedFromMs ?? 0).pipe(
+        drainEvents("q", 20, opts.scannedFromMs ?? 0, opts.ackOnly ? { ackOnly: true } : {}).pipe(
           Effect.provide(Layer.mergeAll(aws, train, TestClock.layer(), Logger.layer([capture]))),
         ),
       );
@@ -349,6 +496,15 @@ describe("host helpers (ADR 5098)", () => {
       expect(r.deletes).toEqual([["rh-old0", "rh-old1", "rh-old2"], ["rh-new0", "rh-new1", "rh-unstamped"]]);
       expect(r.order).toEqual(["delete", "refresh", "delete"]);
       expect(r.logs).toEqual([{ received: 6, stale: 3, fresh: 3, prs: 3, deleted: 6 }]);
+    });
+
+    it("coalesces and acknowledges fresh wake-ups without refreshing PRs during a hold cooldown", async () => {
+      const batches = [[...batch("old", [1], OLD), ...batch("new", [4, 5], NEW)]];
+      const r = await run({ receive: (i) => Effect.succeed(batches[i] ?? []), scannedFromMs: SCAN, ackOnly: true });
+      expect(Exit.isSuccess(r.exit)).toBe(true);
+      expect(r.refreshes).toEqual([]);
+      expect(r.deletes.flat().sort()).toEqual(["rh-new0", "rh-new1", "rh-old0"]);
+      expect(r.logs).toEqual([{ received: 3, stale: 1, fresh: 2, prs: 0, deleted: 3, coalesced: true }]);
     });
 
     it("keeps receiving past MAX_RECEIVES while every batch is full and stale, up to MAX_STALE_RECEIVES", async () => {
@@ -408,6 +564,144 @@ describe("host helpers (ADR 5098)", () => {
       const r = await run({ receive: (i) => Effect.succeed(i === 0 ? batch("a", [1, 2]) : []), refreshFails: true });
       expect(Exit.isFailure(r.exit)).toBe(true);
       expect(r.deletes).toEqual([]);
+    });
+  });
+
+  it("hygieneVerdictLayer deduplicates repeated (number, head_sha) entries before invoking hygiene", async () => {
+    const sent: number[][] = [];
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.sync(() => {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          sent.push(nums);
+          return { verdicts: nums.map((n) => ({ number: n, conclusion: "success", reasons: ["ok"] })) } as never;
+        }),
+    });
+    const sha = "a".repeat(40);
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        return yield* provider.evaluate(
+          [
+            { number: 1, head_sha: sha },
+            { number: 2, head_sha: sha },
+            { number: 1, head_sha: sha },
+          ],
+          "train-dedup",
+        );
+      }).pipe(Effect.provide(hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer)))),
+    );
+    expect(sent).toEqual([[1, 2]]);
+    expect(v.size).toBe(2);
+  });
+
+  it("hygieneVerdictLayer bounds parallel Lambda invocations to VERDICT_CONCURRENCY and retries transient FunctionError", async () => {
+    let active = 0;
+    let peak = 0;
+    const attempts = new Map<number, number>();
+    const awsLayer = TrainAws.testLayer({
+      invoke: (_fn, payload) =>
+        Effect.gen(function* () {
+          const req = payload as { train: { prs: { number: number }[] } };
+          const nums = req.train.prs.map((p) => p.number);
+          const first = nums[0]!;
+          active++;
+          peak = Math.max(peak, active);
+          try {
+            yield* Effect.sleep(Duration.millis(10));
+            const n = (attempts.get(first) ?? 0) + 1;
+            attempts.set(first, n);
+            if (first === 1 && n === 1) {
+              return yield* new AwsFunctionError({ functionName: "h", errorType: "Unhandled" });
+            }
+            return { verdicts: nums.map((num) => ({ number: num, conclusion: "success", reasons: ["ok"] })) } as never;
+          } finally {
+            active--;
+          }
+        }),
+    });
+
+    const prs = Array.from({ length: 250 }, (_, i) => ({ number: i + 1, head_sha: "a".repeat(40) }));
+    const v = await Effect.runPromise(
+      Effect.gen(function* () {
+        const provider = yield* VerdictProvider;
+        const fiber = yield* Effect.forkChild(provider.evaluate(prs, "train-bounded"));
+        for (let i = 0; i < 40; i++) {
+          yield* TestClock.adjust(Duration.millis(200));
+        }
+        return yield* Fiber.join(fiber);
+      }).pipe(Effect.provide(Layer.mergeAll(TestClock.layer(), hygieneVerdictLayer("h", "o/r").pipe(Layer.provide(awsLayer))))),
+    );
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(VERDICT_CONCURRENCY);
+    expect(attempts.get(1)).toBe(2);
+    expect(v.size).toBe(250);
+  });
+
+  it("pruneStatusBook drops closed open-PR entries, expired final states, and entries above maxEntries", () => {
+    const book = new StatusBook();
+    const now = Date.parse("2026-12-17T12:00:00Z");
+    const dayMs = 24 * 3600_000;
+    book.set(1, { state: "eligible", head: "a".repeat(40) }, now - 1000);
+    book.set(2, { state: "skipped", reason: "gate-pending" }, now - 1000);
+    book.set(3, { state: "eligible", head: "b".repeat(40) }, now - 1000); // closed externally
+    book.set(4, { state: "merged", tip: "c".repeat(40) }, now - dayMs - 1); // expired (>24h)
+    book.set(5, { state: "dropped", reason: "conflict" }, now - 1000); // fresh final state
+
+    const removed = pruneStatusBook(book, new Set([1, 2]), now);
+    expect(removed).toBe(2);
+    expect([...book.prs.keys()].sort((a, b) => a - b)).toEqual([1, 2, 5]);
+
+    // Hard cap evicts oldest entries when exceeded
+    const capped = pruneStatusBook(book, new Set([1, 2]), now, 2);
+    expect(capped).toBe(1);
+    expect([...book.prs.keys()]).toEqual([2, 5]);
+  });
+
+  it("syncStatusBookVerdicts publishes checked_at and waiting: true without overwriting final states (#100431)", () => {
+    const book = new StatusBook();
+    const checkedMs = Date.parse("2026-12-19T16:40:00Z");
+    const finishedMs = Date.parse("2026-12-19T16:50:00Z");
+    book.set(4, { state: "merged", tip: "d".repeat(40) }, checkedMs);
+
+    const active = syncStatusBookVerdicts(
+      book,
+      [
+        [1, { ok: true, number: 1, headOid: "a".repeat(40), title: "t", gateAt: "2026-12-19T16:39:00Z", checkedAtMs: checkedMs }],
+        [2, { ok: false, number: 2, skip: "gate-missing", checkedAtMs: checkedMs }],
+        [3, { ok: false, number: 3, skip: "draft", checkedAtMs: checkedMs }],
+        [4, { ok: true, number: 4, headOid: "b".repeat(40), title: "t", gateAt: "2026-12-19T16:39:00Z", checkedAtMs: finishedMs }],
+      ],
+      finishedMs,
+    );
+
+    expect([...active].sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+    expect(book.prs.get(1)).toEqual({
+      state: "eligible",
+      head: "a".repeat(40),
+      checked_at: "2026-12-19T16:40:00.000Z",
+      at: "2026-12-19T16:50:00.000Z",
+    });
+    expect(book.prs.get(2)).toEqual({
+      state: "skipped",
+      reason: "gate-missing",
+      waiting: true,
+      checked_at: "2026-12-19T16:40:00.000Z",
+      at: "2026-12-19T16:50:00.000Z",
+    });
+    expect(book.prs.get(3)).toEqual({
+      state: "skipped",
+      reason: "draft",
+      checked_at: "2026-12-19T16:40:00.000Z",
+      at: "2026-12-19T16:50:00.000Z",
+    });
+    expect(book.prs.get(3)?.waiting).toBeUndefined();
+    // Final state is preserved.
+    expect(book.prs.get(4)).toEqual({
+      state: "merged",
+      tip: "d".repeat(40),
+      at: "2026-12-19T16:40:00.000Z",
     });
   });
 });

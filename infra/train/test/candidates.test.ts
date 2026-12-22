@@ -42,6 +42,39 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
     }
   });
 
+  it("skips a null check run node or a run without databaseId instead of throwing", () => {
+    const base = pull();
+    const commit = base.commits.nodes[0]!.commit;
+    const suite = commit.checkSuites.nodes[0]!;
+    const p: GqlPull = {
+      ...base,
+      commits: {
+        nodes: [{
+          commit: {
+            ...commit,
+            checkSuites: {
+              nodes: [
+                {
+                  ...suite,
+                  checkRuns: {
+                    nodes: [
+                      ...(suite.checkRuns?.nodes ?? []),
+                      null,
+                      { databaseId: null, name: "shrincs-gate" } as unknown as GqlRun,
+                    ],
+                  },
+                },
+                ...commit.checkSuites.nodes.slice(1),
+              ],
+            },
+          },
+        }],
+      },
+    };
+    expect(() => evaluate(p)).not.toThrow();
+    expect(evaluate(p)).toMatchObject({ ok: true, number: 7 });
+  });
+
   it("the gate must be the bot's, on this head, bound to this PR, completed and green", () => {
     expect(evaluate(pull({}, [{ app: "github-actions", runs: [run("record-pr", "SUCCESS")] }]))).toMatchObject({ skip: "gate-missing" });
     expect(evaluate(pull({}, [{ app: "someone-else", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] }, { app: "github-actions", runs: [run("record-pr", "SUCCESS")] }]))).toMatchObject({ skip: "gate-missing" });
@@ -83,8 +116,64 @@ describe("evaluate: the merge-queue Lambda's rules plus the train's (ADR 5098)",
   it("pre-filters non-record PRs when the file list is complete", () => {
     expect(evaluate(pull({ files: { nodes: [{ path: "README.md", changeType: "MODIFIED" }] } }))).toMatchObject({ skip: "not-record-only" });
     expect(evaluate(pull({ files: { nodes: [{ path: "reviews/REV-000001.md", changeType: "MODIFIED" }] } }))).toMatchObject({ skip: "not-record-only" });
+    // Dotfile evidence paths are rejected in pre-filter (SEC-03).
+    expect(evaluate(pull({ files: { nodes: [{ path: "findings/FND-000001/evidence/.gitconfig", changeType: "ADDED" }] } }))).toMatchObject({ skip: "not-record-only" });
     // Incomplete list: left to the mirror's exact classification.
     expect(evaluate(pull({ changedFiles: 30 })).ok).toBe(true);
+  });
+
+  it("refuses PRs with pending check runs and requires completed green `record-pr` or `check` from github-actions for evidence PRs with no grace bypass (SEC-18)", () => {
+    // Any pending check run on head blocks early merge.
+    expect(evaluate(pull({}, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check-unit", null, null, "IN_PROGRESS")] },
+    ]))).toMatchObject({ ok: false, skip: "check-pending", detail: "check-unit" });
+
+    expect(evaluate(pull({}, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", null, null, "QUEUED")] },
+    ]))).toMatchObject({ ok: false, skip: "check-pending", detail: "check" });
+
+    const evidenceFiles = {
+      changedFiles: 2,
+      files: {
+        nodes: [
+          { path: "findings/FND-000001/finding.md", changeType: "ADDED" },
+          { path: "findings/FND-000001/evidence/repro.sh", changeType: "ADDED" },
+        ],
+      },
+    };
+
+    // Completed green `record-pr` (now validating evidence PRs) passes with `check` skipped.
+    expect(evaluate(pull(evidenceFiles, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", "SKIPPED")] },
+    ]))).toMatchObject({ ok: true, number: 7, recordPrOk: true });
+
+    // Grace period for missing Actions runs does NOT bypass Actions validation on evidence PRs.
+    expect(evaluate(
+      pull(evidenceFiles, [{ app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] }]),
+      "main",
+      { allowMissingActionsAfterMs: 10 * 60_000, nowMs: Date.parse("2026-12-14T10:15:00Z") },
+    )).toMatchObject({ ok: false, skip: "check-missing" });
+
+    // A `record-pr` or `check` run from another app is not accepted.
+    expect(evaluate(pull(evidenceFiles, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "impostor-app", runs: [run("record-pr", "SUCCESS"), run("check", "SUCCESS")] },
+    ]))).toMatchObject({ ok: false, skip: "check-missing" });
+
+    // Skipped or cancelled `record-pr` and `check` are not accepted.
+    expect(evaluate(pull(evidenceFiles, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "github-actions", runs: [run("record-pr", "SKIPPED"), run("check", "SKIPPED")] },
+    ]))).toMatchObject({ ok: false, skip: "check-missing" });
+
+    // Completed green `check` from `github-actions` also passes (legacy runs).
+    expect(evaluate(pull(evidenceFiles, [
+      { app: "shrincs-review-bot", runs: [run("shrincs-gate", "SUCCESS", "pr:7")] },
+      { app: "github-actions", runs: [run("record-pr", "SUCCESS"), run("check", "SUCCESS")] },
+    ]))).toMatchObject({ ok: true, number: 7, recordPrOk: true, fullCheckOk: true });
   });
 
   it("builds a per-number query with integer numbers only", () => {

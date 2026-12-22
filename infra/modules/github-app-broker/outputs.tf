@@ -27,13 +27,25 @@ output "internal_hmac_secret_arn" {
   value = aws_secretsmanager_secret.internal_hmac.arn
 }
 
+output "internal_hmac_llm_secret_arn" {
+  value = aws_secretsmanager_secret.internal_hmac_llm.arn
+}
+
+output "internal_hmac_mirror_secret_arn" {
+  value = aws_secretsmanager_secret.internal_hmac_mirror.arn
+}
+
 output "function_names" {
   value = { for k, f in aws_lambda_function.fn : k => f.function_name }
 }
 
 output "all_function_names" {
   description = "Every Lambda in this module (for the error alarms)."
-  value       = concat([for f in aws_lambda_function.fn : f.function_name], [for f in aws_lambda_function.broker : f.function_name])
+  value = concat(
+    [for f in aws_lambda_function.fn : f.function_name],
+    [for f in aws_lambda_function.train_verdict : f.function_name],
+    [for f in aws_lambda_function.broker : f.function_name],
+  )
 }
 
 output "audit_bucket" {

@@ -186,7 +186,7 @@ describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
     ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
   });
 
-  it("never overrides blobs or directory entries already present in the original maps", () => {
+  it("never overrides explicit blobs or explicit unverified paths, and fills only exact supplementary paths under unverified directories", () => {
     const listed = netPin({ "src/rpc/util.cpp": OTHER });
     expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: OTHER }])).toEqual([]);
     expect(check([listed], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
@@ -195,8 +195,114 @@ describe("supplementary pin citation fallback (issues #54672, #54673)", () => {
     expect(check([unverified], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
       .toEqual(["flag:pin.blob-unverified"]);
     const directory = netPin({ "src/": "unverified" });
-    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }]))
+    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/rpc/util.cpp", blob: UTIL_CPP }])).toEqual([]);
+    expect(check([directory], [{ pin: "PIN-R4-net-node", path: "src/other.cpp", blob: UTIL_CPP }]))
       .toEqual(["flag:pin.blob-unverified"]);
+  });
+
+  const LIB_MAIN = "e33b4a62a686330f68b043e1c75ff70deeb8db71";
+  const LIB_FULL = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+  const DECL_AWK = "f892433550476735600e45881ef055e6a5f79fbe";
+  const AUDIT_TEST = "acf0e5d576322d940ee55380b26d70c51b82a820";
+  const libPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec("libshrincs", { id: "PIN-R4-libshrincs", baseline: "R4", repo: "SHRINCS/libshrincs", commit: LIB_MAIN, paths, ...extra });
+  const fullPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec("libshrincs-full", { id: "PIN-R4-libshrincs-full", baseline: "R4", repo: "SHRINCS/libshrincs", commit: LIB_FULL, paths, ...extra });
+
+  it("verifies the two task-named libshrincs audit paths with exact key, repo, commit and path (#40686)", () => {
+    expect(check([libPin({ "proof/audit/check.sh": OTHER })], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: DECL_AWK },
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/test.sh", blob: AUDIT_TEST },
+    ])).toEqual([]);
+    expect(check([libPin()], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: AUDIT_TEST },
+    ])).toEqual(["error:pin.blob-mismatch"]);
+    expect(check([libPin({ "proof/audit/check.sh": OTHER }, { commit: "f".repeat(40) })], [
+      { pin: "PIN-R4-libshrincs", path: "proof/audit/declarations.awk", blob: DECL_AWK },
+    ])).toEqual(["error:pin.path-unknown"]);
+  });
+
+  it("verifies proof/internal/ssprove/ paths only for exact pinned entries while an unverified directory remains a flag (#39365)", () => {
+    const pin = fullPin({ "proof/internal/ssprove/": "unverified" });
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/leaf/chain_pre/reduction.v", blob: "d68159d4d29f167be49c69c03c14ff32367b1670" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/scheme.v", blob: "8472f55f3ae6000db4dd458df0e92fd1d029b7fe" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/wots/hop/grind.v", blob: "61ac9391baaf8ad1b5b5f84215583b498fc26870" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/rom/dspr_instances.v", blob: "edc900f4788c916b7ccb91176e89982961d983be" },
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/lib/chain/core.v", blob: "0b877d256c7e4940836b4dd9baf338debcd760d3" },
+    ])).toEqual([]);
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "f".repeat(40) },
+    ])).toEqual(["error:pin.blob-mismatch"]);
+    expect(check([pin], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/not-listed.v", blob: "f".repeat(40) },
+    ])).toEqual(["flag:pin.blob-unverified"]);
+    const explicit = fullPin({ "proof/internal/ssprove/fxmss/theorem.v": "unverified" });
+    expect(check([explicit], [
+      { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+    ])).toEqual(["flag:pin.blob-unverified"]);
+    for (const extra of [
+      { commit: "f".repeat(40) },
+      { key: "other-key" },
+      { repo: "other/libshrincs" },
+    ] satisfies Partial<PinFrontMatter>[]) {
+      expect(check([fullPin({ "proof/internal/ssprove/": "unverified" }, extra)], [
+        { pin: "PIN-R4-libshrincs-full", path: "proof/internal/ssprove/fxmss/theorem.v", blob: "081ee5e110f0844bff59a243c5ce9a1c3ad1a829" },
+      ])).toEqual(["flag:pin.blob-unverified"]);
+    }
+  });
+});
+
+describe("supplementary pin citation fallback for PIN-R4-libshrincs-full flake paths (issue #37832)", () => {
+  const KEY = "libshrincs-full";
+  const REPO = "SHRINCS/libshrincs";
+  const COMMIT = "8d3798fe60f03e12ad71669e55e1e993d7737029";
+  const FLAKE_NIX = "de2d8e3762af3155a0559ca99213f4ae6ec93c40";
+  const FLAKE_LOCK = "53db5909b812eeb4ad69141d8436322a35535032";
+  const OTHER = "a".repeat(40);
+
+  const fullPin = (paths: Record<string, string> = {}, extra: Partial<PinFrontMatter> = {}) =>
+    pinRec(KEY, { id: "PIN-R4-libshrincs-full", baseline: "R4", repo: REPO, commit: COMMIT, paths, ...extra });
+  const check = (pins: RecordFile<PinFrontMatter>[], refs: PinRef[]) =>
+    checkNodePinCitations("graveyard/GRV-999999.md", "R4", refs, buildPinMap(pins.map((p) => p.data)))
+      .map((i) => `${i.level}:${i.rule}`);
+
+  it("resolves flake.nix and flake.lock only for the exact key, repo, commit and path", () => {
+    expect(check([fullPin({ "proof/internal/ssprove/": "unverified" })], [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_NIX },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock" },
+    ])).toEqual([]);
+    expect(check([fullPin({ "proof/internal/ssprove/": "unverified" })], [
+      { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_LOCK },
+      { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_NIX },
+    ])).toEqual(["error:pin.blob-mismatch", "error:pin.blob-mismatch"]);
+  });
+
+  it("does not match another commit, key or repo", () => {
+    for (const extra of [
+      { commit: "f".repeat(40) },
+      { key: "libshrincs" },
+      { repo: "other/libshrincs" },
+    ] satisfies Partial<PinFrontMatter>[]) {
+      expect(check([fullPin({ "README.md": OTHER }, extra)], [
+        { pin: "PIN-R4-libshrincs-full", path: "flake.nix", blob: FLAKE_NIX },
+        { pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK },
+      ])).toEqual(["error:pin.path-unknown", "error:pin.path-unknown"]);
+    }
+  });
+
+  it("never overrides listed or unverified entries and leaves unknown paths rejected", () => {
+    const listed = fullPin({ "flake.lock": OTHER });
+    expect(check([listed], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: OTHER }])).toEqual([]);
+    expect(check([listed], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK }]))
+      .toEqual(["error:pin.blob-mismatch"]);
+    const unverified = fullPin({ "flake.lock": "unverified" });
+    expect(check([unverified], [{ pin: "PIN-R4-libshrincs-full", path: "flake.lock", blob: FLAKE_LOCK }]))
+      .toEqual(["flag:pin.blob-unverified"]);
+    expect(check([fullPin()], [{ pin: "PIN-R4-libshrincs-full", path: "flake.other", blob: FLAKE_LOCK }]))
+      .toEqual(["error:pin.path-unknown"]);
   });
 });
 
@@ -246,6 +352,49 @@ describe("lead decisions on pins and SPC roots (integration)", () => {
   });
   it("a root SPC with part-of its PIN- satisfies section 11.4", () => {
     const repo = emptyRepo({ pins: [pinRec()], nodes: [spcRec("shrincs-md")] });
+    const idx = indexRepo(repo);
+    const res = checkLinks(idx, policy);
+    expect(res.issues).toEqual([]);
+    expect(checkRequiredLinks(idx, res.links)).toEqual([]);
+  });
+});
+
+describe("about -> IMN-NNNNNN implementer focus links (#62816)", () => {
+  it("rejects disallowed source node types and duplicate about -> IMN-NNNNNN links", () => {
+    const prf = node("proofs/registry/PRF-000001.md", common("PRF-000001", "proof", { links: [{ type: "about", target: "IMN-000001" }] }));
+    const con = conRec("a", { links: [{ type: "about", target: "IMN-000001" }] });
+    expect(linkRules([prf]).rules).toEqual(["link.type-mismatch"]);
+    expect(linkRules([con]).rules).toEqual(["link.type-mismatch"]);
+
+    const dupFinding = findingData("FND-000001", {
+      links: [
+        { type: "about", target: "IMN-000001" },
+        { type: "about", target: "IMN-000001" },
+      ],
+    });
+    const repo = emptyRepo({ pins: [pinRec()], findings: [bundle(dupFinding)] });
+    const idx = indexRepo(repo);
+    expect(checkLinks(idx, policy).issues.map((i) => i.rule)).toEqual(["link.duplicate"]);
+  });
+
+  it("counts valid about -> IMN-NNNNNN links toward checkRequiredLinks for findings, tasks, and graveyard records", () => {
+    const f = findingData("FND-000001", { links: [{ type: "about", target: "IMN-000001" }] });
+    const t = rec("tasks/TASK-000001.md", {
+      ...common("TASK-000001", "task"),
+      kind: "lead-research",
+      state: "open",
+      links: [{ type: "about", target: "IMN-000001" }],
+    } as never);
+    const g = rec("graveyard/GRV-000001.md", {
+      ...common("GRV-000001", "graveyard"),
+      kind: "null-result",
+      subject: "IMN-000001",
+      reason_code: "claim-survived",
+      what_was_tried: "x",
+      where_it_broke: "y",
+      links: [{ type: "about", target: "IMN-000001" }],
+    } as never);
+    const repo = emptyRepo({ pins: [pinRec()], findings: [bundle(f)], tasks: [t] as never, graveyard: [g] as never });
     const idx = indexRepo(repo);
     const res = checkLinks(idx, policy);
     expect(res.issues).toEqual([]);

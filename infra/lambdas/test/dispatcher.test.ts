@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { createHash } from "node:crypto";
 import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
-import { Dispatcher, jobFile, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
-import { ACTIVE_JOB_TYPES, JOB_TYPES, canTransition, evidenceDirs, inferObjectId, jobHoursUsed, jobId, jobTypesFor, recordPathForObject, runningCount, sourcesOf, vmMayBeAlive, type JobRecord, type TestSpec } from "../dispatcher/jobs.ts";
+import { Dispatcher, jobFile, jobWorthy, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
+import { ACTIVE_JOB_TYPES, JOB_TYPES, canTransition, evidenceDirs, inferObjectId, jobHoursUsed, jobId, jobTypesFor, recordPathForObject, runningCount, sourcesOf, tvsDirs, vmMayBeAlive, type JobRecord, type TestSpec } from "../dispatcher/jobs.ts";
 import { REQUIRED_ENV, configFromEnv } from "../dispatcher/main.ts";
 import type { CompareFile, DispatcherDeps, QuotaConsumeRequest, RunInstancesRequest } from "../dispatcher/ports.ts";
 import { Clock, FakeJobsTable } from "./dispatcher-fakes.ts";
@@ -45,6 +45,7 @@ function setup(over: { files?: CompareFile[]; quota?: (b: QuotaConsumeRequest) =
       baseRef: "main", capRetrySeconds: 300, maxDeferrals: 2, testPersonIds: over.testPersonIds ?? [77],
     },
     github: {
+      getPr: async () => ({ state: "open", base_ref: "main" }),
       compareCommits: async () => ({ files: over.files ?? [{ filename: "findings/FND-000010/evidence/poc.py", status: "added" }, { filename: "findings/FND-000010/finding.md", status: "added" }] }),
       downloadTarballArchive: async () => ({ body: bytes(over.tarball ?? 1000), contentLength: over.contentLength }),
     },
@@ -746,6 +747,40 @@ describe("job.json and evidence dirs", () => {
     expect(evidenceDirs(["findings/FND-000010/evidence/b.py", "findings/FND-000002/evidence/x/a.py", "findings/FND-000010/evidence/a.py", "findings/FND-abc/evidence/x", "findings/FND-000003/finding.md", "findings/FND-000004/evidence"])).toEqual(["findings/FND-000002/evidence", "findings/FND-000010/evidence"]);
     expect(evidenceDirs(Array.from({ length: 60 }, (_, i) => `findings/FND-${i}/evidence/x`))).toHaveLength(60); // never truncated
   });
+  it("refuses a malformed second witness before spending quota or launching", async () => {
+    const files = [1, 2].map((n) => ({ filename: `findings/FND-00000${n}/evidence/witness.json`, status: "added" }));
+    const { d, deps, calls, jobs } = setup({ files });
+    deps.github.getFileText = async (path) => path === files[0]!.filename
+      ? JSON.stringify({ schema: "shrincs-witness/1", kind: "python", entry: "demo.py", pins: [], expected_exit: 0, timeout_sec: 5 })
+      : "{}";
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["failed:invalid-witness"]);
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA1))).toMatchObject({ state: "FAILED", reason: "invalid-witness" });
+  });
+
+  it("leaves a failed witness read retryable without spending quota", async () => {
+    const { d, deps, calls } = setup({ files: [{ filename: "findings/FND-000001/evidence/witness.json", status: "added" }] });
+    deps.github.getFileText = async () => { throw new Error("read failed"); };
+    const msg = await arrive(d, calls, prEvent());
+    await expect(d.handle(msg)).rejects.toThrow("read failed");
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+  });
+
+  it("refuses a new finding whose witness entry is absent from the PR", async () => {
+    const { d, deps, calls } = setup({ files: [
+      { filename: "findings/FND-000001/finding.md", status: "added" },
+      { filename: "findings/FND-000001/evidence/witness.json", status: "added" },
+    ] });
+    deps.github.getFileText = async () => JSON.stringify({
+      schema: "shrincs-witness/1", kind: "python", entry: "missing.py", pins: [], expected_exit: 0, timeout_sec: 5,
+    });
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual(["failed:invalid-witness"]);
+    expect(calls.quota).toHaveLength(0);
+    expect(calls.run).toHaveLength(0);
+  });
+
   it("more than 50 evidence dirs fails the job visibly: FAILED row, no quota, no VM", async () => {
     const files = Array.from({ length: 51 }, (_, i) => ({ filename: `findings/FND-${i}/evidence/x.py`, status: "added" }));
     const { d, calls, jobs } = setup({ files });
@@ -844,5 +879,166 @@ describe("job.json and evidence dirs", () => {
       content_hash: expectedHash,
       witness: witnessObj,
     });
+  });
+
+  it("SEC-06: inferObjectId refuses cross-finding mismatches and ambiguous multi-subject PRs", () => {
+    // Cross-finding attack: touching FND-000001 alongside FND-999999/evidence must NOT attribute to FND-000001 or FND-999999.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/dummy.txt", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    // Multiple evidence dirs must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/evidence/a.py", "findings/FND-000002/evidence/b.py"])).toBeUndefined();
+    // No evidence dir at all must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md"])).toBeUndefined();
+    // Single finding with matching evidence succeeds.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000010/finding.md", "findings/FND-000010/evidence/repro.py"])).toBe("FND-000010");
+    // Crosstest: multiple distinct TVS/ADP IDs return undefined; multiple paths for one ID succeed.
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/v.jsonl", "crosstest/adapters/ADP-000002/run.py"])).toBeUndefined();
+    // Proofs: multiple distinct PRF IDs return undefined.
+    expect(inferObjectId("lean-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/lean/A.lean"])).toBeUndefined();
+    expect(inferObjectId("rocq-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/rocq/A.v"])).toBeUndefined();
+  });
+
+  it("SEC-06 / T-10: enforces baseRef, contentRepo, and live pr.state before consuming quota or launching VMs", async () => {
+    // jobWorthy enforces configured baseRef and contentRepo.
+    expect(jobWorthy(prEvent(), { baseRef: "main", contentRepo: "shrincsnet/shrincs.review" })).toBe(true);
+    expect(jobWorthy({ ...prEvent(), pr: { ...prEvent().pr!, base_ref: "other" } }, { baseRef: "main" })).toBe(false);
+    expect(jobWorthy({ ...prEvent(), repo: "evil/fork" }, { contentRepo: "shrincsnet/shrincs.review" })).toBe(false);
+
+    // Dispatcher rejects non-main base_ref and foreign repo events.
+    const badBase = setup();
+    expect(await badBase.d.handle({ type: "event", event: { ...prEvent(), pr: { ...prEvent().pr!, base_ref: "dev" } } })).toEqual(["ignored"]);
+    expect(badBase.calls.sent).toEqual([]);
+
+    const badRepo = setup();
+    badRepo.deps.config.contentRepo = "shrincsnet/shrincs.review";
+    expect(await badRepo.d.handle({ type: "event", event: { ...prEvent(), repo: "other/repo" } })).toEqual(["ignored"]);
+    expect(badRepo.calls.sent).toEqual([]);
+
+    // Closed PR during debounce window: no compare, no quota consumption, no VM launch.
+    const closed = setup();
+    closed.deps.github.getPr = async () => ({ state: "closed", head_sha: SHA1, base_ref: "main" });
+    const closedMsg = await arrive(closed.d, closed.calls, prEvent());
+    expect(await closed.d.handle(closedMsg)).toEqual(["pr-not-open"]);
+    expect(closed.calls.quota).toEqual([]);
+    expect(closed.calls.run).toEqual([]);
+
+    // Live head_sha moved: superseded without consuming quota.
+    const moved = setup();
+    moved.deps.github.getPr = async () => ({ state: "open", head_sha: SHA2, base_ref: "main" });
+    const movedMsg = await arrive(moved.d, moved.calls, prEvent());
+    expect(await moved.d.handle(movedMsg)).toEqual(["superseded"]);
+    expect(moved.calls.quota).toEqual([]);
+    expect(moved.calls.run).toEqual([]);
+
+    // Live PR open & matching: launches normally, and requeue refuses if closed afterwards.
+    const live = setup();
+    let prState = "open";
+    live.deps.github.getPr = async () => ({ state: prState, head_sha: SHA1, base_ref: "main" });
+    const liveMsg = await arrive(live.d, live.calls, prEvent());
+    const id = jobId(7, "harness-untrusted", SHA1);
+    expect(await live.d.handle(liveMsg)).toEqual([`launched:${id}`]);
+    await live.jobs.updateItem(id, { state: "FAILED", requeued: true });
+    prState = "closed";
+    expect(await live.d.handle({ type: "requeue", job_id: id, market: "on-demand" })).toEqual(["pr-not-open"]);
+    expect(live.calls.run).toHaveLength(1);
+  });
+
+  it("binds crosstest only to TVS vector sets and evidence jobs only to touched evidence findings", () => {
+    expect(inferObjectId("crosstest", ["crosstest/adapters/ADP-000002/ADP-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/generate.py"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000002/evidence/repro.py"])).toBe("FND-000002");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-000002/evidence/repro.py"])).toBeUndefined();
+  });
+
+  it("a TVS crosstest PR that changes vectors.jsonl without the record emits the target id but no record hash", async () => {
+    const recordMd = "---\nid: TVS-000001\ntype: test-vector-set\ntitle: Vectors\ncount: 2\n---\nVectors.\n";
+    const recordHash = hashRecordMarkdown("crosstest/vectors/TVS-000001.md", recordMd);
+    const { d, deps, calls, jobs } = setup({
+      files: [{ filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" }],
+    });
+    deps.config.enabledJobTypes = ["crosstest"];
+    deps.config.launchTemplates = { crosstest: "lt-ct" };
+    deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    const id = jobId(7, "crosstest", SHA1);
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual([`launched:${id}`]);
+    const written = JSON.parse(calls.text.at(-1)!.Body);
+    expect(written.object_id).toBe("TVS-000001");
+    expect(written.content_hash).toBeUndefined();
+    expect(jobs.job(id)).toMatchObject({ object_id: "TVS-000001" });
+    expect(jobs.job(id).content_hash).toBeUndefined();
+
+    const both = setup({
+      files: [
+        { filename: "crosstest/vectors/TVS-000001.md", status: "modified" },
+        { filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" },
+      ],
+    });
+    both.deps.config.enabledJobTypes = ["crosstest"];
+    both.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    both.deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    expect(await both.d.handle(await arrive(both.d, both.calls, prEvent()))).toEqual([`launched:${jobId(7, "crosstest", SHA1)}`]);
+    const withRecord = JSON.parse(both.calls.text.at(-1)!.Body);
+    expect(withRecord).toMatchObject({ object_id: "TVS-000001", content_hash: recordHash });
+  });
+
+  it("scopes crosstest jobs via validated tvs_dirs in job.json, supports vectors-*.jsonl shards, and refuses >50 TVS dirs (#63501, #72449)", async () => {
+    expect(tvsDirs([
+      "crosstest/vectors/TVS-000023/vectors.jsonl",
+      "crosstest/vectors/TVS-000060/vectors-sweep-f.jsonl",
+      "crosstest/vectors/TVS-000001.md",
+      "crosstest/vectors/TVS-000023.md",
+      "crosstest/vectors/TVS-bad/vectors.jsonl",
+      "crosstest/vectors/TVS-000002/../TVS-000003/vectors.jsonl",
+      "crosstest/adapters/ADP-000001/run.py",
+    ])).toEqual(["crosstest/vectors/TVS-000001", "crosstest/vectors/TVS-000023", "crosstest/vectors/TVS-000060"]);
+
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000060/vectors-sweep-f.jsonl"])).toBe("TVS-000060");
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000060/vectors-sweep-f.jsonl", "crosstest/vectors/TVS-000061.md"])).toBeUndefined();
+
+    // PR touching specific TVS-* vector set writes tvs_dirs to job.json and preserves on Spot requeue
+    const s1 = setup();
+    s1.deps.config.enabledJobTypes = ["crosstest"];
+    s1.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    s1.deps.github.compareCommits = async () => ({
+      files: [
+        { filename: "crosstest/vectors/TVS-000023/vectors.jsonl", status: "added" },
+        { filename: "crosstest/vectors/TVS-000023.md", status: "added" },
+      ],
+    });
+    const out1 = await s1.d.handle(await arrive(s1.d, s1.calls, prEvent()));
+    const ctId = jobId(7, "crosstest", SHA1);
+    expect(out1).toEqual([`launched:${ctId}`]);
+    expect(JSON.parse(s1.calls.text.at(-1)!.Body).tvs_dirs).toEqual(["crosstest/vectors/TVS-000023"]);
+    await s1.jobs.updateItem(ctId, { state: "FAILED", requeued: true });
+    await s1.d.handle({ type: "requeue", job_id: ctId, market: "on-demand" });
+    expect(JSON.parse(s1.calls.text.at(-1)!.Body).tvs_dirs).toEqual(["crosstest/vectors/TVS-000023"]);
+
+    // PR touching only adapters omits tvs_dirs so runner scans all TVS-* dirs
+    const s2 = setup();
+    s2.deps.config.enabledJobTypes = ["crosstest"];
+    s2.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    s2.deps.github.compareCommits = async () => ({
+      files: [{ filename: "crosstest/adapters/ADP-000001/adapter.py", status: "added" }],
+    });
+    await s2.d.handle(await arrive(s2.d, s2.calls, prEvent()));
+    expect(JSON.parse(s2.calls.text.at(-1)!.Body).tvs_dirs).toBeUndefined();
+
+    // >50 TVS dirs refused before quota/VM launch
+    const s3 = setup();
+    s3.deps.config.enabledJobTypes = ["crosstest"];
+    s3.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    s3.deps.github.compareCommits = async () => ({
+      files: Array.from({ length: 51 }, (_, i) => ({
+        filename: `crosstest/vectors/TVS-${String(i + 1).padStart(6, "0")}/vectors.jsonl`,
+        status: "added",
+      })),
+    });
+    expect(await s3.d.handle(await arrive(s3.d, s3.calls, prEvent()))).toEqual(["failed:too-many-tvs-dirs"]);
+    expect(s3.calls.quota).toHaveLength(0);
+    expect(s3.calls.run).toHaveLength(0);
   });
 });

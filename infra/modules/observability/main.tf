@@ -9,10 +9,13 @@ terraform {
 }
 
 locals {
-  # ALERT markers emitted by the API host (api/src/api-workers.ts, api/src/server.ts) -> metric -> alarm.
+  # ALERT markers emitted by the API host (rust-api/src/api_workers.rs, server.rs, snapshot_service.rs, contentsync.rs, bugreport.rs) -> metric -> alarm.
+  # `content-sync-failed` uses a sustained 3-of-6 five-minute window so transient GitHub hiccups do not flap (T-30, #61902).
   api_alerts = {
-    "api-worker-failed"   = { metric = "ApiWorkerFailed" }
-    "api-shutdown-failed" = { metric = "ApiShutdownFailed" }
+    "api-worker-failed"        = { metric = "ApiWorkerFailed", evaluation_periods = 1, datapoints_to_alarm = 1 }
+    "api-shutdown-failed"      = { metric = "ApiShutdownFailed", evaluation_periods = 1, datapoints_to_alarm = 1 }
+    "content-sync-failed"      = { metric = "ContentSyncFailed", evaluation_periods = 6, datapoints_to_alarm = 3 }
+    "bug-report-record-failed" = { metric = "BugReportRecordFailed", evaluation_periods = 1, datapoints_to_alarm = 1 }
   }
 
   # Per-invocation Lambda errors and throttles alarm only when they persist: at least 6 of the last 12 five-minute
@@ -21,6 +24,16 @@ locals {
   # within 30 minutes, and stays in ALARM (one email) through short gaps.
   sustained_periods    = 12
   sustained_datapoints = 6
+
+  # Low-frequency scheduled Lambdas cannot produce 6 five-minute error buckets in half an hour: sweeper (hourly),
+  # reconciler (15 minutes), broker-sweeper/broker-reconciler (invoked by those) and mirror-sync (15 minutes + 6
+  # hours). One failed invocation is a single error bucket, so alarm on the first error bucket over a two-hour
+  # window instead of waiting for a sustained pattern that can never occur.
+  low_frequency_lambda_suffixes = ["-sweeper", "-reconciler", "-mirror-sync"]
+  low_frequency_lambdas = toset([
+    for fn in var.lambda_function_names : fn
+    if length([for suffix in local.low_frequency_lambda_suffixes : suffix if endswith(fn, suffix)]) > 0
+  ])
 }
 
 resource "aws_sns_topic" "alerts" {
@@ -29,10 +42,21 @@ resource "aws_sns_topic" "alerts" {
 
 data "aws_caller_identity" "current" {}
 
+data "aws_region" "current" {}
+
 resource "aws_sns_topic_subscription" "email" {
   topic_arn = aws_sns_topic.alerts.arn
   protocol  = "email"
   endpoint  = var.alert_email
+}
+
+# Optional out-of-band external alert endpoint (outside @shrincs.review / same-account SES) so security
+# and outage alerts still arrive if SES quotas or the mail-forwarder path are disrupted (SEC-24).
+resource "aws_sns_topic_subscription" "secondary_email" {
+  count     = var.secondary_alert_email == null || var.secondary_alert_email == "" ? 0 : 1
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = var.secondary_alert_email
 }
 
 resource "aws_sns_topic_policy" "alerts" {
@@ -85,9 +109,9 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   metric_name         = "Errors"
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = local.sustained_periods
-  datapoints_to_alarm = local.sustained_datapoints
+  period              = contains(local.low_frequency_lambdas, each.value) ? 3600 : 300
+  evaluation_periods  = contains(local.low_frequency_lambdas, each.value) ? 2 : local.sustained_periods
+  datapoints_to_alarm = contains(local.low_frequency_lambdas, each.value) ? 1 : local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -95,21 +119,23 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "lambda_throttles" {
-  for_each            = toset([for fn in var.lambda_function_names : fn if fn != var.webhook_function_name])
+  for_each            = toset([for fn in var.lambda_function_names : fn if fn != var.webhook_function_name && fn != var.mirror_webhook_function_name])
   alarm_name          = "${each.value}-throttles"
   namespace           = "AWS/Lambda"
   metric_name         = "Throttles"
   dimensions          = { FunctionName = each.value }
   statistic           = "Sum"
-  period              = 300
-  evaluation_periods  = local.sustained_periods
-  datapoints_to_alarm = local.sustained_datapoints
+  period              = contains(local.low_frequency_lambdas, each.value) ? 3600 : 300
+  evaluation_periods  = contains(local.low_frequency_lambdas, each.value) ? 2 : local.sustained_periods
+  datapoints_to_alarm = contains(local.low_frequency_lambdas, each.value) ? 1 : local.sustained_datapoints
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
 
+# Webhook throttling drops GitHub deliveries (GitHub does not auto-redeliver, T-09), so alert faster
+# than general Lambda errors: 2 of the last 3 five-minute periods instead of 6 of 12 (SEC-24).
 resource "aws_cloudwatch_metric_alarm" "webhook_throttles" {
   alarm_name          = "${var.webhook_function_name}-throttles"
   namespace           = "AWS/Lambda"
@@ -117,8 +143,8 @@ resource "aws_cloudwatch_metric_alarm" "webhook_throttles" {
   dimensions          = { FunctionName = var.webhook_function_name }
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = local.sustained_periods
-  datapoints_to_alarm = local.sustained_datapoints
+  evaluation_periods  = 3
+  datapoints_to_alarm = 2
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
@@ -150,6 +176,49 @@ resource "aws_cloudwatch_metric_alarm" "webhook_bad_signature" {
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
 
+# Mirror webhook throttling drops GitHub deliveries (2-of-3 five-minute periods, matching webhook_throttles).
+resource "aws_cloudwatch_metric_alarm" "mirror_webhook_throttles" {
+  count               = var.mirror_webhook_function_name == null ? 0 : 1
+  alarm_name          = "${var.mirror_webhook_function_name}-throttles"
+  namespace           = "AWS/Lambda"
+  metric_name         = "Throttles"
+  dimensions          = { FunctionName = var.mirror_webhook_function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 3
+  datapoints_to_alarm = 2
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_log_metric_filter" "mirror_webhook_bad_signature" {
+  count          = var.mirror_webhook_function_name == null ? 0 : 1
+  name           = "${var.name_prefix}-mirror-webhook-bad-signature"
+  log_group_name = var.mirror_webhook_log_group_name != null ? var.mirror_webhook_log_group_name : "/aws/lambda/${var.mirror_webhook_function_name}"
+  pattern        = "\"bad-signature\"" # outcome string logged by mirror-webhook
+  metric_transformation {
+    name      = "MirrorWebhookBadSignature"
+    namespace = "Shrincs/Webhook"
+    value     = "1"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "mirror_webhook_bad_signature" {
+  count               = var.mirror_webhook_function_name == null ? 0 : 1
+  alarm_name          = "${var.name_prefix}-mirror-webhook-bad-signature"
+  namespace           = "Shrincs/Webhook"
+  metric_name         = "MirrorWebhookBadSignature"
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 10
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
 resource "aws_cloudwatch_metric_alarm" "sqs_age" {
   for_each            = toset(var.sqs_queue_names)
   alarm_name          = "${each.value}-oldest-message-age"
@@ -161,6 +230,21 @@ resource "aws_cloudwatch_metric_alarm" "sqs_age" {
   evaluation_periods  = 1
   threshold           = var.sqs_max_age_seconds
   comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "sqs_dlq" {
+  for_each            = toset(var.sqs_dlq_names)
+  alarm_name          = "${each.value}-visible-messages"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  dimensions          = { QueueName = each.value }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }
@@ -371,19 +455,35 @@ resource "aws_cloudwatch_event_target" "access_analyzer_findings" {
   arn  = aws_sns_topic.alerts.arn
 }
 
-# Alert immediately on any read of the custodial protocol-signing keys in Parameter Store.
+# Alert immediately on any read or mutation of the custodial protocol-signing keys in Parameter Store,
+# including plural GetParameters (`names`), GetParameterHistory, DeleteParameters, and recursive
+# GetParametersByPath from ancestor paths ("/", "/shrincs", "/shrincs/") (SEC-14).
 resource "aws_cloudwatch_event_rule" "protocol_signing_access" {
   name        = "${var.name_prefix}-protocol-signing-access"
-  description = "Any SSM GetParameter* call touching /shrincs/protocol-signing/*"
+  description = "Any SSM GetParameter*/PutParameter/DeleteParameter* call touching /shrincs/protocol-signing/* or ancestor paths"
   event_pattern = jsonencode({
     "detail-type" = ["AWS API Call via CloudTrail"]
     detail = {
       eventSource = ["ssm.amazonaws.com"]
-      eventName   = ["GetParameter", "GetParameters", "GetParametersByPath", "PutParameter", "DeleteParameter"]
+      eventName = [
+        "GetParameter",
+        "GetParameters",
+        "GetParametersByPath",
+        "GetParameterHistory",
+        "PutParameter",
+        "DeleteParameter",
+        "DeleteParameters",
+      ]
       requestParameters = {
         "$or" = [
           { name = [{ prefix = "/shrincs/protocol-signing/" }] },
+          { name = ["/shrincs/protocol-signing"] },
+          { name = [{ prefix = "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/shrincs/protocol-signing" }] },
+          { names = [{ prefix = "/shrincs/protocol-signing/" }] },
+          { names = ["/shrincs/protocol-signing"] },
+          { names = [{ prefix = "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/shrincs/protocol-signing" }] },
           { path = [{ prefix = "/shrincs/protocol-signing" }] },
+          { path = ["/", "/shrincs", "/shrincs/"] },
         ]
       }
     }
@@ -415,20 +515,25 @@ resource "aws_cloudwatch_event_rule" "root_and_storage_changes" {
             "PutBucketPublicAccessBlock",
             "DeleteBucketPublicAccessBlock",
             "PutAccountPublicAccessBlock",
+            "DeleteAccountPublicAccessBlock",
             "PutBucketLifecycle",
             "DeleteBucketLifecycle",
             "PutObjectLockConfiguration",
+            "PutBucketVersioning",
+            "PutBucketAcl",
+            "PutBucketOwnershipControls",
+            "DeleteBucket",
           ]
         },
         {
           eventSource = ["events.amazonaws.com"]
           readOnly    = [false]
-          eventName   = ["PutRule", "DeleteRule", "DisableRule", "PutTargets", "RemoveTargets"]
+          eventName   = ["PutRule", "DeleteRule", "DisableRule", "PutTargets", "RemoveTargets", "PutPermission", "DeletePermission"]
         },
         {
           eventSource = ["sns.amazonaws.com"]
           readOnly    = [false]
-          eventName   = ["SetTopicAttributes", "Subscribe", "Unsubscribe", "DeleteTopic"]
+          eventName   = ["SetTopicAttributes", "SetSubscriptionAttributes", "Subscribe", "Unsubscribe", "DeleteTopic", "AddPermission", "RemovePermission"]
         },
         {
           eventSource = ["secretsmanager.amazonaws.com"]
@@ -445,6 +550,218 @@ resource "aws_cloudwatch_event_target" "root_and_storage_changes" {
   arn  = aws_sns_topic.alerts.arn
 }
 
+# Mutating control-plane changes on compute exposure, edge, WAF, and interactive host access (SEC-24).
+# High-volume operational calls (ssm:SendCommand, lambda:UpdateFunctionCode/Configuration) remain in immutable
+# CloudTrail S3 logs but are excluded from per-event SNS email so routine ops/deploys cannot exhaust the
+# 200/day SES sandbox quota and silence outage or security alerts.
+resource "aws_cloudwatch_event_rule" "compute_edge_changes" {
+  name        = "${var.name_prefix}-compute-edge-changes"
+  description = "High-signal Lambda exposure, CloudFront, WAFv2, EC2 SG/launch-template, and SSM StartSession calls"
+  event_pattern = jsonencode({
+    "detail-type" = ["AWS API Call via CloudTrail"]
+    detail = {
+      "$or" = [
+        {
+          eventSource = ["lambda.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "AddPermission",
+            "AddPermission20150331v2",
+            "CreateFunctionUrlConfig",
+            "UpdateFunctionUrlConfig",
+          ]
+        },
+        {
+          eventSource = ["cloudfront.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "UpdateDistribution",
+            "UpdateDistribution2020_05_31",
+            "UpdateDistributionWithStagingConfig",
+            "UpdateFunction",
+            "PublishFunction",
+            "UpdateResponseHeadersPolicy",
+          ]
+        },
+        {
+          eventSource = ["wafv2.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "UpdateWebACL",
+            "DisassociateWebACL",
+            "DeleteWebACL",
+          ]
+        },
+        {
+          eventSource = ["ec2.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "AuthorizeSecurityGroupIngress",
+            "AuthorizeSecurityGroupEgress",
+            "ModifySecurityGroupRules",
+            "CreateLaunchTemplateVersion",
+            "ModifyLaunchTemplate",
+            "ModifyInstanceAttribute",
+            "ModifyInstanceMetadataOptions",
+            "AssociateIamInstanceProfile",
+            "ReplaceIamInstanceProfileAssociation",
+            "ModifyVpcEndpoint",
+            "CreateRoute",
+            "AttachInternetGateway",
+            "CreateVpcPeeringConnection",
+          ]
+        },
+        {
+          eventSource = ["ssm.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "StartSession",
+          ]
+        },
+      ]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "compute_edge_changes" {
+  rule = aws_cloudwatch_event_rule.compute_edge_changes.name
+  arn  = aws_sns_topic.alerts.arn
+}
+
+# Alert-tampering, telemetry-silencing, and DNS-firewall weakening control-plane changes.
+# Split into its own EventBridge rule so every rule pattern stays well below EventBridge's 2048-byte limit.
+# Excludes PutMetricAlarm/PutCompositeAlarm/PutRetentionPolicy (which fire for every alarm/log-group during
+# normal tofu apply runs) while alerting immediately on alarm/log deletion or disabling.
+resource "aws_cloudwatch_event_rule" "alert_tampering_changes" {
+  name        = "${var.name_prefix}-alert-tampering-changes"
+  description = "Destructive CloudWatch alarm/log tampering, Access Analyzer, Budgets, SES receipt rules, and Route 53 DNS Firewall calls"
+  event_pattern = jsonencode({
+    "detail-type" = ["AWS API Call via CloudTrail"]
+    detail = {
+      "$or" = [
+        {
+          eventSource = ["monitoring.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "DisableAlarmActions",
+            "DeleteAlarms",
+            "SetAlarmState",
+          ]
+        },
+        {
+          eventSource = ["logs.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "DeleteMetricFilter",
+            "PutMetricFilter",
+            "DeleteLogGroup",
+            "DeleteSubscriptionFilter",
+          ]
+        },
+        {
+          eventSource = ["access-analyzer.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "DeleteAnalyzer",
+            "CreateArchiveRule",
+            "UpdateArchiveRule",
+          ]
+        },
+        {
+          eventSource = ["budgets.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "DeleteBudget",
+            "DeleteBudgetAction",
+            "UpdateBudgetAction",
+          ]
+        },
+        {
+          eventSource = ["ses.amazonaws.com", "sesv2.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "CreateReceiptRule",
+            "DeleteReceiptRule",
+            "DeleteReceiptRuleSet",
+            "UpdateReceiptRule",
+            "SetActiveReceiptRuleSet",
+          ]
+        },
+        {
+          eventSource = ["route53resolver.amazonaws.com"]
+          readOnly    = [false]
+          eventName = [
+            "CreateFirewallRule",
+            "DisassociateFirewallRuleGroup",
+            "DeleteFirewallRule",
+            "UpdateFirewallRule",
+            "UpdateFirewallConfig",
+            "UpdateFirewallDomains",
+            "DeleteFirewallRuleGroup",
+          ]
+        },
+      ]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "alert_tampering_changes" {
+  rule = aws_cloudwatch_event_rule.alert_tampering_changes.name
+  arn  = aws_sns_topic.alerts.arn
+}
+
+# Alert specifically when PutMetricAlarm or PutCompositeAlarm disables alarm actions (actionsEnabled = false),
+# catching silent alarm neutralization without firing on routine deploy-time alarm updates.
+resource "aws_cloudwatch_event_rule" "alarm_silencing_changes" {
+  name        = "${var.name_prefix}-alarm-silencing-changes"
+  description = "CloudWatch PutMetricAlarm/PutCompositeAlarm calls that disable alarm actions"
+  event_pattern = jsonencode({
+    "detail-type" = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["monitoring.amazonaws.com"]
+      readOnly    = [false]
+      eventName   = ["PutMetricAlarm", "PutCompositeAlarm"]
+      requestParameters = {
+        actionsEnabled = [false]
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "alarm_silencing_changes" {
+  rule = aws_cloudwatch_event_rule.alarm_silencing_changes.name
+  arn  = aws_sns_topic.alerts.arn
+}
+
+# CloudTrail S3 data-event alerting for tampering with the backups bucket (object deletion or Object Lock edits).
+resource "aws_cloudwatch_event_rule" "backups_object_tampering" {
+  count       = var.backups_bucket_name == null || var.backups_bucket_name == "" ? 0 : 1
+  name        = "${var.name_prefix}-backups-object-tampering"
+  description = "CloudTrail S3 data events deleting objects or modifying Object Lock retention/legal hold on the backups bucket"
+  event_pattern = jsonencode({
+    source        = ["aws.s3"]
+    "detail-type" = ["AWS API Call via CloudTrail"]
+    detail = {
+      eventSource = ["s3.amazonaws.com"]
+      eventName = [
+        "DeleteObject",
+        "DeleteObjects",
+        "PutObjectRetention",
+        "PutObjectLegalHold",
+      ]
+      requestParameters = {
+        bucketName = [var.backups_bucket_name]
+      }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "backups_object_tampering" {
+  count = var.backups_bucket_name == null || var.backups_bucket_name == "" ? 0 : 1
+  rule  = aws_cloudwatch_event_rule.backups_object_tampering[0].name
+  arn   = aws_sns_topic.alerts.arn
+}
+
 # ---------------------------------------------------------------- LLM (Bedrock share) budget
 # Alerts only (ADR 5080): no Budgets action. The orchestrator enforces the same cap in code (ADR 5040).
 
@@ -456,9 +773,33 @@ resource "aws_budgets_budget" "bedrock" {
   time_unit    = "MONTHLY"
 
   cost_filter {
-    # Marketplace bills the configured Opus model under its own service name in Cost Explorer.
-    name   = "Service"
-    values = ["Amazon Bedrock", "Claude Opus 5.5 (Amazon Bedrock Edition)"]
+    # Bedrock and Marketplace model SKUs bill under their own service names in Cost Explorer. Keep every Bedrock
+    # service string seen in the account (2026-12-01..17 Cost Explorer): the $1,469.28 actual spend spans
+    # "Amazon Bedrock", "Amazon Bedrock Service", "Claude Opus 5.5 (Amazon Bedrock Edition)" and
+    # "Claude Sonnet 5.5 (Amazon Bedrock Edition)"; lower-volume model SKUs are included so new models are tracked
+    # without another budget edit.
+    name = "Service"
+    values = [
+      "Amazon Bedrock",
+      "Amazon Bedrock Service",
+      "Claude Haiku 5.5 (Amazon Bedrock Edition)",
+      "Claude Opus 5.5 (Amazon Bedrock Edition)",
+      "Claude Sonnet 5 (Amazon Bedrock Edition)",
+      "Claude Sonnet 5.5 (Amazon Bedrock Edition)",
+      "OpenAI GPT-6 Luna (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.1 Terra (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.2 Astra (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.2 Sol (Amazon Bedrock Edition)",
+      "OpenAI GPT-6.3 Astra (Amazon Bedrock Edition)",
+    ]
+  }
+
+  notification {
+    comparison_operator       = "GREATER_THAN"
+    threshold                 = 50
+    threshold_type            = "PERCENTAGE"
+    notification_type         = "ACTUAL"
+    subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
   }
 
   notification {
@@ -473,8 +814,43 @@ resource "aws_budgets_budget" "bedrock" {
     comparison_operator       = "GREATER_THAN"
     threshold                 = 100
     threshold_type            = "PERCENTAGE"
+    notification_type         = "ACTUAL"
+    subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
+  }
+
+  notification {
+    comparison_operator       = "GREATER_THAN"
+    threshold                 = 100
+    threshold_type            = "PERCENTAGE"
     notification_type         = "FORECASTED"
     subscriber_sns_topic_arns = [aws_sns_topic.alerts.arn]
+  }
+}
+
+# AWS Cost Anomaly Detection: daily alerts when any service jumps by $50 or more against its own baseline.
+# Uses an EMAIL subscriber directly so the SNS topic policy needs no Cost Anomaly Detection principal.
+resource "aws_ce_anomaly_monitor" "services" {
+  name              = "${var.name_prefix}-services"
+  monitor_type      = "DIMENSIONAL"
+  monitor_dimension = "SERVICE"
+}
+
+resource "aws_ce_anomaly_subscription" "daily" {
+  name             = "${var.name_prefix}-daily-anomalies"
+  frequency        = "DAILY"
+  monitor_arn_list = [aws_ce_anomaly_monitor.services.arn]
+
+  subscriber {
+    type    = "EMAIL"
+    address = var.alert_email
+  }
+
+  threshold_expression {
+    dimension {
+      key           = "ANOMALY_TOTAL_IMPACT_ABSOLUTE"
+      match_options = ["GREATER_THAN_OR_EQUAL"]
+      values        = ["50"]
+    }
   }
 }
 
@@ -525,9 +901,29 @@ resource "aws_cloudwatch_metric_alarm" "api_alert" {
   metric_name         = each.value.metric
   statistic           = "Sum"
   period              = 300
-  evaluation_periods  = 1
+  evaluation_periods  = each.value.evaluation_periods
+  datapoints_to_alarm = each.value.datapoints_to_alarm
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+}
+
+# Hygiene is the most expensive Lambda (10 GB x long runtimes): alert when its average invocation duration
+# stays above 120 s for 6 of the last 12 five-minute periods, catching performance regressions early.
+resource "aws_cloudwatch_metric_alarm" "hygiene_duration" {
+  count               = var.hygiene_function_name == null || var.hygiene_function_name == "" ? 0 : 1
+  alarm_name          = "${var.name_prefix}-hygiene-duration"
+  alarm_description   = "hygiene average Duration > 120 s over 6 of 12 five-minute periods."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Duration"
+  dimensions          = { FunctionName = var.hygiene_function_name }
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = local.sustained_periods
+  datapoints_to_alarm = local.sustained_datapoints
+  threshold           = 120000
+  comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
 }

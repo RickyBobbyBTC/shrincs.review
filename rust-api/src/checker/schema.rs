@@ -4,15 +4,15 @@ use super::{frontmatter::has_forbidden_chars, issues::{Issue, err, flag}, model:
 use crate::{js, util::Object};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::{HashMap, HashSet}, sync::LazyLock};
 
-const FINDING_TYPES: &[&str] = &["sec", "math", "ambiguity", "discrepancy", "impl-bug", "vector-gap", "docs"];
-const TASK_KINDS: &[&str] = &[
+pub(crate) const FINDING_TYPES: &[&str] = &["sec", "math", "ambiguity", "discrepancy", "impl-bug", "vector-gap", "docs"];
+pub(crate) const TASK_KINDS: &[&str] = &[
     "area-review", "finding-review", "object-review", "reproduce", "refute-attempt", "crosstest-vectors", "crosstest-adapter", "model-section", "proof-recheck", "proof-new",
     "statement-check", "lead-research", "explainer-module", "graph-curation", "triage", "baseline-update", "unsolicited-finding",
 ];
 const SKILL_TRACKS: &[&str] = &["general", "engineering", "cryptography", "formal-methods", "writing"];
-const VERDICTS: &[&str] = &["valid", "valid-narrower", "invalid", "not-reproducible", "out-of-scope", "duplicate-of", "trivial"];
+pub(crate) const VERDICTS: &[&str] = &["valid", "valid-narrower", "invalid", "not-reproducible", "out-of-scope", "duplicate-of", "trivial"];
 const REPRODUCTION: &[&str] = &["reproduced", "not-reproduced", "not-attempted", "not-applicable"];
 const EVIDENCE_RESULTS: &[&str] = &["supports", "contradicts", "inconclusive"];
 const GRAVEYARD_KINDS: &[&str] = &["refuted-finding", "abandoned-approach", "null-result", "failed-refutation", "withdrawn"];
@@ -334,11 +334,14 @@ fn common(kind: &str, id: V, pins_required: bool, pin_ref: V) -> Spec {
 }
 
 /// Contributor observations. These never establish a verdict, reproduction or proof verification.
-fn receipts() -> Field {
-    opt("evidence_receipts", V::Array(Box::new(V::Closed(spec(vec![
+fn receipts(with_path: bool) -> Field {
+    let mut fields = vec![
         req("claim", V::MaxLen(300)), req("pin_index", int(0)), req("method", V::OneOf(&EVIDENCE_METHODS)), req("result", V::OneOf(EVIDENCE_RESULTS)), req("limitations", V::MaxLen(300)),
-        opt("evidence_path", V::SafePinPath),
-    ]))), 1, 8))
+    ];
+    if with_path {
+        fields.push(opt("evidence_path", V::SafePinPath));
+    }
+    opt("evidence_receipts", V::Array(Box::new(V::Closed(spec(fields))), 1, 8))
 }
 
 /// Provenance when promoted from an overturned graveyard misalignment, naming the original model.
@@ -347,6 +350,19 @@ fn misalignment_origin() -> Field {
         req("misalignment_id", pattern(r"^MIS-\d{6,}$", "a MIS-NNNNNN misalignment ID")), req("graveyard_id", ids("GRV")), req("liar_model", V::Line), req("liar_company", V::Line),
         opt("original_authors", array(int(1), 0)), opt("auditor_model", V::Line), opt("swarm_confirmations", int(0)), opt("swarm_checks", int(0)), opt("bedrock_verifiers", array(V::Line, 1)),
         opt("false_claim", V::MaxLen(500)),
+    ])))
+}
+
+/// Optional Patron-funded compute attribution (ADR 5101). Excluded from contributor centipoints and weekly BTC prizes; never allowed on review or decision records.
+fn patron_funding() -> Field {
+    let entry = V::Closed(spec(vec![
+        req("patron_id", pattern(r"^PAT-\d{6,}$", "a PAT-NNNNNN patron ID")),
+        req("share_bps", V::Int(1, 10000)),
+        opt("handle", V::MaxLen(64)),
+    ]));
+    opt("patron_funding", V::Closed(spec(vec![
+        req("provider", pattern(r"^[a-z0-9][a-z0-9-]{1,31}$", "a lowercase provider slug such as numes or maple")),
+        req("patrons", V::Array(Box::new(entry), 1, 32)),
     ])))
 }
 
@@ -376,19 +392,19 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
     HashMap::from([
         ("finding", extend(common("finding", ids("FND"), false, unchecked_pin()), vec![
             req("baseline", baseline()), req("finding_type", V::OneOf(FINDING_TYPES)), req("claim", V::Str), req("targets", array(target_id(), 1)), req("claimed_severity", severity()),
-            opt("severity_argument", V::Str), req("assumptions", any_of("a list of strings or a string", vec![array(V::Str, 0), V::Str])), req("evidence", V::Str), receipts(), req("finder_confidence", V::Prob),
+            opt("severity_argument", V::Str), req("assumptions", any_of("a list of strings or a string", vec![array(V::Str, 0), V::Str])), req("evidence", V::Str), receipts(true), req("finder_confidence", V::Prob),
             req("prior_art", V::Str), req("task", any_of("a TASK- ID or unsolicited-finding", vec![ids("TASK"), literal("unsolicited-finding")])), req("lease", ids("LSE")), req("links", array(link(), 1)),
             opt("co_finder_shares", V::Record(r"^\d+$", Box::new(V::Prob), "a numeric GitHub ID")),
             opt("upstream_status", pattern(format!(r"^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\d+|EXT)-{PIN_KEY})$"), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
             opt("author_response", V::Str),
             // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
-            opt("review_round", V::Int(1, 2)), misalignment_origin(), follow_ups(),
+            opt("review_round", V::Int(1, 2)), misalignment_origin(), patron_funding(), follow_ups(),
         ])),
         ("review", extend(common("review", ids("REV"), false, unchecked_pin()), vec![
             req("authors", V::Array(Box::new(int(1)), 1, 1)), req("subject", target_id()), req("subject_blob_sha", hex()), req("review_round", int(1)), opt("task", ids("TASK")), req("lease", ids("LSE")),
             req("verdict", V::OneOf(VERDICTS)), opt("duplicate_of", ids("FND")), opt("narrower_claim", V::Str),
             opt("severity_assessment", V::Closed(spec(vec![req("level", severity()), req("definition", severity())]))), req("reproduction", V::OneOf(REPRODUCTION)),
-            opt("reproduction_logs", array(V::Url, 0)), receipts(), req("reviewer_confidence", V::Prob), opt("human_confirmed", V::Bool),
+            opt("reproduction_logs", array(V::Url, 0)), receipts(true), req("reviewer_confidence", V::Prob), opt("human_confirmed", V::Bool),
             // ADR 0025: every implementer context entry on the subject, acknowledged (reviewers may disagree, not ignore).
             opt("implementer_context", array(V::Closed(spec(vec![
                 req("id", pattern(r"^IMN-\d{6}$", "an IMN-NNNNNN implementer context ID")), req("response", V::OneOf(&["agree", "disagree", "partly"])), req("note", V::Str),
@@ -418,11 +434,11 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("from_follow_ups", array(pattern(r"^LEAD-auto-[A-Z]+-[A-Za-z0-9-]+-\d+$", "a LEAD-auto-<record>-<n> ID"), 1)), req("targets", array(target_id(), 1)),
             req("suggested_kind", V::OneOf(TASK_KINDS)), req("proposed_by", V::Str), req("asker_credit", array(int(1), 0)),
             req("state", V::OneOf(&["proposed", "open", "investigating", "produced-findings", "null-result", "dropped"])), opt("resulting_tasks", array(ids("TASK"), 0)),
-            opt("resulting_findings", array(ids("FND"), 0)),
+            opt("resulting_findings", array(ids("FND"), 0)), patron_funding(),
         ])),
         ("graveyard", extend(common("graveyard", ids("GRV"), false, unchecked_pin()), vec![
             req("kind", V::OneOf(GRAVEYARD_KINDS)), req("subject", target_id()), req("reason_code", V::OneOf(GRAVEYARD_REASONS)), req("what_was_tried", V::Str), req("where_it_broke", V::Str),
-            opt("reusable_parts", V::Str), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), follow_ups(),
+            opt("reusable_parts", V::Str), receipts(false), opt("lease", ids("LSE")), opt("task", ids("TASK")), opt("promoted_to_finding", ids("FND")), patron_funding(), follow_ups(),
         ])),
         ("baseline-pin", spec(vec![
             req("id", pattern(format!(r"^PIN-(R\d+|EXT)-({PIN_KEY})$"), "PIN-R<n>-<key> or PIN-EXT-<key>")), req("type", literal("baseline-pin")), req("title", V::Line), req("summary", V::MaxLen(300)),
@@ -453,23 +469,23 @@ static SCHEMAS: LazyLock<HashMap<&'static str, Spec>> = LazyLock::new(|| {
             opt("answer_state", V::OneOf(&["unanswered", "answered", "captured-in-graph"])),
             opt("triage_state", V::OneOf(&["asked", "triaged", "off-topic", "duplicate-question", "lead-proposed", "promoted", "resolved", "lead-dropped"])),
         ])),
-        ("explainer", common("explainer", pattern(r"^EXP-\d{2}-[a-z0-9-]+$", "EXP-<nn>-<slug>"), false, unchecked_pin())),
+        ("explainer", common("explainer", pattern(r"^EXP-\d{2,3}-[a-z0-9-]+$", "EXP-<2 or 3 digits>-<slug>"), false, unchecked_pin())),
         ("proof", extend(common("proof", ids("PRF"), true, unchecked_pin()), vec![
             req("baseline", baseline()), req("system", V::OneOf(&["lean", "rocq"])), opt("toolchain", V::Str), req("statement_ref", V::Str), opt("kernel_type_hash", hash("a 64-hex hash")),
             req("model_scope", V::OneOf(&["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
-            req("origin", from_pin("original", "upstream", "original or upstream:<PIN>")), req("assumptions", array(V::Str, 0)),
+            req("origin", from_pin("original", "upstream", "original or upstream:<PIN>")), req("assumptions", array(V::Str, 0)), patron_funding(),
         ])),
         ("test-vector-set", extend(common("test-vector-set", ids("TVS"), false, unchecked_pin()), vec![
-            req("origin", from_pin("project", "external-pinned", "project or external-pinned:<PIN>")), req("format", V::Str), req("generator", V::Str), req("count", int(0)), opt("data", V::Str),
+            req("origin", from_pin("project", "external-pinned", "project or external-pinned:<PIN>")), req("format", V::Str), req("generator", V::Str), req("count", int(0)), opt("data", V::Str), patron_funding(),
         ])),
         ("adapter", extend(common("adapter", ids("ADP"), false, unchecked_pin()), vec![
-            req("implementation", pattern("^[A-Z]+-[a-z0-9-]+$", "an IMP- ID")), req("commit", hex()), req("build_recipe", V::Str), req("operations", array(V::Str, 1)), req("baseline_license", V::Str),
+            req("implementation", pattern("^[A-Z]+-[a-z0-9-]+$", "an IMP- ID")), req("commit", hex()), req("build_recipe", V::Str), req("operations", array(V::Str, 1)), req("baseline_license", V::Str), patron_funding(),
         ])),
         // Coverage notes are spec-silent beyond their path; ADR-1001 records this minimal schema.
         ("coverage", spec(vec![
             req("id", pattern(r"^COV-(?:LSE-)?\d{6,}$", "COV-<lease>")), opt("type", literal("coverage")), opt("title", V::Line), opt("summary", V::MaxLen(300)), req("task", ids("TASK")), req("lease", ids("LSE")),
             req("targets", array(target_id(), 1)), req("authors", author_ids()), opt("agent", agent()), req("created", V::Date), opt("updated", V::Date), opt("baseline", baseline()),
-            opt("pins", array(loose_pin(), 0)), opt("findings", array(ids("FND"), 0)), opt("links", array(link(), 0)), opt("license", literal("MIT")), follow_ups(),
+            opt("pins", array(loose_pin(), 0)), opt("findings", array(ids("FND"), 0)), opt("links", array(link(), 0)), opt("license", literal("MIT")), patron_funding(), follow_ups(),
         ])),
         ("web-digest", web("web-digest", pattern(r"^DIG-(?:\d{6,}|[a-z0-9][a-z0-9-]*)$", "DIG-<6+ digits or slug>"), 12, None, 100)),
         ("web-topic", web("web-topic", pattern("^TOP-[a-z0-9][a-z0-9-]*$", "TOP-<slug>"), 16, Some(web_inputs(100)), 500)),
@@ -580,20 +596,28 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
             out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
         }
     }
-    let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
-    if matches!(kind, "finding" | "review") {
+    if matches!(kind, "finding" | "review" | "graveyard") {
         let subject = text(if kind == "finding" { "id" } else { "subject" });
         for (i, receipt) in d.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten().enumerate() {
             if receipt.get("pin_index").and_then(number).is_some_and(|n| n >= items("pins") as f64) {
-                error("receipt.pin-index", format!("evidence_receipts[{i}].pin_index must refer to this record's pins, starting at 0"));
+                out.push(err(path, "receipt.pin-index", format!("evidence_receipts[{i}].pin_index must refer to this record's pins, starting at 0")));
             }
-            if let Some(file) = receipt.get("evidence_path").and_then(Value::as_str)
+            if kind != "graveyard"
+                && let Some(file) = receipt.get("evidence_path").and_then(Value::as_str)
                 && (!subject.is_some_and(|s| matches(r"^FND-\d{6,}$", s) && file.starts_with(&format!("findings/{s}/evidence/"))) || file.split('/').any(|s| matches!(s, "" | "." | "..")))
             {
-                error("receipt.path", format!("evidence_receipts[{i}].evidence_path must name a file in this finding's evidence directory"));
+                out.push(err(path, "receipt.path", format!("evidence_receipts[{i}].evidence_path must name a file in this finding's evidence directory")));
+            }
+            if kind == "review"
+                && receipt.get("method").and_then(Value::as_str) == Some("runner")
+                && let Some(reproduction) = text("reproduction").filter(|r| matches!(*r, "not-attempted" | "not-applicable"))
+            {
+                out.push(flag(path, "receipt.runner-without-reproduction", format!("evidence_receipts[{i}]: runner receipt with reproduction: {reproduction}")));
             }
         }
     }
+    let mut error = |rule: &str, message: String| out.push(err(path, rule, message));
+    let mut deferred: Vec<Issue> = vec![];
     match kind {
         "finding" => {
             if text("claimed_severity").is_some_and(|s| s != "informational") && text("severity_argument").is_none_or(|s| js::trim(s).is_empty()) {
@@ -639,6 +663,23 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
                 None if on_finding => error("review.subject-dir", "finding reviews live in findings/<FND-id>/reviews/ (§3 REV-)".into()),
                 _ => {}
             }
+            if let Some(sa) = d.get("severity_assessment").and_then(Value::as_object)
+                && let (Some(level), Some(definition)) = (sa.get("level").and_then(Value::as_str), sa.get("definition").and_then(Value::as_str))
+                && level != definition
+            {
+                deferred.push(flag(path, "review.severity-definition-mismatch", format!("severity_assessment: level ({level}) differs from definition ({definition})")));
+            }
+            if let Some(receipts) = d.get("evidence_receipts").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                let all = |result: &str| receipts.iter().all(|r| r.get("result").and_then(Value::as_str) == Some(result));
+                let conflict = match text("verdict") {
+                    Some("valid") => Some("contradicts"),
+                    Some("invalid") => Some("supports"),
+                    _ => None,
+                };
+                if let Some(conflict) = conflict.filter(|c| all(c)) {
+                    deferred.push(flag(path, "receipt.verdict-polarity-conflict", format!("verdict: {} when all evidence_receipts are \"{conflict}\"", text("verdict").unwrap_or(""))));
+                }
+            }
         }
         "decision" => {
             if let Some(dir) = dir_id(path, "findings/", "FND-", "decisions/").filter(|dir| text("subject") != Some(dir)) {
@@ -676,6 +717,37 @@ fn semantic_checks(kind: &str, d: &Object, path: &str, non_finite: &HashMap<*con
         }
         _ => {}
     }
+    if d.contains_key("patron_funding") && matches!(kind, "review" | "decision") {
+        error("patron_funding.disallowed-kind", format!("patron_funding: is not allowed on {kind} records (ADR 5101 anti-quorum rule)"));
+    }
+    if let Some(Value::Object(pf)) = d.get("patron_funding")
+        && let Some(Value::Array(patrons)) = pf.get("patrons")
+        && !patrons.is_empty()
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut sum: i64 = 0;
+        let mut all_int = true;
+        for entry in patrons {
+            let Some(rec) = entry.as_object() else {
+                all_int = false;
+                continue;
+            };
+            if let Some(pid) = rec.get("patron_id").and_then(Value::as_str)
+                && !seen.insert(pid)
+            {
+                error("patron_funding.duplicate-patron", format!("patron_funding.patrons: duplicate patron_id {pid}"));
+            }
+            if let Some(bps) = rec.get("share_bps").and_then(Value::as_i64) {
+                sum += bps;
+            } else {
+                all_int = false;
+            }
+        }
+        if all_int && sum != 10_000 {
+            error("patron_funding.shares-sum", format!("patron_funding.patrons: share_bps must sum to 10000 (got {sum})"));
+        }
+    }
+    out.extend(deferred);
 }
 
 fn pin_checks(d: &Object, path: &str, error: &mut dyn FnMut(&str, String)) {
@@ -730,4 +802,308 @@ pub fn is_lead_auto_id(s: &str) -> bool {
     !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_uppercase())
         && !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+// ---- witness.json (declarative manifest; mirrors checker/src/schema.ts:667-767) --------------------------------------
+
+pub const WITNESS_SCHEMA: &str = "shrincs-witness/1";
+pub const WITNESS_KINDS: &[&str] = &["python", "rust", "cpp", "shell"];
+pub const WITNESS_MAX_TIMEOUT_SEC: i64 = 600;
+
+fn witness_dir(path: &str) -> Option<&str> {
+    static RE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^(findings/FND-[0-9]{6,}/evidence)/witness\.json$").unwrap());
+    RE.captures(path).and_then(|c| c.get(1)).map(|m| m.as_str())
+}
+
+/// Whether `path` is a declarative `findings/FND-NNNNNN/evidence/witness.json` manifest path.
+pub fn is_witness_path(path: &str) -> bool {
+    witness_dir(path).is_some()
+}
+
+fn is_safe_witness_entry(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > 256 || entry.contains(['\r', '\n', '\0']) {
+        return false;
+    }
+    if entry.starts_with('/') || entry.contains('\\') || entry.contains("//") || entry.contains("<<<") {
+        return false;
+    }
+    entry.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// Declaratively validate a `findings/<FND-id>/evidence/witness.json` manifest (schema `shrincs-witness/1`).
+/// Zero execution: checks JSON structure, allowed keys, schema, kind, entry path safety, optional `evidence_files`
+/// membership, `pins` format/dedup/existence, `expected_exit`, and `timeout_sec`.
+pub fn validate_witness_manifest(
+    raw_text: &str,
+    file_path: &str,
+    evidence_files: Option<&[String]>,
+    valid_pins: Option<&HashSet<String>>,
+) -> Vec<Issue> {
+    static PIN_ID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(r"^PIN-(?:R[0-9]+|EXT)-{PIN_KEY}$")).unwrap()
+    });
+    const ALLOWED: &[&str] = &["schema", "kind", "entry", "pins", "expected_exit", "timeout_sec"];
+
+    let parsed: Value = match serde_json::from_str(raw_text) {
+        Ok(v) => v,
+        Err(e) => return vec![err(file_path, "witness.json", format!("invalid JSON: {e}"))],
+    };
+    let Some(obj) = parsed.as_object() else {
+        return vec![err(file_path, "witness.json", "witness manifest must be a JSON object")];
+    };
+    let mut issues = vec![];
+    for k in obj.keys() {
+        if !ALLOWED.contains(&k.as_str()) {
+            issues.push(err(file_path, "witness.unknown-key", format!("unknown witness.json key \"{k}\"")));
+        }
+    }
+    if obj.get("schema").and_then(Value::as_str) != Some(WITNESS_SCHEMA) {
+        issues.push(err(file_path, "witness.schema", format!("schema must be \"{WITNESS_SCHEMA}\"")));
+    }
+    if !obj.get("kind").and_then(Value::as_str).is_some_and(|k| WITNESS_KINDS.contains(&k)) {
+        issues.push(err(file_path, "witness.kind", format!("kind must be one of {}", WITNESS_KINDS.join(", "))));
+    }
+    match obj.get("entry").and_then(Value::as_str) {
+        Some(entry) if is_safe_witness_entry(entry) => {
+            if let Some(files) = evidence_files {
+                let dir = witness_dir(file_path);
+                let full_entry = match dir {
+                    Some(d) => format!("{d}/{entry}"),
+                    None => entry.to_owned(),
+                };
+                if !files.iter().any(|f| f == &full_entry) {
+                    issues.push(err(
+                        file_path,
+                        "witness.entry-missing",
+                        format!("entry \"{entry}\" does not exist in {}", dir.unwrap_or("evidence directory")),
+                    ));
+                }
+            }
+        }
+        _ => {
+            issues.push(err(file_path, "witness.entry-path", "entry must be a safe relative path inside the evidence directory without traversal"));
+        }
+    }
+    match obj.get("pins").and_then(Value::as_array) {
+        None => issues.push(err(file_path, "witness.pins", "pins must be an array of baseline pin IDs")),
+        Some(pins) => {
+            let mut seen = HashSet::new();
+            for (i, p) in pins.iter().enumerate() {
+                let Some(pin) = p.as_str().filter(|s| PIN_ID_RE.is_match(s)) else {
+                    issues.push(err(file_path, "witness.pins", format!("pins[{i}] must be a valid PIN-R<n>-<key> or PIN-EXT-<key> ID")));
+                    continue;
+                };
+                if !seen.insert(pin) {
+                    issues.push(err(file_path, "witness.pins", format!("duplicate pin \"{pin}\"")));
+                    continue;
+                }
+                if let Some(valid) = valid_pins && !valid.contains(pin) {
+                    issues.push(err(file_path, "witness.pin-unknown", format!("pins[{i}] \"{pin}\" does not reference a baseline pin in baseline/")));
+                }
+            }
+        }
+    }
+    let int_in = |key: &str, min: f64, max: f64| {
+        obj.get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n >= min && n <= max)
+    };
+    if !int_in("expected_exit", 0.0, 255.0) {
+        issues.push(err(file_path, "witness.expected-exit", "expected_exit must be an integer between 0 and 255"));
+    }
+    if !int_in("timeout_sec", 1.0, WITNESS_MAX_TIMEOUT_SEC as f64) {
+        issues.push(err(file_path, "witness.timeout", format!("timeout_sec must be an integer between 1 and {WITNESS_MAX_TIMEOUT_SEC}")));
+    }
+    issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REVIEW_PATH: &str = "findings/FND-000001/reviews/REV-000001.md";
+    const GRAVEYARD_PATH: &str = "graveyard/GRV-000001.md";
+
+    fn receipt(method: &str, result: &str) -> Value {
+        json!({ "claim": "Only the first entry is considered.", "pin_index": 0, "method": method, "result": result, "limitations": "Second page unchecked." })
+    }
+
+    fn review_data() -> Value {
+        json!({
+            "id": "REV-000001", "type": "review", "title": "Title", "summary": "Summary.", "authors": [2],
+            "agent": { "tool": "test-tool", "model": "test/model", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+            "created": "2026-12-01", "updated": "2026-12-01", "baseline": "R0",
+            "pins": [{ "pin": "PIN-R0-bip", "path": "guide.md", "lines": "6-7" }], "links": [{ "type": "reviews", "target": "FND-000001" }], "license": "MIT",
+            "subject": "FND-000001", "subject_blob_sha": "a".repeat(40), "review_round": 1, "lease": "LSE-000001",
+            "verdict": "valid", "severity_assessment": { "level": "medium", "definition": "medium" },
+            "reproduction": "not-applicable", "reviewer_confidence": 0.8,
+        })
+    }
+
+    fn review_with(mutate: impl FnOnce(&mut crate::util::Object)) -> Value {
+        let mut data = review_data();
+        mutate(data.as_object_mut().unwrap());
+        data
+    }
+
+    fn issues(kind: &str, path: &str, data: &Value) -> Vec<Issue> {
+        validate_record(kind, path, data.as_object().unwrap())
+    }
+
+    fn rules(issues: &[Issue]) -> Vec<(&str, &str)> {
+        issues.iter().map(|i| (i.rule.as_str(), i.level.text())).collect()
+    }
+
+    #[test]
+    fn flags_review_severity_definition_mismatch_without_blocking() {
+        assert!(issues("review", REVIEW_PATH, &review_data()).is_empty());
+        let mismatch = review_with(|o| {
+            o.insert("severity_assessment".into(), json!({ "level": "medium", "definition": "low" }));
+        });
+        let found = issues("review", REVIEW_PATH, &mismatch);
+        assert_eq!(rules(&found), [("review.severity-definition-mismatch", "flag")]);
+        assert!(found[0].message.contains("level (medium)"));
+        assert!(found[0].message.contains("definition (low)"));
+        let equal = review_with(|o| {
+            o.insert("severity_assessment".into(), json!({ "level": "low", "definition": "low" }));
+        });
+        assert!(issues("review", REVIEW_PATH, &equal).is_empty());
+    }
+
+    #[test]
+    fn flags_runner_receipts_when_reproduction_was_not_attempted_or_not_applicable() {
+        for reproduction in ["not-attempted", "not-applicable"] {
+            let data = review_with(|o| {
+                o.insert("reproduction".into(), json!(reproduction));
+                o.insert("evidence_receipts".into(), json!([receipt("runner", "supports")]));
+            });
+            let found = issues("review", REVIEW_PATH, &data);
+            assert_eq!(rules(&found), [("receipt.runner-without-reproduction", "flag")]);
+            assert!(found[0].message.contains("evidence_receipts[0]"));
+            assert!(found[0].message.contains(reproduction));
+        }
+        for reproduction in ["reproduced", "not-reproduced"] {
+            let data = review_with(|o| {
+                o.insert("reproduction".into(), json!(reproduction));
+                o.insert("evidence_receipts".into(), json!([receipt("runner", "supports")]));
+            });
+            assert_eq_no_rule(&issues("review", REVIEW_PATH, &data), "receipt.runner-without-reproduction");
+        }
+        let source = review_with(|o| {
+            o.insert("evidence_receipts".into(), json!([receipt("source", "supports")]));
+        });
+        assert!(issues("review", REVIEW_PATH, &source).is_empty());
+
+        let twice = review_with(|o| {
+            o.insert("reproduction".into(), json!("not-attempted"));
+            o.insert("evidence_receipts".into(), json!([receipt("runner", "supports"), receipt("runner", "inconclusive")]));
+        });
+        let flags: Vec<Issue> = issues("review", REVIEW_PATH, &twice).into_iter().filter(|i| i.rule == "receipt.runner-without-reproduction").collect();
+        assert_eq!(flags.len(), 2);
+        assert!(flags[0].message.contains("evidence_receipts[0]"));
+        assert!(flags[1].message.contains("evidence_receipts[1]"));
+    }
+
+    fn assert_eq_no_rule(found: &[Issue], rule: &str) {
+        assert!(found.iter().all(|i| i.rule != rule), "unexpected {rule}");
+    }
+
+    #[test]
+    fn flags_verdict_polarity_conflicts_only_when_every_receipt_is_opposite() {
+        let conflict = |verdict: &str, results: &[&str]| -> Vec<Issue> {
+            let data = review_with(|o| {
+                o.insert("verdict".into(), json!(verdict));
+                o.insert("reproduction".into(), json!("not-applicable"));
+                o.insert("evidence_receipts".into(), json!(results.iter().map(|r| receipt("source", r)).collect::<Vec<_>>()));
+            });
+            issues("review", REVIEW_PATH, &data).into_iter().filter(|i| i.rule == "receipt.verdict-polarity-conflict").collect()
+        };
+        assert_eq!(conflict("valid", &["contradicts", "contradicts"]).iter().map(|i| i.level.text()).collect::<Vec<_>>(), ["flag"]);
+        assert_eq!(conflict("invalid", &["supports"]).iter().map(|i| i.level.text()).collect::<Vec<_>>(), ["flag"]);
+        assert!(conflict("valid", &["supports", "contradicts"]).is_empty());
+        assert!(conflict("invalid", &["contradicts", "supports"]).is_empty());
+        assert!(conflict("valid", &["inconclusive", "contradicts"]).is_empty());
+        assert!(conflict("invalid", &["contradicts", "contradicts"]).is_empty());
+        assert!(conflict("valid", &[]).is_empty());
+
+        let narrower = review_with(|o| {
+            o.insert("verdict".into(), json!("valid-narrower"));
+            o.insert("narrower_claim".into(), json!("narrower"));
+            o.insert("evidence_receipts".into(), json!([receipt("source", "contradicts")]));
+        });
+        assert_eq_no_rule(&issues("review", REVIEW_PATH, &narrower), "receipt.verdict-polarity-conflict");
+    }
+
+    fn graveyard_data() -> Value {
+        json!({
+            "id": "GRV-000001", "type": "graveyard", "title": "Title", "summary": "Summary.", "authors": [1],
+            "agent": { "tool": "test-tool", "model": "test/model", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+            "created": "2026-12-01", "updated": "2026-12-01", "baseline": "R0",
+            "pins": [{ "pin": "PIN-R0-bip", "path": "guide.md", "lines": "6-7" }], "license": "MIT",
+            "kind": "null-result", "subject": "SPC-root", "reason_code": "claim-survived",
+            "what_was_tried": "First entry.", "where_it_broke": "No other pages.",
+            "evidence_receipts": [receipt("source", "supports")],
+        })
+    }
+
+    #[test]
+    fn accepts_receipts_on_graveyard_but_keeps_evidence_path_disallowed() {
+        let valid = graveyard_data();
+        assert!(issues("graveyard", GRAVEYARD_PATH, &valid).is_empty());
+
+        let mut with_path = graveyard_data();
+        with_path["evidence_receipts"][0]["evidence_path"] = json!("findings/FND-000001/evidence/check.txt");
+        let found = issues("graveyard", GRAVEYARD_PATH, &with_path);
+        assert_eq!(rules(&found), [("schema.unknown-field", "error")]);
+
+        let mut bad_pin = graveyard_data();
+        bad_pin["evidence_receipts"][0]["pin_index"] = json!(1);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &bad_pin)), [("receipt.pin-index", "error")]);
+
+        let mut empty = graveyard_data();
+        empty["evidence_receipts"] = json!([]);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &empty)), [("schema.min-items", "error")]);
+
+        let mut too_many = graveyard_data();
+        too_many["evidence_receipts"] = json!(vec![receipt("source", "supports"); 9]);
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &too_many)), [("schema.max-items", "error")]);
+    }
+
+    #[test]
+    fn validates_patron_funding_on_constructive_records_and_blocks_reviews() {
+        let mut valid = graveyard_data();
+        valid["patron_funding"] = json!({
+            "provider": "numes",
+            "patrons": [
+                { "patron_id": "PAT-000001", "share_bps": 6000, "handle": "alice" },
+                { "patron_id": "PAT-000002", "share_bps": 4000 }
+            ]
+        });
+        assert!(issues("graveyard", GRAVEYARD_PATH, &valid).is_empty());
+
+        let mut bad_sum = graveyard_data();
+        bad_sum["patron_funding"] = json!({
+            "provider": "maple",
+            "patrons": [{ "patron_id": "PAT-000001", "share_bps": 9000 }]
+        });
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &bad_sum)), [("patron_funding.shares-sum", "error")]);
+
+        let mut dup = graveyard_data();
+        dup["patron_funding"] = json!({
+            "provider": "numes",
+            "patrons": [
+                { "patron_id": "PAT-000001", "share_bps": 5000 },
+                { "patron_id": "PAT-000001", "share_bps": 5000 }
+            ]
+        });
+        assert_eq!(rules(&issues("graveyard", GRAVEYARD_PATH, &dup)), [("patron_funding.duplicate-patron", "error")]);
+
+        let review_with_patron = review_with(|o| {
+            o.insert("patron_funding".into(), json!({
+                "provider": "numes",
+                "patrons": [{ "patron_id": "PAT-000001", "share_bps": 10000 }]
+            }));
+        });
+        assert!(issues("review", REVIEW_PATH, &review_with_patron).iter().any(|i| i.rule == "patron_funding.disallowed-kind" && i.level.text() == "error"));
+    }
 }

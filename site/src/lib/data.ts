@@ -4,20 +4,21 @@ import { GITHUB_LOGIN_RE, profileKeys } from "./profile-urls.ts";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, supersessions,
+  STRATA, buildLocusIndex, classifyRecordMission, deriveFinding, deriveFollowUps, hasUnverifiedExecutionCaveat, isReversalEvent, missionMultiplier, normalizeModelCompany, parseFrontMatter, deriveGraveyard, deriveNodeStatus, emptySnapshot, escalationClosedFromSnapshot, loadPolicy, loadRepo, requireFinalAutoReviewFromSnapshot, reviewRecordedAtFromSnapshot, supersessions,
   type ApiSnapshot, type DecisionFrontMatter, type DerivedLead, type CommonFrontMatter, type DeriveContext, type DerivedGraveyardEntry, type FindingBundle,
   type FindingOutcome, type FindingState, type Link, type MisalignmentOrigin, type MissionTier, type NodeStatus, type PinRef, type PointsPolicy, type Policy, type RecordFile, type RepoContent,
   type ReviewFrontMatter, type ReviewerInfo, type Severity, type SnapshotDesignation, type SnapshotExecutionAttestation, type SnapshotImplementerEntry, type SnapshotIntake, type SnapshotPerson, type SnapshotQuestion, type SnapshotTaskLive, type Stratum, type TaskFrontMatter,
   type TaskState, type Tier,
 } from "@shrincs/checker";
 import { API_SNAPSHOT, CONTENT_ROOT, REPO_ROOT, config } from "./config.ts";
-import { readPreloadedRepo } from "./preload.ts";
+import { computeAskMentionsIndex, readPreloadedRepo, type PreloadedAskMentionsIndex } from "./preload.ts";
+import { earliestLedgerCredits, resolveNodeAuthorAgent, type AgentLike } from "./agent-attribution.ts";
 import { findingGroup } from "./atlas-view.ts";
 import { liveTaskRow } from "./board.ts";
 import { loadProtocolBuild } from "./protocol-build.ts";
 import { subjectsOf, type SubjectKey } from "./subject.ts";
 import {
-  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, classifySplitBucket, classifyTrackEvent, computePersonVelocity, computeWorkSplit,
+  VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, buildEffectiveAtBySeq, classifySplitBucket, classifyTrackEvent, computePersonVelocity, computeWorkSplit,
   isInPrizeWindow, isInRollingWindow, resolveRootEntry, rollingWindowSinceMs,
   type TrackKey, type WorkSplit,
 } from "./leaderboard-telemetry.ts";
@@ -25,6 +26,14 @@ import {
   deriveProofStatus,
   type ProofDesignationLike, type ProofDisplayStatus, type ProofStatusInput,
 } from "./proof-status.ts";
+import { classifyOutcomeMatch, classifyReviewMatch, type MatchResult } from "./review-match.ts";
+import { isSafeSegment } from "./safe-path.ts";
+import {
+  echoReviewFromSnapshot,
+  humanConfirmedFromSnapshot,
+  notCountedFromSnapshot,
+  type SnapshotDeriveExtras,
+} from "./snapshot-derive.ts";
 export { TRACKS } from "./leaderboard-telemetry.ts";
 export {
   VELOCITY_MIN_HOURS, VELOCITY_MIN_ITEMS, type TrackKey, type WorkSplit,
@@ -85,7 +94,9 @@ function noteLogin(id: unknown, login: unknown) {
   const p = person(id);
   if (!p.login && typeof login === "string" && GITHUB_LOGIN_RE.test(login)) p.login = login;
 }
+export const snapshotPeopleById = new Map<number, SnapshotPerson>();
 for (const sp of snapshot.people) {
+  if (!snapshotPeopleById.has(sp.id)) snapshotPeopleById.set(sp.id, sp);
   const p = person(sp.id);
   if (typeof sp.login === "string" && GITHUB_LOGIN_RE.test(sp.login)) p.login = sp.login;
   p.tier = sp.tier;
@@ -97,7 +108,13 @@ for (const sp of snapshot.people) {
   p.tier_inputs = sp.tier_inputs ?? {};
   p.implementer = sp.implementer ?? null;
 }
+export const peopleFileByUid = new Map<number, RepoContent["people"][number]>();
 for (const f of repo.people) {
+  const m = /\/u(\d+)\.md$/.exec(f.path);
+  if (m) {
+    const uid = Number(m[1]);
+    if (!peopleFileByUid.has(uid)) peopleFileByUid.set(uid, f);
+  }
   const id = Number(String(f.data.id ?? f.path.split("/").pop()?.replace(/\.md$/, "")).replace(/^u/, ""));
   noteLogin(id, f.data.login);
 }
@@ -160,9 +177,17 @@ for (const t of repo.tasks) {
   const f = t.data.targets?.find((x) => x.startsWith("FND-"));
   if (f) taskTargetFinding.set(t.data.id, f);
 }
+export const activeLeasesByHolder = new Map<number, ApiSnapshot["leases"]>();
 const activeReviewLeasesByFinding = new Map<string, number>();
 for (const l of snapshot.leases) {
-  if (l.state !== "active" || l.kind !== "finding-review") continue;
+  if (l.state !== "active") continue;
+  let byHolder = activeLeasesByHolder.get(l.holder);
+  if (!byHolder) {
+    byHolder = [];
+    activeLeasesByHolder.set(l.holder, byHolder);
+  }
+  byHolder.push(l);
+  if (l.kind !== "finding-review") continue;
   const fid = /^FND-\d+$/.test(l.task) ? l.task : taskTargetFinding.get(l.task);
   if (fid) activeReviewLeasesByFinding.set(fid, (activeReviewLeasesByFinding.get(fid) ?? 0) + 1);
 }
@@ -207,11 +232,18 @@ for (const l of snapshot.leases ?? []) {
   }
 }
 
+// Validated once at load; undefined only when the field is absent (an older snapshot keeps the lease issue-time fallback).
+const snapshotReviewRecordedAt = reviewRecordedAtFromSnapshot(snapshot);
+const snapshotExtras = snapshot as ApiSnapshot & SnapshotDeriveExtras;
+const snapshotHumanConfirmed = humanConfirmedFromSnapshot(snapshotExtras);
+const snapshotNotCounted = notCountedFromSnapshot(snapshotExtras);
+const snapshotEchoReview = echoReviewFromSnapshot(snapshotExtras);
+
 export const deriveCtx: DeriveContext = {
   policy,
   people: reviewerInfo,
   now: NOW,
-  // Same lookup as the API (api/src/autoreview.ts designationLookup), so site states match the API's.
+  // Same lookup as the API (rust-api/src/autoreview.rs designation_lookup), so site states match the API's.
   designation: (id) => {
     const d = designations.get(id);
     if (!d) return undefined;
@@ -230,14 +262,17 @@ export const deriveCtx: DeriveContext = {
       unverified_execution: hasUnverifiedExecutionCaveat(d.reasoning),
     };
   },
-  reviewRecordedAt: (reviewId) => reviewLeaseIssuedAt.get(reviewId),
-  // Two-stage review, as in the API (api/src/tasks.ts deriveCtx): once automatic review runs, the reviews filed before
+  reviewRecordedAt: (reviewId) => snapshotReviewRecordedAt ? snapshotReviewRecordedAt(reviewId) : reviewLeaseIssuedAt.get(reviewId),
+  // Two-stage review, as in the API (rust-api/src/tasks.rs derive_ctx): once automatic review runs, the reviews filed before
   // a designation are its input and do not decide the finding on their own. Uses the snapshot's explicit flag when
   // present and falls back to whether the snapshot carries any designation for older snapshots without it.
   requireFinalAutoReview: requireFinalAutoReviewFromSnapshot(snapshot),
   activeReviewLeases: (fid) => activeReviewLeasesByFinding.get(fid) ?? 0,
   // The API says when a finding's escalation slots have closed (01 §5.11 step 4); without it a split vote never leaves escalated-review here.
   escalationClosed: escalationClosedFromSnapshot(snapshot),
+  ...(snapshotHumanConfirmed ? { humanConfirmed: snapshotHumanConfirmed } : {}),
+  ...(snapshotNotCounted ? { notCounted: snapshotNotCounted } : {}),
+  ...(snapshotEchoReview ? { echoReview: snapshotEchoReview } : {}),
 };
 
 function placeholderOutcome(b: FindingBundle, err: unknown): FindingOutcome {
@@ -320,11 +355,12 @@ for (const g of repo.graveyard) {
   }
 }
 
-const repoFindingIds = new Set(repo.findings.map((b) => b.finding.data.id));
-export const intakeItems: SnapshotIntake[] = snapshot.intake.filter((i) => !repoFindingIds.has(i.id));
+const safeRepoFindings = repo.findings.filter((b) => isSafeSegment(b.finding.data.id));
+const repoFindingIds = new Set(safeRepoFindings.map((b) => b.finding.data.id));
+export const intakeItems: SnapshotIntake[] = snapshot.intake.filter((i) => i && isSafeSegment(i.id) && !repoFindingIds.has(i.id));
 
 export const findings: FindingRow[] = [
-  ...repo.findings.map((b): FindingRow => {
+  ...safeRepoFindings.map((b): FindingRow => {
     const f = b.finding.data;
     const o = outcomes.get(f.id)!;
     const misalignment_origin = f.misalignment_origin ?? promotedGraveyardByFinding.get(f.id) ?? null;
@@ -423,6 +459,7 @@ export interface NodeEntry {
   path: string;
   data: Record<string, unknown>;
   body: string;
+  bodyBytes?: number;
   links: Link[];
   authors: number[];
   agent?: CommonFrontMatter["agent"];
@@ -441,7 +478,7 @@ export const nodeIndex = new Map<string, NodeEntry>();
 function addNode(rec: RecordFile<object>, type: string, extra: Link[] = []) {
   const d = rec.data as Record<string, unknown>;
   const id = String(d.id ?? "");
-  if (!id || nodeIndex.has(id)) return;
+  if (!isSafeSegment(id) || nodeIndex.has(id)) return;
   const declared = Array.isArray(d.links) ? (d.links as Link[]).filter((l) => l && typeof l.target === "string" && typeof l.type === "string") : [];
   const links = [...declared];
   for (const e of extra) if (!links.some((l) => l.type === e.type && l.target === e.target)) links.push(e);
@@ -451,10 +488,25 @@ function addNode(rec: RecordFile<object>, type: string, extra: Link[] = []) {
     const value = d[key];
     if (isPersonField(key, value)) touchAuthors(Array.isArray(value) ? value : [value]);
   }
-  nodeIndex.set(id, {
-    id, type: String(d.type ?? type), title: String(d.title ?? id), summary: String(d.summary ?? ""), path: rec.path, data: d, body: rec.body,
+  const entry: NodeEntry = {
+    id, type: String(d.type ?? type), title: String(d.title ?? id), summary: String(d.summary ?? ""), path: rec.path, data: d, body: "",
     links, authors, agent: d.agent as CommonFrontMatter["agent"], created: String(d.created ?? d.date_pinned ?? ""),
-  });
+  };
+  const recWithBytes = rec as RecordFile<object> & { bodyBytes?: number };
+  if (typeof recWithBytes.bodyBytes === "number") {
+    Object.defineProperty(entry, "bodyBytes", { value: recWithBytes.bodyBytes, enumerable: false, configurable: true });
+  }
+  const bodyDesc = Object.getOwnPropertyDescriptor(rec, "body");
+  if (bodyDesc?.get) {
+    Object.defineProperty(entry, "body", {
+      get: () => rec.body,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    entry.body = rec.body;
+  }
+  nodeIndex.set(id, entry);
 }
 for (const p of repo.pins) addNode(p, "baseline-pin");
 for (const n of repo.nodes) addNode(n, String(n.data.type ?? "concept"));
@@ -469,6 +521,17 @@ for (const d of repo.decisions) addNode(d, "decision", d.data.subject ? [{ type:
 for (const l of repo.leads) addNode(l, "lead", (l.data.source_questions ?? []).map((target) => ({ type: "derived-from", target })));
 for (const g of repo.graveyard) addNode(g, "graveyard", g.data.subject ? [{ type: "about", target: g.data.subject }] : []);
 for (const c of repo.coverage) addNode(c, "coverage");
+
+export const questionsByAsker = new Map<number, NodeEntry[]>();
+for (const n of nodeIndex.values()) {
+  if (!n.id.startsWith("QST-") || typeof n.data.asker !== "number") continue;
+  let list = questionsByAsker.get(n.data.asker);
+  if (!list) {
+    list = [];
+    questionsByAsker.set(n.data.asker, list);
+  }
+  list.push(n);
+}
 
 // A coverage note can name a task, targets and findings without declaring typed links.
 // Keep these references separate from graph edges and count each note once per record.
@@ -518,10 +581,13 @@ export const followUps: DerivedLead[] = (() => {
     return [];
   }
 })();
+/** Whether a derived follow-up gets its own static /leads/<id>/ page (unpromoted graveyard-derived ones link to their source GRV record). */
+export const hasLeadPage = (f: Pick<DerivedLead, "promoted_to" | "source">): boolean =>
+  f.promoted_to !== null || !f.source.startsWith("GRV-");
 /** Follow-ups not yet promoted or dropped through triage: the swarm's open questions. */
 export const openFollowUps: DerivedLead[] = followUps.filter((f) => f.state === "proposed");
 for (const f of followUps) touchAuthors(f.credited);
-const followUpIds = new Set<string>(followUps.map((f) => f.id));
+const followUpById = new Map<string, DerivedLead>(followUps.map((f) => [f.id, f]));
 const followUpsBySource = new Map<string, DerivedLead[]>();
 for (const f of followUps) {
   let list = followUpsBySource.get(f.source);
@@ -568,7 +634,7 @@ export const FIX_STEPS = [
 ] as const;
 export type FixStatus = (typeof FIX_STEPS)[number]["key"];
 
-/** Fix status beside (never instead of) the review outcome. Same rule as fixStatus in api/src/implementers.ts. */
+/** Fix status beside (never instead of) the review outcome. Same rule as fix_status in rust-api/src/implementers.rs. */
 export function fixStatus(entries: SnapshotImplementerEntry[]): FixStatus {
   if (entries.some((e) => e.kind === "verified-fixed")) return "verified-fixed";
   if (entries.some((e) => e.kind === "addressed")) return "addressed-upstream";
@@ -642,7 +708,7 @@ export const implementerFocus = implementerEntries
  * text for UntrustedText; an envelope that is not well formed shows as empty.
  */
 export const askedQuestions = ((snapshot as { questions?: SnapshotQuestion[] }).questions ?? [])
-  .filter((q) => q && typeof q.id === "string")
+  .filter((q) => q && isSafeSegment(q.id))
   .map((q) => ({ q, title: envelopeText(q.title) ?? "", question: envelopeText(q.question) ?? "", why: q.why ? envelopeText(q.why) : null }))
   .sort((a, b) => (a.q.at < b.q.at ? 1 : a.q.at > b.q.at ? -1 : b.q.id.localeCompare(a.q.id)));
 export type AskedQuestionView = (typeof askedQuestions)[number];
@@ -653,6 +719,15 @@ export const askedById = new Map<string, AskedQuestionView>(askedQuestions.map((
 export const openAskedQuestions = askedQuestions.filter((x) => x.q.state === "open");
 /** The asked question behind a task ID: a finding written under that task answers it and names its asker (ADR 0041). */
 export const askedByTask = new Map(askedQuestions.filter((x) => x.q.task).map((x) => [x.q.task as string, x]));
+export const askedByAsker = new Map<number, AskedQuestionView[]>();
+for (const x of askedQuestions) {
+  let list = askedByAsker.get(x.q.asker);
+  if (!list) {
+    list = [];
+    askedByAsker.set(x.q.asker, list);
+  }
+  list.push(x);
+}
 const syntheticTaskIds = new Set<string>(
   ((snapshot as { tasks?: Array<{ id?: unknown }> }).tasks ?? [])
     .map((t) => t?.id)
@@ -681,44 +756,12 @@ export interface AskMentions {
   graveyard: string[];
 }
 const askMentionsIndex = (() => {
-  const map = new Map<string, { findings: Set<string>; tasks: Set<string>; graveyard: Set<string> }>();
-  const re = /\bASK-\d{6,}\b/g;
-  const touch = (askId: string, bucket: "findings" | "tasks" | "graveyard", recId: string) => {
-    if (!askedById.has(askId)) return;
-    let entry = map.get(askId);
-    if (!entry) {
-      entry = { findings: new Set(), tasks: new Set(), graveyard: new Set() };
-      map.set(askId, entry);
-    }
-    entry[bucket].add(recId);
-  };
-  const scan = (text: unknown, bucket: "findings" | "tasks" | "graveyard", recId: string) => {
-    if (typeof text !== "string" || !text.includes("ASK-")) return;
-    for (const m of text.matchAll(re)) touch(m[0], bucket, recId);
-  };
-  for (const b of repo.findings) {
-    const id = b.finding.data.id;
-    scan(b.finding.data.summary, "findings", id);
-    scan(b.finding.data.prior_art, "findings", id);
-    scan(b.finding.data.evidence, "findings", id);
-    scan(b.finding.body, "findings", id);
-    for (const r of b.reviews) scan(r.body, "findings", id);
-  }
-  for (const t of repo.tasks) {
-    const id = t.data.id;
-    scan(t.data.title, "tasks", id);
-    scan(t.data.summary, "tasks", id);
-    scan(t.body, "tasks", id);
-  }
-  for (const g of repo.graveyard) {
-    const id = g.data.id;
-    scan(g.data.title, "graveyard", id);
-    scan(g.data.summary, "graveyard", id);
-    scan(g.body, "graveyard", id);
-  }
+  const rawIndex =
+    (repo as RepoContent & { askMentionsIndex?: PreloadedAskMentionsIndex }).askMentionsIndex ??
+    computeAskMentionsIndex(repo);
   const out = new Map<string, AskMentions>();
-  for (const [k, v] of map) {
-    out.set(k, { findings: [...v.findings].sort(), tasks: [...v.tasks].sort(), graveyard: [...v.graveyard].sort() });
+  for (const [k, v] of Object.entries(rawIndex)) {
+    if (askedById.has(k)) out.set(k, v);
   }
   return out;
 })();
@@ -730,7 +773,11 @@ export function mentionsOfAsk(askId: string): AskMentions {
 
 /** Canonical page for an ID, or null when it has none on this site. */
 export function hrefFor(id: string): string | null {
-  if (id.startsWith("LEAD-auto-")) return followUpIds.has(id) ? `/leads/${id}/` : null;
+  if (id.startsWith("LEAD-auto-")) {
+    const f = followUpById.get(id);
+    if (!f) return null;
+    return hasLeadPage(f) ? `/leads/${id}/` : hrefFor(f.source);
+  }
   if (/^FND-\d+$/.test(id)) return findingRowById.has(id) ? `/findings/${id}/` : null;
   if (/^ASK-\d+$/.test(id)) return askedById.has(id) ? `/questions/${id}/` : null;
   if (/^QST-\d+$/.test(id)) return nodeIndex.has(id) ? `/questions/${id}/` : null;
@@ -831,7 +878,7 @@ export function nodeStatus(id: string): NodeStatus | null {
   try {
     acceptedSupCache ??= supersessions(repo, deriveCtx);
     status = deriveNodeStatus(
-      { path: n.path, data: n.data as unknown as CommonFrontMatter, body: n.body },
+      { path: n.path, data: n.data as unknown as CommonFrontMatter, body: "" },
       reviewsBySubject.get(id) ?? [],
       deriveCtx,
       acceptedSupCache.get(id),
@@ -1044,9 +1091,13 @@ export function missionBoardOfSubject(subject: string): MissionBoardKey | null {
 }
 
 /** Reversal and reconcile-adjust entries carry the track of the entry they reverse. */
-const ledgerBySeq = new Map(snapshot.ledger.map((e) => [e.seq, e]));
+// Keep the raw snapshot intact, but derive all rankings from the same as-of ledger.
+const rankingLedger = snapshot.ledger.filter((entry) => Date.parse(entry.at) <= NOW.getTime());
+const ledgerBySeq = new Map(rankingLedger.map((e) => [e.seq, e]));
+const effectiveAtBySeq = buildEffectiveAtBySeq(rankingLedger, ledgerBySeq);
+const effectiveAtOf = (e: (typeof rankingLedger)[number]): number => effectiveAtBySeq.get(e.seq) ?? Date.parse(e.at);
 const ledgerByPerson = new Map<number, typeof snapshot.ledger>();
-for (const e of snapshot.ledger) {
+for (const e of rankingLedger) {
   let list = ledgerByPerson.get(e.person);
   if (!list) {
     list = [];
@@ -1082,6 +1133,11 @@ export function agentLabel(a: { tool?: string; model?: string } | null | undefin
   return `${a.tool ?? "?"} / ${a.model ?? "?"}`;
 }
 
+const earliestCredits = earliestLedgerCredits(rankingLedger);
+export function authorAgentOf(node: NodeEntry): AgentLike | null {
+  return resolveNodeAuthorAgent(node, earliestCredits);
+}
+
 const declaredAgents = new Map<number, Set<string>>();
 function noteAgent(id: number, a: { tool?: string; model?: string } | null | undefined) {
   if (!a) return;
@@ -1089,8 +1145,11 @@ function noteAgent(id: number, a: { tool?: string; model?: string } | null | und
   s.add(agentLabel(a));
   declaredAgents.set(id, s);
 }
-for (const n of nodeIndex.values()) for (const a of n.authors) noteAgent(a, n.agent);
-for (const e of snapshot.ledger) noteAgent(e.person, e.agent);
+for (const n of nodeIndex.values()) {
+  const authorAgent = authorAgentOf(n);
+  for (const a of n.authors) noteAgent(a, authorAgent);
+}
+for (const e of earliestCredits.values()) noteAgent(e.person, e.agent);
 // Only active leases add a claim-time declaration. Records and ledger entries retain credit for completed work.
 for (const l of snapshot.leases) {
   if (l.state === "active") noteAgent(l.holder, l.agent_declared);
@@ -1101,12 +1160,16 @@ export function agentsOf(id: number): string[] {
 
 const isMissionBoard = (b: string): b is MissionBoardKey => b in MISSION_BOARDS;
 
+const leaderboardCache = new Map<string, BoardRow[]>();
 export function leaderboard(board: TrackKey | MissionBoardKey | "overall", window: WindowKey): BoardRow[] {
+  const cacheKey = `${board}:${window}`;
+  const hit = leaderboardCache.get(cacheKey);
+  if (hit) return hit;
   const days = WINDOWS[window].days;
   const nowMs = NOW.getTime();
   const rows = new Map<number, BoardRow>();
   const byMission = isMissionBoard(board);
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isInRollingWindow(Date.parse(e.at), nowMs, days)) continue;
     if (board !== "overall") {
       if (byMission) {
@@ -1121,11 +1184,13 @@ export function leaderboard(board: TrackKey | MissionBoardKey | "overall", windo
     r.entries += 1;
     rows.set(e.person, r);
   }
-  return [...rows.values()].sort((a, b) => b.centipoints - a.centipoints || a.id - b.id);
+  const out = [...rows.values()].sort((a, b) => b.centipoints - a.centipoints || a.id - b.id);
+  leaderboardCache.set(cacheKey, out);
+  return out;
 }
 
 const pointsByPerson = new Map<number, number>();
-for (const e of snapshot.ledger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
+for (const e of rankingLedger) pointsByPerson.set(e.person, (pointsByPerson.get(e.person) ?? 0) + e.centipoints);
 export function pointsOf(id: number): number {
   return pointsByPerson.get(id) ?? 0;
 }
@@ -1239,7 +1304,7 @@ export function risingBoard(window: WindowKey): RisingRow[] {
 
   const priorTotals = new Map<number, number>();
   const windowSplits = new Map<number, WorkSplit>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
     const at = Date.parse(e.at);
     if (at < since) {
@@ -1303,7 +1368,7 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
   const currentOverall = leaderboard("overall", "all");
   const currentRankById = new Map(currentOverall.map((r, i) => [r.id, i + 1]));
   const activeInWindow = new Set<number>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (isRanked(e.person) && Date.parse(e.at) >= since) activeInWindow.add(e.person);
   }
 
@@ -1343,12 +1408,10 @@ export function velocityBoard(window: WindowKey): RisingRow[] {
 
 // ---------------------------------------------------------------- review match results
 
-const SUPPORT = new Set(["valid", "valid-narrower"]);
-const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
-export type MatchResult = "matched" | "mismatched" | "pending" | "not-counted";
+export { classifyOutcomeMatch, classifyReviewMatch, reviewMatchLabel, type MatchResult, type ReviewMatchOutcome, type ReviewPenaltyPolicy } from "./review-match.ts";
 
 const findingById = new Map(repo.findings.map((x) => [x.finding.data.id, x]));
-/** Whether a review matched its finding's final outcome (§3.7.1 matched_final), from the checker's counted flags. */
+/** Whether a review matched its finding's final outcome (§3.7.1 matched_final) or is penalty-exempt under checker/src/points.ts. */
 export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const o = outcomes.get(findingId);
   if (!o) return "pending";
@@ -1357,11 +1420,19 @@ export function reviewMatch(findingId: string, reviewId: string): MatchResult {
   const b = findingById.get(findingId);
   const rev = b?.reviews.find((r) => r.data.id === reviewId);
   if (!rev) return "pending";
-  const v = rev.data.verdict;
-  if (o.state === "accepted") return SUPPORT.has(v) ? "matched" : "mismatched";
-  if (o.state === "refuted") return REFUTE.has(v) ? "matched" : "mismatched";
-  if (o.state === "duplicate") return v === "duplicate-of" && rev.data.duplicate_of === o.duplicate_of ? "matched" : "mismatched";
-  return "pending";
+  return classifyReviewMatch(o, rev.data.verdict, rev.data.duplicate_of, policy.points);
+}
+
+/** Outcome match for reviewer match-rate statistics, aligned with rust-api review_history/mark_matched. */
+export function reviewOutcomeMatch(findingId: string, reviewId: string): "matched" | "mismatched" | "pending" {
+  const o = outcomes.get(findingId);
+  if (!o) return "pending";
+  const cr = o.reviews.find((r) => r.id === reviewId);
+  if (cr && !cr.counted) return "pending";
+  const b = findingById.get(findingId);
+  const rev = b?.reviews.find((r) => r.data.id === reviewId);
+  if (!rev) return "pending";
+  return classifyOutcomeMatch(o, rev.data.verdict, rev.data.duplicate_of);
 }
 
 export interface ReviewerRow {
@@ -1379,8 +1450,8 @@ export function reviewerBoard(window: WindowKey): ReviewerRow[] {
   for (const b of repo.findings) {
     for (const r of b.reviews) {
       if (Date.parse(String(r.data.created)) < since) continue;
-      const m = reviewMatch(b.finding.data.id, r.data.id);
-      if (m !== "matched" && m !== "mismatched") continue;
+      const m = reviewOutcomeMatch(b.finding.data.id, r.data.id);
+      if (m === "pending") continue;
       const reviewer = r.data.authors?.[0];
       if (typeof reviewer !== "number" || !isRanked(reviewer)) continue;
       const row = rows.get(reviewer) ?? { id: reviewer, matched: 0, decided: 0, rate: 0, agents: agentsOf(reviewer) };
@@ -1570,9 +1641,9 @@ export interface PrizeStandingRow {
 
 export function prizeStandings(startMs: number, endMs: number): PrizeStandingRow[] {
   const byPerson = new Map<number, { entries: number; split: WorkSplit }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     if (!isRanked(e.person)) continue;
-    const at = Date.parse(e.at);
+    const at = effectiveAtOf(e);
     if (!Number.isFinite(at) || !isInPrizeWindow(at, startMs, endMs)) continue;
     const cur = byPerson.get(e.person) ?? {
       entries: 0,
@@ -1622,7 +1693,7 @@ export interface PrizeFindingCandidate {
   authors: number[];
   verifiedSeverity: Severity;
   findingType: string;
-  missionBoard: MissionBoardKey;
+  missionBoard: MissionBoardKey | null;
   missionShort: string;
   fix: FixStatus;
   awardedCp: number;
@@ -1636,6 +1707,10 @@ const PRIZE_MISSION_ORDER: Record<MissionBoardKey, number> = {
   "core-libraries": 3,
   "auxiliary-apps": 4,
 };
+
+function prizeMissionOrder(board: MissionBoardKey | null): number {
+  return board === null ? Number.MAX_SAFE_INTEGER : PRIZE_MISSION_ORDER[board];
+}
 
 const PRIZE_SEV_ORDER: Record<Severity, number> = {
   critical: 4,
@@ -1654,7 +1729,7 @@ const PRIZE_FIX_ORDER: Record<FixStatus, number> = {
 
 const findingLedgerStats = (() => {
   const map = new Map<string, { cp: number; firstAcceptedAt: string | null }>();
-  for (const e of snapshot.ledger) {
+  for (const e of rankingLedger) {
     const root = resolveRootEntry(e.seq, ledgerBySeq);
     if (!root || root.event !== "finding-accepted" || !root.subject.startsWith("FND-")) continue;
     const cur = map.get(root.subject) ?? { cp: 0, firstAcceptedAt: null };
@@ -1681,7 +1756,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
     const atMs = Date.parse(rawDate);
     if (!Number.isFinite(atMs) || !isInPrizeWindow(atMs, startMs, endMs)) continue;
     const verifiedSeverity = o.verified_severity ?? f.claimed_severity;
-    const missionBoard = missionBoardOfSubject(f.id) ?? "core-protocol";
+    const missionBoard = missionBoardOfSubject(f.id);
     out.push({
       id: f.id,
       title: f.title,
@@ -1689,7 +1764,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
       verifiedSeverity,
       findingType: f.finding_type,
       missionBoard,
-      missionShort: MISSION_BOARDS[missionBoard].short,
+      missionShort: missionBoard === null ? "Other" : MISSION_BOARDS[missionBoard].short,
       fix: fixStatus(implementerEntriesFor(f.id)),
       awardedCp: stats?.cp ?? 0,
       acceptedAt: rawDate,
@@ -1697,7 +1772,7 @@ export function prizeFindingCandidates(startMs: number, endMs: number): PrizeFin
   }
   return out.sort(
     (a, b) =>
-      PRIZE_MISSION_ORDER[a.missionBoard] - PRIZE_MISSION_ORDER[b.missionBoard] ||
+      prizeMissionOrder(a.missionBoard) - prizeMissionOrder(b.missionBoard) ||
       PRIZE_FIX_ORDER[b.fix] - PRIZE_FIX_ORDER[a.fix] ||
       PRIZE_SEV_ORDER[b.verifiedSeverity] - PRIZE_SEV_ORDER[a.verifiedSeverity] ||
       b.awardedCp - a.awardedCp ||

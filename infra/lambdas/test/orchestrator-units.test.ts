@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { envelope } from "../../../checker/src/envelope.ts";
+import type { GitHubClient, GhPull } from "../lib/github.ts";
+import { GithubAdapter } from "../orchestrator/adapters.ts";
 import { MemoryLedgerStore, type LedgerStore } from "../orchestrator/budget.ts";
 import { loadConfig, REQUIRED_ENV } from "../orchestrator/config.ts";
 import { pathAllowed, PolicyExecutor, prBody, visible, type ExecutorContext } from "../orchestrator/executor.ts";
@@ -281,6 +283,16 @@ describe("policy executor (REQ-811, §8.4)", () => {
     const paused = new PolicyExecutor(ctx({ prPause: "open-pr-threshold" }));
     expect(paused.admit({ type: "propose", sub_pass: "task-refiner", proposal: "task-split", objects: ["TASK-000001"], evidence: [] })).toBeUndefined();
     expect(reasons(paused)).toEqual(["pr-paused:open-pr-threshold"]);
+
+    // SEC-34: deduplicate (proposal, objects) within a single run even when sub-pass PR cap permits multiple PRs
+    const inp = inputs();
+    inp.intake.push({ object_id: "FND-000011", kind: "finding", target: { type: "pr", number: 6 }, labels: ["state:intake"], text: envelope("x\ny", "FND-000011", 44) });
+    const dedup = new PolicyExecutor({ ...ctx(), inputs: inp });
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000010", "FND-000011"], evidence: [] })).toBeDefined();
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000010", "FND-000011"], evidence: [] })).toBeUndefined();
+    expect(dedup.admit({ type: "propose", sub_pass: "intake-triage", proposal: "duplicate-note", objects: ["FND-000011", "FND-000010"], evidence: [] })).toBeUndefined();
+    expect(dedup.admitted).toHaveLength(1);
+    expect(reasons(dedup)).toEqual(["duplicate", "duplicate"]);
   });
 
   it("comment and unknown actions are dropped (REQ-817); mutating calls capped at 100", () => {
@@ -308,5 +320,47 @@ describe("policy executor (REQ-811, §8.4)", () => {
     const body = prBody(c, { type: "propose", sub_pass: "intake-triage", proposal: "finding-flag", objects: ["FND-000010"], evidence: [{ object: "FND-000010", lines: [1, 3] }] }, 1);
     expect(body).toContain("`````text\nok\n```` end fence\n@maintainers ping\n`````");
     expect(body).toContain("by user 42, lines 1–3");
+  });
+});
+
+describe("orchestrator PR stats pagination", () => {
+  it("reaches orchestrator bot PRs beyond the first 300 closed entries", async () => {
+    const now = Date.now();
+    type ClosedTestPull = GhPull & { closed_at: string; merged_at: string | null; updated_at: string };
+    const mkPull = (number: number, merged: boolean, offsetDays: number): ClosedTestPull => ({
+      number,
+      node_id: `PR_${number}`,
+      state: "closed",
+      title: `pr ${number}`,
+      body: null,
+      user: { id: 1, login: "alice" },
+      head: { sha: "s", ref: `contrib/${number}`, repo: { full_name: "shrincsnet/shrincs.review" } },
+      base: { sha: "b", ref: "main" },
+      labels: [],
+      closed_at: new Date(now - offsetDays * 86_400_000).toISOString(),
+      merged_at: merged ? new Date(now - offsetDays * 86_400_000).toISOString() : null,
+      updated_at: new Date(now - offsetDays * 86_400_000).toISOString(),
+    });
+    const closed: ClosedTestPull[] = Array.from({ length: 320 }, (_, i) => mkPull(i + 1, false, 1));
+    closed.push({
+      ...mkPull(1000, true, 2),
+      head: { sha: "s", ref: "orchestrator/run/1", repo: { full_name: "shrincsnet/shrincs.review" } },
+      user: { id: 2, login: "shrincs-review-orchestrator[bot]" },
+    });
+    const open: GhPull[] = [{
+      ...mkPull(2000, false, 0),
+      state: "open",
+      head: { sha: "s", ref: "orchestrator/run/2", repo: { full_name: "shrincsnet/shrincs.review" } },
+      user: { id: 2, login: "shrincs-review-orchestrator[bot]" },
+    }];
+    const fakeGh = {
+      repo: "shrincsnet/shrincs.review",
+      paginate: async <T>(_path: string, query: Record<string, unknown>, _pick?: unknown, maxPages = 30): Promise<T[]> => {
+        const source: unknown[] = query.state === "open" ? open : closed;
+        return source.slice(0, maxPages * 100) as T[];
+      },
+    } as unknown as GitHubClient;
+    const adapter = new GithubAdapter({ github: () => fakeGh, model: "test-model" });
+    await expect(adapter.orchestratorPrStats(7)).resolves.toEqual({ open: 1, approved: 1, rejected_as_malfunction: 0 });
   });
 });

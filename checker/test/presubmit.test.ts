@@ -1,11 +1,11 @@
 // `presubmit` (issue 13531): the gate's PR-level rules on a local branch, read from git.
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../src/policy.ts";
-import { NOT_CHECKED, PresubmitUsageError, presubmit, presubmitFromGit } from "../src/presubmit.ts";
+import { MAX_PRESUBMIT_COMMITS, NOT_CHECKED, PresubmitUsageError, presubmit, presubmitFromGit } from "../src/presubmit.ts";
 import { ROOT } from "./fixtures.ts";
 
 const policy = loadPolicy(ROOT);
@@ -41,6 +41,26 @@ const run = (root: string, over: Partial<Parameters<typeof presubmitFromGit>[0]>
 const rules = (r: { errors: { rule: string }[] }) => r.errors.map((e) => e.rule).sort();
 
 describe("presubmit", () => {
+  it("checks witness pin membership against the base tree", () => {
+    const { root, write, commit, git } = repo();
+    try {
+      const dir = "findings/FND-000123/evidence";
+      write("baseline/R4/PIN-R4-known.md", "fixture");
+      commit("base pin");
+      git("branch", "-f", "main", "HEAD");
+      write(`${dir}/demo.py`, "print(1)");
+      write("baseline/R4/PIN-R4-absent.md", "only on the branch");
+      write(`${dir}/witness.json`, JSON.stringify({
+        schema: "shrincs-witness/1", kind: "python", entry: "demo.py", pins: ["PIN-R4-known", "PIN-R4-absent"], expected_exit: 0, timeout_sec: 10,
+      }));
+      commit(`${TITLE}\n\n${TRAILERS}`);
+      const errors = run(root).errors.filter((e) => e.rule.startsWith("witness."));
+      expect(errors).toMatchObject([{ rule: "witness.pin-unknown", message: expect.stringContaining("PIN-R4-absent") }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("passes a one-commit null result with matching branch, title, form and trailers", () => {
     const { root, write, commit } = repo();
     write("graveyard/GRV-000001.md", record);
@@ -60,12 +80,12 @@ describe("presubmit", () => {
     const { root, write, commit } = repo();
     write("graveyard/GRV-000001.md", record);
     commit(`first\n\n${TRAILERS}`);
-    write("api/src/extra.ts", "export {};\n");
+    write("rust-api/src/extra.ts", "export {};\n");
     commit("second, with no trailers");
     const r = run(root, { title: "TASK-000002 lead-research: other task", body: BODY.replace("lease: 7", "lease: 8").replace("[x]", "[ ]") });
     expect(new Set(rules(r))).toEqual(new Set(["pr.trailers", "pr.id-mismatch", "pr.org-only-tick", "paths.not-allowed"]));
     expect(r.errors.filter((e) => e.rule === "pr.id-mismatch").map((e) => e.path).sort()).toEqual(["PR title", "form.lease"]);
-    expect(r.errors.find((e) => e.rule === "paths.not-allowed")?.path).toBe("api/src/extra.ts");
+    expect(r.errors.find((e) => e.rule === "paths.not-allowed")?.path).toBe("rust-api/src/extra.ts");
   });
 
   it("reports a blank body, a branch outside the naming table and a binary file", () => {
@@ -79,7 +99,7 @@ describe("presubmit", () => {
 
   it("without a task kind it skips the kind's path rules and says so, instead of failing or passing silently", () => {
     const { root, write, commit } = repo();
-    write("api/src/extra.ts", "export {};\n");
+    write("rust-api/src/extra.ts", "export {};\n");
     commit(`TASK-000001 lead-research: nothing found\n\n${TRAILERS}`);
     const r = run(root, { kind: undefined });
     expect(rules(r)).not.toContain("paths.kind");
@@ -87,7 +107,7 @@ describe("presubmit", () => {
     expect(r.notes[0]).toContain("--kind=");
     // The task file names the kind when the repository holds it.
     const again = repo();
-    again.write("api/src/extra.ts", "export {};\n");
+    again.write("rust-api/src/extra.ts", "export {};\n");
     again.commit(`TASK-000001 lead-research: nothing found\n\n${TRAILERS}`);
     again.write("tasks/TASK-000001.md", "---\nid: \"TASK-000001\"\nkind: \"lead-research\"\n---\n");
     const known = presubmitFromGit({ root: again.root, title: TITLE, body: BODY, base: "main" }, policy);
@@ -124,5 +144,83 @@ describe("presubmit", () => {
     expect((JSON.parse(bad.stdout) as { errors: { rule: string }[] }).errors.map((e) => e.rule)).toEqual(["pr.title"]);
     expect(cli(`--body=${body}`)).toMatchObject({ status: 2, stdout: "" });
     expect(cli(`--title=${TITLE}`, `--body=${body}`, "--base=no-such-ref")).toMatchObject({ status: 2, stdout: "" });
+  });
+
+  it("handles 0 commits and multi-commit branches (>5, <= bound) via a single git log call (#54206)", () => {
+    const { root, write, commit } = repo();
+    try {
+      // 0 commits ahead of base reports pr.commit-count cleanly.
+      expect(rules(run(root))).toEqual(["pr.commit-count"]);
+      // 6 commits with multi-paragraph bodies and trailers report pr.commit-count, not PresubmitUsageError.
+      for (let i = 1; i <= 6; i++) {
+        write("graveyard/GRV-000001.md", `${record}\nline ${i}\n`);
+        commit(`TASK-000001 lead-research: step ${i}\n\nParagraph 1 for commit ${i}.\n\nParagraph 2.\n\n${TRAILERS}`);
+      }
+      expect(rules(run(root))).toEqual(["pr.commit-count"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails fast with PresubmitUsageError and an upstream/main hint when commit count exceeds bound (#54206)", () => {
+    const { root, git, write, commit } = repo();
+    try {
+      // Build MAX_PRESUBMIT_COMMITS + 5 commits rapidly with git fast-import to simulate a stale origin/main fork.
+      const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
+      git("update-ref", "refs/remotes/origin/main", baseSha);
+      const count = MAX_PRESUBMIT_COMMITS + 5;
+      const lines: string[] = [];
+      for (let i = 1; i <= count; i++) {
+        const msg = `commit ${i}\n`;
+        lines.push(
+          `commit refs/heads/${BRANCH}`,
+          `mark :${i}`,
+          `committer A Person <a@example.org> ${1700000000 + i} +0000`,
+          `data ${Buffer.byteLength(msg)}`,
+          msg,
+          i === 1 ? `from ${baseSha}` : `from :${i - 1}`,
+        );
+      }
+      lines.push("done\n");
+      const imp = spawnSync("git", ["fast-import", "--quiet"], { cwd: root, input: lines.join("\n"), encoding: "utf8" });
+      expect(imp.status, imp.stderr).toBe(0);
+      git("reset", "--hard", "-q", `refs/heads/${BRANCH}`);
+
+      // Without upstream/main, fails fast with a generic fetch / --base=upstream/main hint.
+      expect(() => presubmitFromGit({ root, title: TITLE, body: BODY, kind: "lead-research" }, policy)).toThrow(PresubmitUsageError);
+      try {
+        presubmitFromGit({ root, title: TITLE, body: BODY, kind: "lead-research" }, policy);
+      } catch (e) {
+        expect(e).toBeInstanceOf(PresubmitUsageError);
+        const msg = (e as Error).message;
+        expect(msg).toContain(String(count));
+        expect(msg).toContain("origin/main");
+        expect(msg).toContain("--base=upstream/main");
+      }
+
+      // With upstream/main at the tip before our 1 deliverable commit, the error names upstream/main's exact distance
+      // and passing --base=upstream/main succeeds cleanly.
+      const tipSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim();
+      git("update-ref", "refs/remotes/upstream/main", tipSha);
+      write("graveyard/GRV-000001.md", record);
+      commit(`TASK-000001 lead-research: nothing found\n\n${TRAILERS}`);
+
+      try {
+        presubmitFromGit({ root, title: TITLE, body: BODY, kind: "lead-research" }, policy);
+        expect.unreachable("expected PresubmitUsageError");
+      } catch (e) {
+        expect(e).toBeInstanceOf(PresubmitUsageError);
+        const msg = (e as Error).message;
+        expect(msg).toContain("--base=upstream/main");
+        expect(msg).toContain("upstream/main is 1 commit(s) behind HEAD");
+      }
+
+      expect(presubmitFromGit({ root, title: TITLE, body: BODY, base: "upstream/main", kind: "lead-research" }, policy)).toEqual({
+        errors: [],
+        notes: [],
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

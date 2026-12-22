@@ -45,6 +45,14 @@ describe("results.txt, the read line's guide", () => {
     for (const t of ["accepted", "held", "SHRINCS spec & proofs", "Bitcoin Core / SHRINCSNET", "a fork of Bitcoin Core", "core-protocol", "core-consensus", "core-node", "auxiliary-apps"]) expect(text).toContain(t);
     for (const a of AREAS) expect(text).toContain(a.name);
     expect(text).toMatch(/read-only/i);
+    // Issue #84414: Accepted is defined by the published outcome rules, not solely automatic review.
+    expect(text).not.toContain("Accepted means the automatic review judged it valid.");
+    expect(text).toContain("currently classified valid under the");
+    expect(text).toContain("published outcome rules");
+    expect(text).toContain("automatic designation");
+    expect(text).toContain("counted-review fallback or override");
+    expect(text).toContain("maintainer");
+    expect(text).toContain("disputed or reopened");
   });
 
   it("llms.txt and llms-full.txt tell agents to check uncertain bug-report writes before filing by hand (#39946, #40293)", () => {
@@ -57,6 +65,32 @@ describe("results.txt, the read line's guide", () => {
       expect(t).toMatch(/issue-filer-unavailable/);
       expect(t).toMatch(/times out, drops its reply or returns 5xx/);
       expect(t).toMatch(/same `Idempotency-Key` and body; a fresh key starts a new report/);
+    }
+  });
+
+  it("raw HTTP MCP guidance specifies both Accept values and HTTP 406 recovery (#54248)", () => {
+    for (const t of [text, ctx.askTxt(), ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toContain("Accept: application/json, text/event-stream");
+      expect(t).toContain("406");
+      expect(t).toMatch(/resend/i);
+    }
+  });
+
+  it("llms.txt and llms-full.txt include the corpus summary header and high-value platform routes", () => {
+    const expectedRoutes = [
+      "/misalignment/",
+      "/whiteboard/",
+      "/errata/",
+      "/implementers/",
+      "/status/live/",
+      "/data/content-manifest.json",
+    ];
+    for (const t of [ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toMatch(/Corpus summary(?: \(snapshot [^)]+\))?: baseline R\d+ \(\d+ pins\), [\d,]+ findings \([\d,]+ accepted, [\d,]+ in review\), [\d,]+ graveyard entries, [\d,]+ tasks \([\d,]+ open\), [\d,]+ graph\/web nodes\./);
+      expect(t).toContain("## Key pages");
+      for (const route of expectedRoutes) {
+        expect(t, route).toContain(`- ${config.siteOrigin}${route}: `);
+      }
     }
   });
 

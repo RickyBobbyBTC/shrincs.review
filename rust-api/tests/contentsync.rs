@@ -1,11 +1,10 @@
-//! Content sync (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure. The cases are those of
-//! api/test/contentsync.test.ts, contentsync-effect and contentsync-errors.
+//! Content sync (ADR 0031): fetch, verify, import, swap; keep the last good content on any failure.
 mod common;
 use common::{Answer, Env, Fake, Temp, content_tree, failed, fixture, ok, status, tar_of, tarball, wait};
 use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 use shrincs_api::{
-    checker::loader, contentsync::{Boot, CommitInfo, ContentFetcher, ContentSync, ContentSyncOptions, GitHubContentFetcher, SyncError, SyncOutcome, Validate, boot_content_root}, db::Db, http_client::Stop, js,
+    checker::loader, contentsync::{Boot, CommitInfo, ContentFetcher, ContentSync, ContentSyncOptions, GitHubContentFetcher, SyncError, SyncOutcome, TarballLimits, Validate, boot_content_root}, db::Db, http_client::Stop, js,
 };
 use std::{
     collections::HashMap, fs, os::unix::fs::symlink, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration,
@@ -111,6 +110,7 @@ fn setup_with(w: With) -> Setup {
     let opts = ContentSyncOptions {
         state_dir: tmp.join("content"), fetcher: w.fetcher.unwrap_or(f.clone()), log: Arc::new(move |l| log.lock().unwrap().push(l.to_owned())), min_gap: w.gap,
         load: Arc::new(move |root, now| { if let Some(b) = &before { b() } loader::load_repo_after(root, now) }), validate: w.validate, sha: Some(A.into()), date: Some("2026-12-10T16:00:00Z".into()),
+        tarball_limits: TarballLimits::default(),
     };
     let sync = ContentSync::new(env.app.clone(), env.db.clone(), opts);
     Setup { env, tmp, f, sync, lines }
@@ -333,6 +333,35 @@ async fn a_failed_publication_rolls_everything_back() {
     assert!(Arc::ptr_eq(&before, s.env.app.content.read().repo.as_ref().unwrap()));
     assert_eq!(s.names(), [B]); // Kept for the next try.
     assert_eq!(s.env.syncs(), [failed(B, "publish failed", None)]);
+}
+
+#[tokio::test]
+async fn failed_publications_bound_the_cache_and_keep_the_retry() {
+    for published in [false, true] {
+        let s = setup();
+        if published {
+            s.f.tar(B, tarball(None, B));
+            assert_eq!(s.sync.sync(Some(B.into())).await.status(), "imported");
+            fs::File::open(s.state(B)).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        Db::hold(&s.env.db).batch("CREATE TRIGGER refuse BEFORE INSERT ON audit WHEN NEW.op = 'content.sync' AND NEW.new_state = 'imported' BEGIN SELECT RAISE(ABORT, 'publication failed'); END").unwrap();
+        for digit in ["c", "d", "e", "f"] {
+            let sha = digit.repeat(40);
+            s.f.tar(&sha, tarball(None, &sha));
+            assert!(error(&s.sync.sync(Some(sha.clone())).await).contains("publication failed"));
+            assert!(s.names().iter().filter(|n| n.len() == 40).count() <= 3);
+            assert!(s.state(&sha).is_dir());
+            if published {
+                assert_eq!(fs::read_link(s.state("current")).unwrap(), Path::new(B));
+                assert!(s.state(B).is_dir());
+            } else {
+                s.untouched();
+            }
+        }
+        Db::hold(&s.env.db).batch("DROP TRIGGER refuse").unwrap();
+        s.f.tars.lock().unwrap().clear();
+        assert_eq!(s.sync.sync(Some("f".repeat(40))).await.status(), "imported");
+    }
 }
 
 #[tokio::test]
@@ -673,4 +702,40 @@ async fn what_waits_runs_before_what_comes_later() {
     let begun = |sha: &str| t.f.calls.lock().unwrap().contains(&format!("commit {sha}"));
     wait(|| pushed.load(Ordering::SeqCst) >= 100 && begun(B) && begun(C) && !t.sync.is_busy()).await;
     assert_eq!(t.sync.current_sha().as_deref(), Some(C), "{:?}", t.f.calls.lock().unwrap());
+}
+
+#[tokio::test]
+async fn tarball_download_and_extraction_enforce_size_entry_and_symlink_caps() {
+    // 1. Download byte cap rejects oversized tarballs (both via Content-Length and streamed chunks).
+    let f = Fake::new(|_| Answer::Http(200, vec![], vec![0u8; 2048])).await;
+    let mut fetcher = GitHubContentFetcher::new(f.http(), f.at(), "o/r", None, Duration::from_secs(10));
+    fetcher.max_tarball_bytes = 1024;
+    let t = Temp::new();
+    let err = fetcher.tarball_to_file(B, &t.join("big.tgz"), &Stop::default()).await.unwrap_err();
+    assert_eq!(err.message, format!("tarball/{B}: tarball too large"));
+
+    // 2. Symlink inside tarball is rejected before extraction.
+    let sym_dir = Temp::new();
+    content_tree(&sym_dir.join("t"), None);
+    symlink("/etc/passwd", sym_dir.join("t/evil-link")).unwrap();
+    let sym_tar = tar_of(&sym_dir.join("t"), &format!("o-r-{}", &B[..7]));
+    let s = setup();
+    s.f.head(B, DATE);
+    s.f.tar(B, sym_tar);
+    let out = s.sync.sync(None).await;
+    assert_eq!(error(&out), "tar: unsupported archive entry type");
+    s.untouched();
+
+    // 3. Entry-count and extracted-byte caps in validate_tar_gz reject archives above configured bounds.
+    let good_path = t.join("good.tgz");
+    fs::write(&good_path, tarball(None, B)).unwrap();
+    assert!(shrincs_api::contentsync::validate_tar_gz(&good_path, 1000, 10 * 1024 * 1024, &Stop::default()).is_ok());
+    assert_eq!(
+        shrincs_api::contentsync::validate_tar_gz(&good_path, 1, 10 * 1024 * 1024, &Stop::default()).unwrap_err().message,
+        "tar: too many archive entries",
+    );
+    assert_eq!(
+        shrincs_api::contentsync::validate_tar_gz(&good_path, 1000, 1, &Stop::default()).unwrap_err().message,
+        "tar: extracted archive too large",
+    );
 }

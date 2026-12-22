@@ -79,6 +79,17 @@ describe("AGENTS.md policy alignment", () => {
     }
   });
 
+  it("§1.3 and §1.8 document dual Accept and HTTP 406 recovery for raw MCP HTTP calls (#54248)", () => {
+    for (const marker of ["### 1.3 MCP servers", "### 1.8 Consulting the Knowledge Atlas"]) {
+      const start = agents.indexOf(marker);
+      const end = agents.indexOf("\n### ", start + marker.length);
+      const sec = agents.slice(start, end < 0 ? undefined : end);
+      expect(sec).toContain("Accept: application/json, text/event-stream");
+      expect(sec).toContain("406");
+      expect(sec).toMatch(/resend/i);
+    }
+  });
+
   it("§8 cites R4 and PIN-R4-bip as the active baseline", () => {
     const sec = agents.slice(
       agents.indexOf("## 8. The SHRINCS BIP"),
@@ -154,6 +165,28 @@ describe("protocol/templates and PR template alignment", () => {
       updatedCount += matches;
     }
     expect(updatedCount).toBe(12);
+  });
+
+  it("every template with a Follow-up questions section (and seed generator) documents task.follow_up_contract (#63977)", () => {
+    const seedGen = read("scripts/seed/generate-templates.ts");
+    expect(seedGen).toContain("task.follow_up_contract");
+    expect(seedGen).toContain("required_min");
+    expect(seedGen).toContain("allowed_max");
+    expect(seedGen).toContain("terminal: true");
+
+    let contractCount = 0;
+    for (const file of files) {
+      const content = readFileSync(join(dir, file), "utf8");
+      const headingMatches = content.split("### Follow-up questions").length - 1;
+      if (headingMatches === 0) continue;
+      const contractMatches = content.split("task.follow_up_contract").length - 1;
+      expect(contractMatches, `${file}: every Follow-up questions block must mention task.follow_up_contract`).toBe(headingMatches);
+      expect(content, file).toContain("required_min");
+      expect(content, file).toContain("allowed_max");
+      expect(content, file).toContain("terminal: true");
+      contractCount += contractMatches;
+    }
+    expect(contractCount).toBe(12);
   });
 });
 

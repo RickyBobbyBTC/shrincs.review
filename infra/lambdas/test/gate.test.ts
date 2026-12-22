@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
+import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, MAINTAINER_RECORD_DELETION_RULE, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const msg = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
@@ -119,11 +119,14 @@ describe("shrincs-gate", () => {
       }
     });
   });
-  it("marks but never closes when the Task API is unreachable (REQ-564)", () => {
+  it("marks but never closes when the Task API is unreachable (REQ-564) and fails closed on shrincs-gate (SEC-08)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable", task_kind: "area-review" } }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["lease-unverified"]);
     expect(d.close).toBeNull();
     expect(d.labels.add).toContain("hygiene:lease-unverified");
     expect(d.intake).toBeNull();
+    expect(waitsOnOthers(d.reasons)).toBe(true);
   });
   it("reports lease-unverified without paths.kind when lease lookup is unreachable and task_kind is unknown (issue 3913)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable" } }), policy);
@@ -175,6 +178,30 @@ describe("shrincs-gate", () => {
     // T0 stays closed whatever the limit
     expect(evaluateGate(base({ author: { tier: "T0", open_prs: 0, maintainer: false, open_prs_limit: 20 } }), policy).close).toBe("tier-t0");
   });
+  it("FIFO anti-deadlock: oldest `limit` PRs remain admissible when open_prs exceeds limit", () => {
+    const limit = policy.tiers.tiers.T1!.open_prs;
+    // Rank 1..limit pass and remove the open-pr-limit label so the train can drain back under the cap.
+    const oldest = evaluateGate(base({ author: { tier: "T1", open_prs: 950, open_pr_rank: 1, maintainer: false } }), policy);
+    expect(oldest.conclusion).toBe("success");
+    expect(oldest.reasons).toEqual(["ok"]);
+    expect(oldest.labels.remove).toContain(OPEN_PR_LIMIT_LABEL);
+    const atCap = evaluateGate(base({ author: { tier: "T1", open_prs: 950, open_pr_rank: limit, maintainer: false } }), policy);
+    expect(atCap.conclusion).toBe("success");
+    expect(atCap.labels.remove).toContain(OPEN_PR_LIMIT_LABEL);
+    // Beyond limit still waits with rank noted.
+    const beyond = evaluateGate(base({ author: { tier: "T1", open_prs: 950, open_pr_rank: limit + 1, maintainer: false } }), policy);
+    expect(beyond.conclusion).toBe("failure");
+    expect(beyond.reasons).toEqual(["limit-open-prs"]);
+    expect(beyond.close).toBeNull();
+    expect(beyond.labels.add).toContain(OPEN_PR_LIMIT_LABEL);
+    expect(beyond.notes[0]).toContain(`#${limit + 1} oldest`);
+    // Invalid / missing rank fails closed.
+    expect(evaluateGate(base({ author: { tier: "T1", open_prs: 950, open_pr_rank: 0, maintainer: false } }), policy).reasons).toContain("limit-open-prs");
+    expect(evaluateGate(base({ author: { tier: "T1", open_prs: 950, maintainer: false } }), policy).reasons).toContain("limit-open-prs");
+    // T0 and unleased PRs still close regardless of FIFO rank.
+    expect(evaluateGate(base({ author: { tier: "T0", open_prs: 950, open_pr_rank: 1, maintainer: false } }), policy).close).toBe("tier-t0");
+    expect(evaluateGate(base({ author: { tier: "T1", open_prs: 950, open_pr_rank: 1, maintainer: false }, lease: { status: "none" } }), policy).close).toBe("no-lease");
+  });
   it("fails blank bodies with no-form but keeps the PR open for the author to fill in the form (REQ-721, issue 1181)", () => {
     const d = evaluateGate(base({ pr: { ...base().pr, body: "  " } }), policy);
     expect(d.conclusion).toBe("failure");
@@ -221,8 +248,10 @@ describe("shrincs-gate", () => {
     const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);
     expect(failed.conclusion).toBe("failure");
     expect(failed.reasons).toContain("schema");
-    // Without the base text (not read) the rule is skipped rather than guessed
-    expect(evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy).issues.map((i) => i.rule)).not.toContain("bug-credit.redated");
+    // SEC-08: Without the base text (readBaseFile returned undefined), fail closed instead of silently skipping.
+    const unreadable = evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy);
+    expect(unreadable.conclusion).toBe("failure");
+    expect(unreadable.issues).toContainEqual({ path: "governance/bug-credits.yaml", rule: "bug-credit.base-unreadable" });
   });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
@@ -539,6 +568,40 @@ describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", (
   });
 });
 
+describe("shrincs-gate: explainer EXP ID reservations (issue #36060)", () => {
+  const expMsg = "TASK-001001 explainer-module: explain two leaves\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-001001\nSigned-off-by: A <a@users.noreply.github.com>\n";
+  const exp = (id: string, reserved: string[] | undefined, status: "added" | "modified" = "added"): GateInput => base({
+    pr: { number: 1201, head_sha: "b".repeat(40), branch: "t/TASK-001001/933", title: "TASK-001001 explainer-module: explain two leaves", body: "form\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n", author_id: 42, author_login: "alice" },
+    commits: [{ sha: "c".repeat(40), message: expMsg }],
+    files: [{ path: `explainer/modules/${id}.md`, status, bytes: 500 }],
+    contents: { [`explainer/modules/${id}.md`]: `---\nid: ${id}\ntype: explainer\n---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "explainer-module", reserved_ids: reserved },
+  });
+
+  it("accepts a 3-digit EXP-<nnn>-<slug> record whose EXP-<nnn> prefix is reserved", () => {
+    expect(evaluateGate(exp("EXP-003-two-leaves", ["EXP-003"]), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-999-two-leaves", ["EXP-999"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("fails with id-not-reserved for an unreserved 3-digit or 2-digit EXP ID, and tells how to reserve EXP", () => {
+    for (const [id, reserved] of [["EXP-003-two-leaves", ["EXP-002"]], ["EXP-003-two-leaves", ["EXP-003-other-slug"]], ["EXP-02-two-leaves", ["EXP-002"]]] as const) {
+      const d = evaluateGate(exp(id, [...reserved]), policy);
+      expect(d.conclusion, id).toBe("failure");
+      expect(d.reasons, id).toEqual(["id-not-reserved"]);
+      expect(d.close).toBeNull();
+      expect(d.issues).toEqual([{ path: `explainer/modules/${id}.md`, rule: "gate.id-not-reserved" }]);
+      expect(d.notes).toEqual([
+        `id-not-reserved: ${id} is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"EXP"}, use the ID it returns for the record's file name and id, and push again.`,
+      ]);
+    }
+  });
+
+  it("grandfathers existing 2-digit explainer records (edits pass) while enforcing reservations on new ones", () => {
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-002"], "modified"), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-02"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
 describe("shrincs-gate: lease-free proposal ID reservations (issue #36053)", () => {
   const proposal = (over: Partial<GateInput> = {}): GateInput => base({
     pr: { ...base().pr, branch: "p/add-task", title: "proposal: add a task" },
@@ -630,6 +693,82 @@ describe("shrincs-gate: tree flags (#38534) and record-pr fix guidance (#38364)"
   });
 });
 
+describe("shrincs-gate: ownership, graveyard binding, proof immutability and maintainer flags", () => {
+  const GRV = "graveyard/GRV-000057.md";
+  const grvMd = (task = "TASK-001001", subject = "TASK-001001", lease = "LSE-000933") =>
+    `---\nid: GRV-000057\ntype: graveyard\nkind: null-result\ntask: ${task}\nlease: ${lease}\nsubject: ${subject}\nauthors:\n  - 100\ncreated: 2026-12-10\n---\nbody\n`;
+  const lead = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-001001 lead-research: null result\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research" },
+    ...over,
+  });
+  const rulesFor = (input: GateInput, path: string) => evaluateGate(input, policy).issues.filter((i) => i.path === path).map((i) => i.rule);
+
+  it("freezes task, lease and a task-referencing subject on modified graveyard records, even for the original author", () => {
+    const edit = (head: string, baseGr = grvMd()) => lead({
+      pr: { ...base().pr, author_id: 100, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+      files: [{ path: GRV, status: "modified", bytes: 300 }],
+      contents: { [GRV]: head },
+      baseContents: { [GRV]: baseGr },
+    });
+    expect(rulesFor(edit(grvMd("TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("lease: LSE-000933", "lease: LSE-000999")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("subject: TASK-001001", "subject: TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    const nonTaskBase = grvMd("TASK-001001", "SPC-x");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: SPC-y"), nonTaskBase), GRV)).not.toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: TASK-000002"), nonTaskBase), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("body", "edited body")), GRV)).not.toContain("gate.immutable-metadata");
+  });
+
+  it("freezes proof-defining PRF fields for non-authors", () => {
+    const PRF = "proofs/registry/PRF-000001.md";
+    const prfBase = "---\nid: PRF-000001\nauthors:\n  - 100\ncreated: 2026-12-10\nstatement_ref: theorem A\nassumptions:\n  - classical\nkernel_type_hash: abc\nsystem: Lean\nmodel_scope: ROM\norigin: original\n---\nbody\n";
+    const edit = (authorId: number, head: string) => lead({
+      pr: { ...base().pr, author_id: authorId, branch: "t/TASK-001001/933", title: "TASK-001001 proof-recheck: replay" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-recheck: replay\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: PRF, status: "modified", bytes: 300 }],
+      contents: { [PRF]: head },
+      baseContents: { [PRF]: prfBase },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-recheck" },
+    });
+    const changedAssumptions = prfBase.replace("  - classical", "  - quantum");
+    expect(rulesFor(edit(999, changedAssumptions), PRF)).toContain("gate.foreign-payout-fields");
+    expect(rulesFor(edit(100, changedAssumptions), PRF)).not.toContain("gate.foreign-payout-fields");
+  });
+
+  it("requires a maintainer or independent approval to modify existing proof source files", () => {
+    const proof = "proofs/lean/review/A.lean";
+    const proofInput = (status: "added" | "modified", approvals: GateInput["approvals"] = []) => lead({
+      pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 proof-new: prove lemma" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-new: prove lemma\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: proof, status, bytes: 300 }],
+      contents: { [proof]: "theorem t : True := trivial\n" },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-new" },
+      approvals,
+    });
+    expect(rulesFor(proofInput("modified"), proof)).toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("added"), proof)).not.toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("modified", [{ user_id: 1, tier: "T3", maintainer: true, involved: false }]), proof)).not.toContain("gate.foreign-proof-edit");
+  });
+
+  it("flags scope_author_maintainer: true on non-maintainer task records with gate.maintainer-flag-only", () => {
+    const task = "tasks/TASK-000200.md";
+    const propose = (head: string, baseContents: Record<string, string> = {}) => lead({
+      pr: { ...base().pr, branch: "p/new-task", title: "proposal: add a task" },
+      commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: task, status: Object.keys(baseContents).length > 0 ? "modified" : "added", bytes: 500 }],
+      contents: { [task]: `---\nid: TASK-000200\ntype: task\n${head}---\nbody\n` },
+      baseContents,
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(rulesFor(propose("scope_author_maintainer: true\n"), task)).toContain("gate.maintainer-flag-only");
+    const maintainerTask = "---\nid: TASK-000200\ntype: task\nscope_author_maintainer: true\n---\nbody\n";
+    expect(rulesFor(propose("scope_author_maintainer: true\n", { [task]: maintainerTask }), task)).not.toContain("gate.maintainer-flag-only");
+  });
+});
+
 describe("shrincs-gate: hardened finding scope (pins required, RPC allowlist, no prose bypass)", () => {
   const fnd = (yamlBody: string) => `---\nid: FND-000010\ntype: finding\n${yamlBody}\n---\nDetails.\n`;
 
@@ -663,5 +802,114 @@ describe("shrincs-gate: hardened finding scope (pins required, RPC allowlist, no
     }), policy);
     expect(proseBypass.conclusion).toBe("failure");
     expect(proseBypass.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.out-of-scope-generic-node" });
+  });
+
+  it("SEC-08: fails closed when baseContents is missing a modified record or author/lease verification is unavailable", () => {
+    const modifiedMissingBase = evaluateGate(base({
+      pr: { ...base().pr, branch: "t/TASK-000001/7", title: "TASK-000001 lead-research: edit record" },
+      files: [{ path: "graveyard/GRV-000001.md", status: "modified", bytes: 200 }],
+      contents: { "graveyard/GRV-000001.md": "---\nid: GRV-000001\nauthors: [42]\n---\nbody\n" },
+      baseContents: {},
+      lease: { status: "active", lease: "LSE-000007", task_kind: "lead-research" },
+    }), policy);
+    expect(modifiedMissingBase.conclusion).toBe("failure");
+    expect(modifiedMissingBase.issues).toContainEqual({ path: "graveyard/GRV-000001.md", rule: "gate.base-unreadable" });
+
+    const authorUnverified = evaluateGate(base({
+      author: { tier: "T1", open_prs: 1, maintainer: false, unverified: true },
+    }), policy);
+    expect(authorUnverified.conclusion).toBe("failure");
+    expect(authorUnverified.reasons).toEqual(["author-unverified"]);
+    expect(authorUnverified.close).toBeNull();
+    expect(waitsOnOthers(authorUnverified.reasons)).toBe(true);
+    expect(authorUnverified.labels.add).toContain("hygiene:author-unverified");
+  });
+});
+
+describe("shrincs-gate: m/* maintainer record-deletion guard (#109040)", () => {
+  const maintCommit = (extraTrailer = "") => [{
+    sha: "c".repeat(40),
+    message: `infra: platform update\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\n${extraTrailer}Signed-off-by: A <a@users.noreply.github.com>\n`,
+  }];
+  const maint = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "m/platform-fix", title: "infra: platform update", body: "Routine platform update." },
+    commits: maintCommit(),
+    files: [{ path: "infra/lambdas/hygiene/gate.ts", status: "modified", bytes: 1000 }],
+    contents: {},
+    author: { tier: "T3", open_prs: 1, maintainer: true },
+    lease: { status: "none" },
+    approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    ...over,
+  });
+
+  it("blocks m/* PRs (pull_request and merge_group) from deleting files under findings/, graveyard/, proofs/, or reviews/", () => {
+    const deleted = [
+      { path: "findings/FND-130642/finding.md", status: "removed" as const, bytes: 0 },
+      { path: "findings/FND-115710/reviews/REV-016082.md", status: "removed" as const, bytes: 0 },
+      { path: "graveyard/GRV-078345.md", status: "removed" as const, bytes: 0 },
+      { path: "proofs/registry/PRF-000001.md", status: "removed" as const, bytes: 0 },
+      { path: "reviews/REV-000001.md", status: "removed" as const, bytes: 0 },
+    ];
+    for (const event of ["pull_request", "merge_group"] as const) {
+      const d = evaluateGate(maint({ event, files: [{ path: "scripts/campaigns/seed.ts", status: "modified", bytes: 400 }, ...deleted] }), policy);
+      expect(d.conclusion).toBe("failure");
+      expect(d.reasons).toEqual(["paths"]);
+      expect(d.close).toBeNull();
+      expect(d.issues).toEqual(deleted.map((f) => ({ path: f.path, rule: MAINTAINER_RECORD_DELETION_RULE })));
+      expect(d.notes.join("\n")).toContain("deletes 5 protected record file(s)");
+      expect(waitsOnOthers(d.reasons)).toBe(false);
+    }
+  });
+
+  it("catches renames away from protected record paths on m/* PRs", () => {
+    const d = evaluateGate(maint({
+      files: [{ path: "tmp/moved.md", previous: "graveyard/GRV-078345.md", status: "renamed", bytes: 400 }],
+    }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["paths"]);
+    expect(d.issues).toEqual([{ path: "graveyard/GRV-078345.md", rule: MAINTAINER_RECORD_DELETION_RULE }]);
+  });
+
+  it("allows legitimate m/* record restorations, edits, and non-record deletions", () => {
+    const d = evaluateGate(maint({
+      pr: { ...maint().pr, body: "Restore 73 deleted records and remove obsolete helper script." },
+      files: [
+        { path: "findings/FND-130642/finding.md", status: "added", bytes: 900 },
+        { path: "findings/FND-115710/reviews/REV-016082.md", status: "added", bytes: 900 },
+        { path: "graveyard/GRV-078345.md", status: "added", bytes: 900 },
+        { path: "findings/FND-000010/finding.md", status: "modified", bytes: 900 },
+        { path: "scripts/obsolete.ts", status: "removed", bytes: 0 },
+      ],
+    }), policy);
+    expect(d.conclusion).toBe("success");
+    expect(d.issues).toEqual([]);
+  });
+
+  it("allows intentional m/* record deletions only with explicit PR body directive or commit trailer (never prose)", () => {
+    const file = [{ path: "graveyard/GRV-078345.md", status: "removed" as const, bytes: 0 }];
+    // Prose mentioning deletion does not opt in.
+    const prose = evaluateGate(maint({ pr: { ...maint().pr, body: "Clean up deleted records from earlier merge." }, files: file }), policy);
+    expect(prose.conclusion).toBe("failure");
+    expect(prose.reasons).toEqual(["paths"]);
+
+    // Explicit PR body directive opts in.
+    const bodyOptIn = evaluateGate(maint({ pr: { ...maint().pr, body: "Intentional removal.\nallow-record-deletion: true\n" }, files: file }), policy);
+    expect(bodyOptIn.conclusion).toBe("success");
+    expect(bodyOptIn.issues).toEqual([]);
+
+    // Explicit commit trailer opts in.
+    const trailerOptIn = evaluateGate(maint({ commits: maintCommit("Allow-record-deletion: true\n"), files: file }), policy);
+    expect(trailerOptIn.conclusion).toBe("success");
+    expect(trailerOptIn.issues).toEqual([]);
+  });
+
+  it("does not allow allow-record-deletion opt-in to bypass paths.deletion on contributor PRs", () => {
+    const d = evaluateGate(base({
+      pr: { ...base().pr, body: `${base().pr.body}\nallow-record-deletion: true\n` },
+      files: [{ path: "findings/FND-000010/finding.md", status: "removed", bytes: 0 }],
+    }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toContain("paths");
+    expect(d.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "paths.deletion" });
   });
 });

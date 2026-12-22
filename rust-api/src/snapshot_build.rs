@@ -8,13 +8,20 @@
 //! - The ledger only grows, so its finished blocks are kept and only new entries are read (`Ledger`). Everything else is read anew for
 //!   each build: no change can be missed.
 use crate::{
-    attestations::all_execution_attestations, audit::{AuditRow, audit_tail}, autoreview::all_designations, checker::ledger_reasons::explain_ledger_entry, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
+    attestations::all_execution_attestations, audit::audit_tail, autoreview::all_designations,
+    checker::{ledger_reasons::explain_ledger_entry, points::REVERSAL_EVENT}, context::{App, Ctx, Seed, Together}, db::{Db, Shared}, guardrail::guardrail_stats,
     implementers::snapshot_section, js::{self, Ms}, lease_totals, mirror_feedback::mirror_snapshot_data, people::{PersonRow, public_person}, questions::question_views, research::read_research_board,
-    snapshot::{follow_up_items, intake_items, status_object}, task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
-    util::{DAY, Error, Res, iso, parse_json, parse_json_or},
+    checker::model::RepoContent, settle::ReversalCauseHelper,
+    snapshot::{
+        follow_up_items, intake_items, review_recorded_at, status_object, trim_agent_for_site, trim_attestation_for_site,
+        trim_audit_for_site, trim_designation_for_site, trim_mirrors_for_site, trim_person_for_site,
+    },
+    task_catalog::write_task_summaries, tasks::{closed_escalations, require_final_auto_review}, throughput::preload_earned_activity,
+    util::{DAY, Error, Res, hex, iso, parse_json, parse_json_or},
 };
-use flate2::{Compress, Compression, Crc, FlushCompress, Status};
+use flate2::{Compress, Compression, Crc, Decompress, FlushCompress, FlushDecompress, Status};
 use parking_lot::{Condvar, Mutex};
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use std::{collections::{HashMap, VecDeque}, fmt::Write, sync::{Arc, OnceLock, Weak}, time::{Duration, Instant}};
 
@@ -35,22 +42,141 @@ struct Zipped {
     crc: Crc,
 }
 
+/// Compresses `raw` into a byte-aligned raw DEFLATE stream terminated by a sync-flush marker
+/// (`00 00 ff ff`). Uses two phases because `miniz_oxide` (flate2's default backend) can return
+/// `Status::Ok` with spare output capacity after only draining pending output from a previously
+/// filled buffer, before actually flushing the lookahead and sync-flush marker.
+fn compress_sync_block(raw: &[u8]) -> Vec<u8> {
+    let mut z = Compress::new(Compression::new(4), false);
+    let mut data = Vec::with_capacity(raw.len() / 6 + 1024);
+    loop {
+        if data.len() == data.capacity() {
+            data.reserve(data.capacity().max(4096));
+        }
+        let at = z.total_in() as usize;
+        let before = data.len();
+        let status = z
+            .compress_vec(&raw[at..], &mut data, FlushCompress::None)
+            .expect("raw deflate compress");
+        if z.total_in() as usize == raw.len()
+            && data.len() < data.capacity()
+            && (data.len() == before || matches!(status, Status::BufError | Status::StreamEnd))
+        {
+            break;
+        }
+    }
+    // 256 KiB exceeds miniz_oxide's internal output buffer (~85 KiB) plus remaining lookahead, so
+    // the sync flush completes in one call without filling the buffer mid-flush.
+    loop {
+        if data.capacity() - data.len() < (256 << 10) {
+            data.reserve(256 << 10);
+        }
+        let status = z
+            .compress_vec(&[], &mut data, FlushCompress::Sync)
+            .expect("raw deflate sync flush");
+        if data.len() < data.capacity() && matches!(status, Status::Ok | Status::BufError) {
+            if data.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+                break;
+            }
+            continue;
+        }
+        // If output still filled during Sync, drain pending bytes with None before re-checking so
+        // we do not emit a duplicate sync marker mid-drain.
+        loop {
+            if data.len() == data.capacity() {
+                data.reserve(data.capacity().max(64 << 10));
+            }
+            let before = data.len();
+            let drain = z
+                .compress_vec(&[], &mut data, FlushCompress::None)
+                .expect("raw deflate sync drain");
+            if data.len() < data.capacity()
+                && (data.len() == before || matches!(drain, Status::BufError | Status::StreamEnd))
+            {
+                break;
+            }
+        }
+        if data.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+            break;
+        }
+    }
+    data
+}
+
+/// Verifies that `deflated` is a self-contained, byte-aligned raw DEFLATE stream: appending the
+/// final empty stored block `[1, 0, 0, 0xff, 0xff]` must consume every byte, hit `StreamEnd`, and
+/// decode to `expected_len` bytes with CRC32 `expected_crc`.
+fn verify_sync_block(deflated: &[u8], expected_len: usize, expected_crc: u32) -> bool {
+    let mut d = Decompress::new(false);
+    let mut crc = Crc::new();
+    let mut out = [0u8; 16 << 10];
+    let tail = [1u8, 0, 0, 0xff, 0xff];
+    for (i, chunk) in [deflated, &tail[..]].into_iter().enumerate() {
+        let mut pos = 0;
+        let flush = if i == 0 { FlushDecompress::None } else { FlushDecompress::Finish };
+        loop {
+            let before_in = d.total_in();
+            let before_out = d.total_out();
+            let status = match d.decompress(&chunk[pos..], &mut out, flush) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let consumed = (d.total_in() - before_in) as usize;
+            let produced = (d.total_out() - before_out) as usize;
+            pos += consumed;
+            if produced > 0 {
+                crc.update(&out[..produced]);
+            }
+            match status {
+                Status::StreamEnd => {
+                    return i == 1
+                        && pos == chunk.len()
+                        && d.total_out() as usize == expected_len
+                        && crc.sum() == expected_crc;
+                }
+                Status::Ok => {
+                    if pos == chunk.len() && produced == 0 {
+                        break;
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return false;
+                    }
+                }
+                Status::BufError => {
+                    if pos == chunk.len() && i == 0 {
+                        break;
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Encodes `raw` as uncompressed stored DEFLATE blocks (always byte-aligned). Used as a safe
+/// fallback if `verify_sync_block` ever rejects a compressed block.
+fn store_deflate_blocks(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + (raw.len() / 0xffff + 1) * 5);
+    for part in raw.chunks(0xffff) {
+        let n = part.len() as u16;
+        out.push(0);
+        out.extend(n.to_le_bytes());
+        out.extend((!n).to_le_bytes());
+        out.extend(part);
+    }
+    out
+}
+
 impl Block {
     fn zip(&self) -> &Zipped {
         self.zipped.get_or_init(|| {
-            let mut z = Compress::new(Compression::new(4), false);
-            let mut data = Vec::with_capacity(self.raw.len() / 6 + 1024);
-            loop {
-                let at = z.total_in() as usize;
-                let status = z.compress_vec(&self.raw[at..], &mut data, FlushCompress::Sync);
-                // Room that is left means that the flush is complete.
-                if z.total_in() as usize == self.raw.len() && data.len() < data.capacity() && matches!(status, Ok(Status::Ok | Status::BufError)) {
-                    break;
-                }
-                data.reserve(data.capacity().max(4096));
-            }
             let mut crc = Crc::new();
             crc.update(&self.raw);
+            let mut data = compress_sync_block(&self.raw);
+            if !verify_sync_block(&data, self.raw.len(), crc.sum()) {
+                data = store_deflate_blocks(&self.raw);
+            }
             Zipped { data: data.into(), crc }
         })
     }
@@ -110,6 +236,8 @@ pub struct Body {
     pieces: Vec<Piece>,
     pub gzip: Arc<[u8]>,
     len: usize,
+    /// Weak validator over the uncompressed JSON bytes, without parsing them.
+    etag: String,
     /// The whole text, while somebody uses it. Few ask for it: whoever does not take gzip.
     whole: Mutex<Weak<[u8]>>,
 }
@@ -134,7 +262,9 @@ impl Body {
         let mut out = Vec::with_capacity(size + 32);
         out.extend([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
         let mut crc = Crc::new();
+        let mut digest = Sha256::new();
         for p in &pieces {
+            digest.update(p.raw());
             match p {
                 // Stored as it is.
                 Piece::Glue(s) => for part in s.as_bytes().chunks(0xffff) {
@@ -151,7 +281,12 @@ impl Body {
         out.extend([1, 0, 0, 0xff, 0xff]); // The last block, empty.
         out.extend(crc.sum().to_le_bytes());
         out.extend((len as u32).to_le_bytes());
-        Body { pieces, gzip: out.into(), len, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
+        let etag = format!("W/\"{}\"", hex(&digest.finalize()));
+        Body { pieces, gzip: out.into(), len, etag, whole: Mutex::new(Weak::<[u8; 0]>::new()) }
+    }
+
+    pub fn etag(&self) -> &str {
+        &self.etag
     }
 
     pub fn raw(&self) -> Arc<[u8]> {
@@ -216,11 +351,24 @@ struct Ledger {
     count: i64,
     last: i64,
     at: String,
+    /// Whether the blocks hold a legacy reversal whose explanation is derived from the content, and the content used.
+    legacy: bool,
+    repo: Option<Arc<RepoContent>>,
 }
 
 impl Ledger {
     /// Whether what is kept is the begin of the ledger: nothing was put in between or taken away.
     fn fits(&self, ctx: &Ctx) -> Res<bool> {
+        if self.legacy {
+            let same_repo = match (&self.repo, &ctx.repo) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_repo {
+                return Ok(false);
+            }
+        }
         if self.count == 0 {
             return Ok(true);
         }
@@ -240,6 +388,8 @@ struct Entries {
     at: String,
     all: i64,
     max: Option<i64>,
+    /// Whether any entry needs its reversal explanation derived from the current content.
+    legacy: bool,
 }
 
 /// A JSON column whose text repeats: `stringify(parse(text))`, kept by text.
@@ -263,19 +413,22 @@ fn number(n: f64, out: &mut String) {
 
 fn write_ledger(ctx: &Ctx, old: &Old, after: i64, until: i64) -> Res<Entries> {
     let (mut out, mut agents) = (Rows::new("ledger", old), Json::default());
-    let mut e = Entries { blocks: vec![], finished: 0, count: 0, last: after, at: String::new(), all: 0, max: None };
+    let mut causes: Option<ReversalCauseHelper> = None;
+    let mut e = Entries { blocks: vec![], finished: 0, count: 0, last: after, at: String::new(), all: 0, max: None, legacy: false };
     // An entry that names one that is not there yet would read differently once it is. None does; such a one is not kept.
     let mut open = false;
     let (mut seq, mut at) = (0, String::new());
-    ctx.db.each("SELECT seq, person, centipoints, event, subject, policy_version, at, agent, reverses FROM ledger WHERE seq > ? AND seq <= ? ORDER BY seq", [after, until], |r| {
+    ctx.db.each("SELECT seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason FROM ledger WHERE seq > ? AND seq <= ? ORDER BY seq", [after, until], |r| {
         let before = out.blocks.len();
         let previous = (seq, std::mem::take(&mut at));
         seq = r.get(0)?;
+        let person = r.get::<_, i64>(1)?;
         let w = out.row(r.text(6)?.get(17..).unwrap_or("")); // Any text of the entry will do as its ID.
-        let _ = write!(w, "{{\"seq\":{seq},\"person\":{},\"centipoints\":", r.get::<_, i64>(1)?);
+        let _ = write!(w, "{{\"seq\":{seq},\"person\":{person},\"centipoints\":");
         number(r.get(2)?, w);
         let event = r.text(3)?;
-        for (key, text) in [(",\"event\":", &event), (",\"subject\":", &r.text(4)?), (",\"policy_version\":", &r.text(5)?), (",\"at\":", &r.text(6)?)] {
+        let subject = r.text(4)?;
+        for (key, text) in [(",\"event\":", &event), (",\"subject\":", &subject), (",\"policy_version\":", &r.text(5)?), (",\"at\":", &r.text(6)?)] {
             w.push_str(key);
             js::quote(text, w);
         }
@@ -283,16 +436,25 @@ fn write_ledger(ctx: &Ctx, old: &Old, after: i64, until: i64) -> Res<Entries> {
         match r.maybe_text(7)? { Some(text) => w.push_str(agents.get(&text, |t| parse_json(Some(t)))), None => w.push_str("null") }
         let reverses = r.get::<_, Option<i64>>(8)?;
         match reverses { Some(n) => { let _ = write!(w, ",\"reverses\":{n}"); } None => w.push_str(",\"reverses\":null") }
+        let stored_reason = r.maybe_text(9)?;
+        let stored_reason = stored_reason.as_deref().map(str::trim).filter(|reason| !reason.is_empty());
+        let original = match reverses {
+            Some(of) => ctx.db.get::<String>("SELECT event FROM ledger WHERE seq = ?", [of])?,
+            None => None,
+        };
         if let Some(of) = reverses {
-            let original = ctx.db.get::<String>("SELECT event FROM ledger WHERE seq = ?", [of])?;
             open |= original.is_none() && of > seq;
-            if let Some((code, note)) = explain_ledger_entry(&event, reverses, |_| original.as_deref()) {
-                w.push_str(",\"reason_code\":");
-                js::quote(code, w);
-                w.push_str(",\"note\":");
-                js::quote(&note, w);
+        }
+        let mut reversal_reason = stored_reason.map(str::to_owned);
+        if reversal_reason.is_none() && event == REVERSAL_EVENT {
+            e.legacy = true;
+            if let (Some(original), Some(repo)) = (original.as_deref(), ctx.repo.as_ref()) {
+                let helper = causes.get_or_insert_with(|| ReversalCauseHelper::new(ctx, repo));
+                reversal_reason = Some(helper.reason(original, &subject, person, None)?);
             }
-        } else if let Some((code, note)) = explain_ledger_entry(&event, None, |_| None) {
+        }
+        let original_event = original.as_deref();
+        if let Some((code, note)) = explain_ledger_entry(&event, reverses, reversal_reason.as_deref(), |_| original_event) {
             w.push_str(",\"reason_code\":");
             js::quote(code, w);
             w.push_str(",\"note\":");
@@ -335,7 +497,8 @@ fn strings_of(lease: &str, rows: &[(String, String)], next: &mut usize, out: &mu
 }
 
 /// What `read_leases` gives for `RecentSince`, of the leases with an ID from `from` until before `to`.
-fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) -> Res {
+/// Also writes the compact site projection into `site`.
+fn write_leases(ctx: &Ctx, out: &mut Rows, site: &mut Rows, since: &str, from: &str, to: &str) -> Res {
     let mut logins: HashMap<i64, String> = HashMap::new();
     ctx.db.each("SELECT id, login FROM people", [], |r| {
         let mut login = String::new();
@@ -347,8 +510,11 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
     // Two can have the same time: then in the order of the primary key, as the query of `read_leases` gives them.
     let submissions = by_lease(ctx, "SELECT lease, pr_url FROM submissions WHERE lease >= ? AND lease < ? ORDER BY lease, at, pr", from, to)?;
     let mut notes: HashMap<String, String> = HashMap::new();
+    let mut note_counts: HashMap<String, usize> = HashMap::new();
     ctx.db.each("SELECT lease, type, at, content FROM notes WHERE lease IN (SELECT id FROM leases WHERE state = 'active' AND id >= ? AND id < ?) ORDER BY lease, seq", [from, to], |r| {
-        let w = notes.entry(r.get(0)?).or_default();
+        let lease: String = r.get(0)?;
+        *note_counts.entry(lease.clone()).or_default() += 1;
+        let w = notes.entry(lease).or_default();
         for (key, i) in [(if w.is_empty() { "{\"type\":" } else { ",{\"type\":" }, 1), (",\"at\":", 2), (",\"content\":", 3)] {
             w.push_str(key);
             js::quote(&r.text(i)?, w);
@@ -356,32 +522,46 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
         w.push('}');
         Ok(())
     })?;
-    let (mut agents, mut next_id, mut next_submission) = (Json::default(), 0, 0);
+    let (mut agents, mut site_agents, mut next_id, mut next_submission) = (Json::default(), Json::default(), 0, 0);
     ctx.db.each(
         "SELECT id, task, slot, holder, kind, agent, issued_at, last_heartbeat_at, expires_at, hard_deadline, extensions_used, points_locked, state, release_reason, public_reason
         FROM leases INDEXED BY sqlite_autoindex_leases_1 WHERE id >= ? AND id < ? AND (state = 'active' OR ended_at >= ?) ORDER BY id", [from, to, since], |r| {
         let id = r.text(0)?;
-        let w = out.row(&id);
-        let text = |key: &str, i: usize, w: &mut String| -> Res { w.push_str(key); js::quote(&r.text(i)?, w); Ok(()) };
+        let task = r.text(1)?;
         let holder = r.get::<_, i64>(3)?;
-        text("{\"id\":", 0, w)?;
-        text(",\"task\":", 1, w)?;
-        let _ = write!(w, ",\"slot\":{},\"holder\":{holder},\"holder_login\":{}", r.get::<_, i64>(2)?, logins.get(&holder).map_or("\"\"", String::as_str));
-        text(",\"kind\":", 4, w)?;
+        let login = logins.get(&holder).map_or("\"\"", String::as_str);
+        let kind = r.text(4)?;
+        let agent_raw = r.text(5)?;
+        let issued_at = r.text(6)?;
+        let last_heartbeat_at = r.text(7)?;
+        let expires_at = r.text(8)?;
+        let hard_deadline = r.text(9)?;
+        let extensions_used = r.get::<_, i64>(10)?;
+        let state = r.text(12)?;
+        let release_reason = r.maybe_text(13)?;
+
+        let w = out.row(&id);
+        let put = |key: &str, val: &str, dst: &mut String| { dst.push_str(key); js::quote(val, dst); };
+        put("{\"id\":", &id, w);
+        put(",\"task\":", &task, w);
+        let _ = write!(w, ",\"slot\":{},\"holder\":{holder},\"holder_login\":{login}", r.get::<_, i64>(2)?);
+        put(",\"kind\":", &kind, w);
         w.push_str(",\"agent_declared\":");
-        w.push_str(agents.get(&r.text(5)?, |t| parse_json_or(t, json!({}))));
-        for (key, i) in [(",\"issued_at\":", 6), (",\"last_heartbeat_at\":", 7), (",\"expires_at\":", 8), (",\"hard_deadline\":", 9)] {
-            text(key, i, w)?;
+        w.push_str(agents.get(&agent_raw, |t| parse_json_or(t, json!({}))));
+        for (key, val) in [(",\"issued_at\":", &issued_at), (",\"last_heartbeat_at\":", &last_heartbeat_at), (",\"expires_at\":", &expires_at), (",\"hard_deadline\":", &hard_deadline)] {
+            put(key, val, w);
         }
-        let _ = write!(w, ",\"extensions_used\":{},\"points_locked\":", r.get::<_, i64>(10)?);
+        let _ = write!(w, ",\"extensions_used\":{extensions_used},\"points_locked\":");
         match r.get::<_, Option<f64>>(11)? { Some(n) => number(n, w), None => w.push_str("null") }
-        text(",\"state\":", 12, w)?;
+        put(",\"state\":", &state, w);
         w.push_str(",\"release_reason\":");
-        match r.maybe_text(13)? { Some(t) => js::quote(&t, w), None => w.push_str("null") }
+        match &release_reason { Some(t) => js::quote(t, w), None => w.push_str("null") }
         w.push_str(",\"reserved_ids\":");
         strings_of(&id, &reserved, &mut next_id, w);
         w.push_str(",\"submissions\":");
+        let sub_start = w.len();
         strings_of(&id, &submissions, &mut next_submission, w);
+        let sub_end = w.len();
         w.push_str(",\"notes\":[");
         if let Some(n) = notes.get(&*id) { w.push_str(n) }
         w.push(']');
@@ -390,6 +570,38 @@ fn write_leases(ctx: &Ctx, out: &mut Rows, since: &str, from: &str, to: &str) ->
             js::quote(&reason, w);
         }
         w.push('}');
+
+        let sw = site.row(&id);
+        put("{\"id\":", &id, sw);
+        put(",\"task\":", &task, sw);
+        let _ = write!(sw, ",\"holder\":{holder},\"holder_login\":{login}");
+        put(",\"kind\":", &kind, sw);
+        if &*state == "active" {
+            sw.push_str(",\"agent_declared\":");
+            sw.push_str(site_agents.get(&agent_raw, |t| trim_agent_for_site(parse_json_or(t, json!({})))));
+            put(",\"issued_at\":", &issued_at, sw);
+            put(",\"last_heartbeat_at\":", &last_heartbeat_at, sw);
+            put(",\"expires_at\":", &expires_at, sw);
+            let _ = write!(sw, ",\"extensions_used\":{extensions_used}");
+            put(",\"state\":", &state, sw);
+            sw.push_str(",\"release_reason\":");
+            match &release_reason { Some(t) => js::quote(t, sw), None => sw.push_str("null") }
+            sw.push_str(",\"submissions\":");
+            sw.push_str(&w[sub_start..sub_end]);
+            sw.push_str(",\"notes\":[");
+            let count = note_counts.get(&*id).copied().unwrap_or(0);
+            for i in 0..count {
+                if i > 0 { sw.push(',') }
+                sw.push_str("{\"type\":\"\",\"at\":\"\",\"content\":\"\"}");
+            }
+            sw.push(']');
+        } else {
+            put(",\"issued_at\":", &issued_at, sw);
+            put(",\"state\":", &state, sw);
+            sw.push_str(",\"release_reason\":");
+            match &release_reason { Some(t) => js::quote(t, sw), None => sw.push_str("null") }
+        }
+        sw.push('}');
         Ok(())
     })
 }
@@ -423,11 +635,12 @@ enum Job {
     Research,
     Guardrails,
     Mirrors,
+    ReviewRecordedAt,
 }
 
 /// What a job gives.
 enum Made {
-    Rows(Vec<Arc<Block>>),
+    Rows { full: Vec<Arc<Block>>, site: Option<Vec<Arc<Block>>> },
     Ledger(Entries),
 }
 
@@ -436,7 +649,20 @@ impl Job {
         match self {
             Job::Links => "(links)", Job::Count(..) => "(count)", Job::Counted => "(counted)", Job::Status => "status", Job::Tasks => "tasks", Job::Leases(..) => "leases", Job::Audit => "audit", Job::Ledger(..) => "ledger", Job::People(..) => "people", Job::Intake => "intake",
             Job::Runs => "orchestrator_runs", Job::FollowUps => "follow_ups", Job::Escalations => "escalations_closed", Job::Implementer => "implementer", Job::Designations => "designations", Job::Attestations => "execution_attestations",
-            Job::Questions => "questions", Job::Research => "research", Job::Guardrails => "guardrails", Job::Mirrors => "mirrors",
+            Job::Questions => "questions", Job::Research => "research", Job::Guardrails => "guardrails", Job::Mirrors => "mirrors", Job::ReviewRecordedAt => "review_recorded_at",
+        }
+    }
+    /// Cache key in `Old` for sections whose compact `/api/v1/snapshot/site` blocks differ from the full snapshot.
+    fn site_cache_name(&self) -> Option<&'static str> {
+        match self {
+            Job::Tasks => Some("site:tasks"),
+            Job::Leases(..) => Some("site:leases"),
+            Job::Audit => Some("site:audit"),
+            Job::People(..) => Some("site:people"),
+            Job::Designations => Some("site:designations"),
+            Job::Attestations => Some("site:execution_attestations"),
+            Job::Mirrors => Some("site:mirrors"),
+            _ => None,
         }
     }
     /// The longest begin first, so that none of them is left over at the end. The leases are in parts that fill the gaps.
@@ -447,27 +673,36 @@ impl Job {
     }
     /// Jobs that have to be done first. `FollowUps` derives from new content what the research board needs too.
     fn needs(&self, other: &Job) -> bool {
-        match (self, other) {
-            (Job::Count(..), Job::Links) | (Job::Counted, Job::Count(..)) | (Job::Research, Job::FollowUps) => true,
-            (Job::Tasks | Job::Research | Job::People(..) | Job::Guardrails, Job::Counted) => true,
-            _ => false,
-        }
+        matches!((self, other), (Job::Count(..), Job::Links) | (Job::Counted, Job::Count(..)) | (Job::Research, Job::FollowUps)
+            | (Job::Tasks | Job::Research | Job::People(..) | Job::Guardrails, Job::Counted))
     }
     fn run(&self, ctx: &Ctx, old: &Old) -> Res<Made> {
         let mut out = Rows::new(self.name(), old);
+        let mut site_out = self.site_cache_name().map(|name| Rows::new(name, old));
         match self {
             Job::Links => lease_totals::read_links(ctx)?,
             Job::Count(from, to) => lease_totals::scan(ctx, *from, *to)?,
             Job::Counted => lease_totals::finish(ctx)?,
             Job::Ledger(after, until) => return write_ledger(ctx, old, *after, *until).map(Made::Ledger),
-            Job::Tasks => write_task_summaries(ctx, &mut out)?,
-            Job::Leases(from, to) => write_leases(ctx, &mut out, &iso(ctx.now() - 7 * DAY), from, to)?,
+            Job::Tasks => write_task_summaries(ctx, &mut out, site_out.as_mut())?,
+            Job::Leases(from, to) => write_leases(ctx, &mut out, site_out.as_mut().expect("site:leases"), &iso(ctx.now() - 7 * DAY), from, to)?,
             Job::Status => js::write(&status_object(ctx)?, out.row("")),
-            Job::Audit => out.values(audit_tail(&ctx.db, AUDIT_TAIL)?.iter().map(AuditRow::to_json), "at"),
+            Job::Audit => {
+                let sw = site_out.as_mut().expect("site:audit");
+                for row in audit_tail(&ctx.db, AUDIT_TAIL)? {
+                    let v = row.to_json();
+                    let id = v.get("at").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_audit_for_site(v), sw.row(&id));
+                }
+            }
             Job::People(from, to) => {
                 preload_earned_activity(ctx)?;
+                let sw = site_out.as_mut().expect("site:people");
                 for p in ctx.db.all::<PersonRow>("SELECT * FROM people WHERE id >= ? AND id < ? ORDER BY id", [*from, *to])? {
-                    js::write(&public_person(ctx, &p)?, out.row(&p.login));
+                    let v = public_person(ctx, &p)?;
+                    js::write(&v, out.row(&p.login));
+                    js::write(&trim_person_for_site(v), sw.row(&p.login));
                 }
             }
             Job::Intake => out.values(intake_items(ctx)?, "id"),
@@ -477,14 +712,33 @@ impl Job {
             Job::FollowUps => out.values(follow_up_items(ctx, None, None), "id"),
             Job::Escalations => out.values(closed_escalations(ctx)?.into_iter().map(|(finding, round)| json!({ "finding": finding, "round": round })), "finding"),
             Job::Implementer => js::write(&snapshot_section(ctx)?, out.row("")),
-            Job::Designations => out.values(all_designations(ctx)?, "object"),
-            Job::Attestations => out.values(all_execution_attestations(ctx)?, "object"),
+            Job::Designations => {
+                let sw = site_out.as_mut().expect("site:designations");
+                for v in all_designations(ctx)? {
+                    let id = v.get("object").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_designation_for_site(v), sw.row(&id));
+                }
+            }
+            Job::Attestations => {
+                let sw = site_out.as_mut().expect("site:execution_attestations");
+                for v in all_execution_attestations(ctx)? {
+                    let id = v.get("object").and_then(Value::as_str).unwrap_or("").to_owned();
+                    js::write(&v, out.row(&id));
+                    js::write(&trim_attestation_for_site(v), sw.row(&id));
+                }
+            }
             Job::Questions => out.values(question_views(ctx, None, None)?, "id"),
             Job::Research => js::write(&read_research_board(ctx, None)?, out.row("")),
             Job::Guardrails => js::write(&guardrail_stats(ctx)?, out.row("")),
-            Job::Mirrors => js::write(&mirror_snapshot_data(ctx)?, out.row("")),
+            Job::Mirrors => {
+                let v = mirror_snapshot_data(ctx)?;
+                js::write(&v, out.row(""));
+                js::write(&trim_mirrors_for_site(v), site_out.as_mut().expect("site:mirrors").row(""));
+            }
+            Job::ReviewRecordedAt => js::write(&review_recorded_at(ctx)?.into(), out.row("")),
         }
-        Ok(Made::Rows(out.finish()))
+        Ok(Made::Rows { full: out.finish(), site: site_out.map(Rows::finish) })
     }
 }
 
@@ -502,6 +756,7 @@ pub type Times = Vec<(&'static str, Duration)>;
 
 pub struct Built {
     pub body: Body,
+    pub site: Body,
     /// People whose throughput audit entry is missing.
     pub people: Vec<i64>,
     pub times: Times,
@@ -552,8 +807,17 @@ impl Work<'_> {
             s.times.push((self.jobs[i].name(), t.elapsed()));
             match out {
                 Ok(made) => {
-                    let blocks = match &made { Made::Rows(b) => b, Made::Ledger(e) => &e.blocks };
-                    s.zip.extend(blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                    match &made {
+                        Made::Rows { full, site } => {
+                            s.zip.extend(full.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            if let Some(site) = site {
+                                s.zip.extend(site.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                            }
+                        }
+                        Made::Ledger(e) => {
+                            s.zip.extend(e.blocks.iter().filter(|b| b.zipped.get().is_none()).cloned());
+                        }
+                    }
                     s.made[i] = Some(made);
                 }
                 Err(e) => s.failed = Some(e),
@@ -634,7 +898,7 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
     }
     let final_review = require_final_auto_review(&ctx);
     let work = Work { jobs: &jobs, changed: Condvar::new(), state: Mutex::new(Progress { todo, reading: threads, made: jobs.iter().map(|_| None).collect(), ..Default::default() }) };
-    let (seed, old) = (ctx.seed(), &kept.old);
+    let (seed, old, content_repo) = (ctx.seed(), &kept.old, ctx.repo.clone());
     let finish = |ctx: Ctx, mut reading: Reading| {
         drop(ctx);
         reading.1 = true;
@@ -671,8 +935,11 @@ pub fn build(app: &Arc<App>, open: &dyn Fn() -> Db, beside: &Beside, kept: &mut 
         return Err(e);
     }
     let made = s.made.into_iter().map(|m| m.ok_or_else(|| Error::Internal("snapshot: a job is missing".into()))).collect::<Res<Vec<_>>>()?;
-    let body = assemble(&jobs, made, kept, now, final_review);
-    Ok(Built { body, people: s.people, times: s.times })
+    let (body, site) = assemble(&jobs, made, kept, now, final_review);
+    if kept.ledger.legacy {
+        kept.ledger.repo = content_repo;
+    }
+    Ok(Built { body, site, people: s.people, times: s.times })
 }
 
 fn helper(app: &Arc<App>, seed: &Seed, c: &Shared, shared: &Together, now: Ms) -> Ctx {
@@ -711,13 +978,14 @@ fn jobs(ctx: &Ctx, ledger: &Ledger, threads: usize) -> Res<Vec<Job>> {
     }
     jobs.push(Job::People(from, i64::MAX));
     jobs.extend([
-        Job::Intake, Job::Runs, Job::FollowUps, Job::Escalations, Job::Implementer, Job::Designations, Job::Attestations, Job::Questions, Job::Research, Job::Guardrails, Job::Mirrors,
+        Job::Intake, Job::Runs, Job::FollowUps, Job::Escalations, Job::Implementer, Job::Designations, Job::Attestations, Job::Questions, Job::Research, Job::Guardrails, Job::Mirrors, Job::ReviewRecordedAt,
     ]);
     Ok(jobs)
 }
 
-fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_review: bool) -> Body {
+fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_review: bool) -> (Body, Body) {
     let mut sections: Vec<(&'static str, Vec<Arc<Block>>)> = vec![];
+    let mut site_sections: Vec<(&'static str, Option<&'static str>, Vec<Arc<Block>>)> = vec![];
     let (mut entries, mut max, mut whole) = (kept.ledger.count, (kept.ledger.count > 0).then_some(kept.ledger.last), true);
     for (job, made) in jobs.iter().zip(made) {
         if matches!(job, Job::Links | Job::Count(..) | Job::Counted) { continue }
@@ -725,34 +993,62 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
         if sections.last().is_none_or(|s| s.0 != name) {
             sections.push((name, if name == "ledger" { kept.ledger.blocks.clone() } else { vec![] }));
         }
-        let blocks = match made {
-            Made::Rows(blocks) => blocks,
+        let include_in_site = !matches!(job, Job::FollowUps);
+        let site_cache = job.site_cache_name();
+        if include_in_site && site_sections.last().is_none_or(|s| s.0 != name) {
+            site_sections.push((name, site_cache, if name == "ledger" { kept.ledger.blocks.clone() } else { vec![] }));
+        }
+        let (full_blocks, site_blocks) = match made {
+            Made::Rows { full, site } => (full, site),
             Made::Ledger(e) => {
                 (entries, max) = (entries + e.all, e.max.or(max));
                 let l = &mut kept.ledger;
+                l.legacy |= e.legacy;
                 if whole && e.finished > 0 {
                     l.blocks.extend_from_slice(&e.blocks[..e.finished]);
                     (l.count, l.last, l.at) = (l.count + e.count, e.last, e.at);
                 }
                 // What follows an unfinished block is not kept either.
                 whole &= e.finished == e.blocks.len();
-                e.blocks
+                (e.blocks, None)
             }
         };
-        sections.last_mut().expect("just added").1.extend(blocks);
+        if include_in_site {
+            let blocks_for_site = site_blocks.unwrap_or_else(|| full_blocks.clone());
+            site_sections.last_mut().expect("just added").2.extend(blocks_for_site);
+        }
+        sections.last_mut().expect("just added").1.extend(full_blocks);
     }
-    let mut pieces = vec![];
-    let mut glue = format!(
-        "{{\"schema\":\"shrincs-api-snapshot/1\",\"generated_at\":\"{}\",\"ledger_entry_count\":{entries},\"ledger_max_seq\":{}", iso(now), max.map_or("null".to_owned(), |n| n.to_string()),
+    let header = format!(
+        "{{\"schema\":\"shrincs-api-snapshot/1\",\"generated_at\":\"{}\",\"ledger_entry_count\":{entries},\"ledger_max_seq\":{}",
+        iso(now),
+        max.map_or("null".to_owned(), |n| n.to_string()),
     );
     kept.old.0.clear();
-    for (name, blocks) in sections {
-        let list = !matches!(name, "status" | "implementer" | "research" | "guardrails" | "mirrors");
+    let full_body = build_body(header.clone(), sections.into_iter().map(|(n, b)| (n, Some(n), b)), &mut kept.old, kept.ledger.blocks.len(), final_review);
+    let site_body = build_body(header, site_sections.into_iter(), &mut kept.old, kept.ledger.blocks.len(), final_review);
+    (full_body, site_body)
+}
+
+fn build_body(
+    mut glue: String,
+    sections: impl Iterator<Item = (&'static str, Option<&'static str>, Vec<Arc<Block>>)>,
+    old: &mut Old,
+    kept_ledger_blocks: usize,
+    final_review: bool,
+) -> Body {
+    let mut pieces = vec![];
+    for (name, cache_key, blocks) in sections {
+        let list = !matches!(name, "status" | "implementer" | "research" | "guardrails" | "mirrors" | "review_recorded_at");
         let _ = write!(glue, ",\"{name}\":{}", if list { "[" } else { "" });
         for (i, b) in blocks.into_iter().enumerate() {
             if i > 0 { glue.push(',') }
             if !glue.is_empty() { pieces.push(Piece::Glue(std::mem::take(&mut glue).into())) }
-            if name != "ledger" || i >= kept.ledger.blocks.len() { kept.old.0.insert((name, b.raw[..b.raw.len().min(FIRST)].into()), b.clone()); }
+            if let Some(key) = cache_key
+                && (name != "ledger" || i >= kept_ledger_blocks)
+            {
+                old.0.insert((key, b.raw[..b.raw.len().min(FIRST)].into()), b.clone());
+            }
             pieces.push(Piece::Block(b));
         }
         if list { glue.push(']') }
@@ -761,4 +1057,95 @@ fn assemble(jobs: &[Job], made: Vec<Made>, kept: &mut Kept, now: Ms, final_revie
     glue.push('}');
     pieces.push(Piece::Glue(glue.into()));
     Body::new(pieces)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Deterministic xorshift64 byte generator for reproducible compression-ratio sweeps.
+    fn pseudo_json(seed: u64, len: usize, alphabet: &[u8]) -> Vec<u8> {
+        let mut x = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push(alphabet[(x as usize) % alphabet.len()]);
+        }
+        out
+    }
+
+    fn gunzip_all(gz: &[u8]) -> Vec<u8> {
+        let mut dec = flate2::read::GzDecoder::new(gz);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).expect("valid gzip stream");
+        out
+    }
+
+    #[test]
+    fn sync_block_completes_across_output_growth_boundaries() {
+        // Sweep sizes and entropies (compressible, medium-entropy JSON-like, incompressible)
+        // including blocks that overflow the initial `raw.len() / 6 + 1024` buffer right at EOF,
+        // where miniz_oxide previously returned Status::Ok after only draining flush_remaining.
+        let hex = b"0123456789abcdef";
+        let ascii: Vec<u8> = (32u8..=126).collect();
+        let full: Vec<u8> = (0u8..=255).collect();
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            b"{}".to_vec(),
+            pseudo_json(1, 360_733, &ascii),
+            pseudo_json(2, 200_000, hex),
+            pseudo_json(3, 350_000, &ascii),
+            pseudo_json(4, 512 << 10, hex),
+            pseudo_json(5, 256 << 10, &full),
+            pseudo_json(6, 70_000, &full),
+            vec![b'a'; 300_000],
+        ];
+        // Also sweep fine-grained lengths around the ~122 KiB / ~244 KiB growth thresholds.
+        let mut sweep = cases;
+        for extra in (0..4096).step_by(137) {
+            sweep.push(pseudo_json(100 + extra as u64, 358_000 + extra, hex));
+        }
+
+        let mut pieces = vec![Piece::Glue("{\"blocks\":[".into())];
+        for (i, raw) in sweep.into_iter().enumerate() {
+            let mut crc = Crc::new();
+            crc.update(&raw);
+            let deflated = compress_sync_block(&raw);
+            assert!(
+                verify_sync_block(&deflated, raw.len(), crc.sum()),
+                "compress_sync_block failed verification for case {i} (raw len {})",
+                raw.len()
+            );
+            assert!(
+                deflated.ends_with(&[0x00, 0x00, 0xff, 0xff]),
+                "case {i} missing sync-flush marker"
+            );
+            if i > 0 {
+                pieces.push(Piece::Glue(",".into()));
+            }
+            pieces.push(Piece::Block(Arc::new(Block { raw: raw.into_boxed_slice(), zipped: OnceLock::new() })));
+        }
+        pieces.push(Piece::Glue("]}".into()));
+
+        let body = Body::new(pieces);
+        assert_eq!(gunzip_all(&body.gzip), &*body.raw());
+    }
+
+    #[test]
+    fn verify_sync_block_rejects_missing_sync_flush_and_stored_fallback_round_trips() {
+        let raw = pseudo_json(42, 150_000, b"0123456789abcdef");
+        let mut crc = Crc::new();
+        crc.update(&raw);
+        let deflated = compress_sync_block(&raw);
+        assert!(verify_sync_block(&deflated, raw.len(), crc.sum()));
+        // Dropping the sync-flush tail (as the old early-break bug did) must be rejected.
+        assert!(!verify_sync_block(&deflated[..deflated.len() - 4], raw.len(), crc.sum()));
+        assert!(!verify_sync_block(&deflated[..deflated.len() - 33], raw.len(), crc.sum()));
+        // Multi-chunk stored fallback (> 65535 bytes) must also verify and round-trip.
+        let stored = store_deflate_blocks(&raw);
+        assert!(verify_sync_block(&stored, raw.len(), crc.sum()));
+    }
 }

@@ -40,6 +40,11 @@ resource "aws_kms_key" "state" {
   enable_key_rotation = true
 }
 
+resource "aws_kms_alias" "state" {
+  name          = "alias/shrincs-review-tofu-state"
+  target_key_id = aws_kms_key.state.key_id
+}
+
 resource "aws_s3_bucket" "state" {
   bucket = local.state_bucket_name
   lifecycle {
@@ -116,7 +121,8 @@ resource "aws_s3_bucket_versioning" "trail" {
 
 # COMPLIANCE, not GOVERNANCE: the admin role holds s3:BypassGovernanceRetention (03 §1.1, §2.3 G).
 resource "aws_s3_bucket_object_lock_configuration" "trail" {
-  bucket = aws_s3_bucket.trail.id
+  bucket     = aws_s3_bucket.trail.id
+  depends_on = [aws_s3_bucket_versioning.trail]
   rule {
     default_retention {
       mode = "COMPLIANCE"
@@ -200,7 +206,41 @@ resource "aws_cloudtrail" "management" {
   is_multi_region_trail         = true
   include_global_service_events = true
   enable_log_file_validation    = true
-  depends_on                    = [aws_s3_bucket_policy.trail]
+
+  # Optional S3 object-level data events for the backups bucket (SEC-24). When enabled, an explicit
+  # management selector must accompany the data selector because advanced_event_selector replaces the
+  # implicit default management-event selector.
+  dynamic "advanced_event_selector" {
+    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [1]
+    content {
+      name = "Management events"
+      field_selector {
+        field  = "eventCategory"
+        equals = ["Management"]
+      }
+    }
+  }
+
+  dynamic "advanced_event_selector" {
+    for_each = var.backups_bucket_arn == null || var.backups_bucket_arn == "" ? [] : [var.backups_bucket_arn]
+    content {
+      name = "Backups bucket S3 data events"
+      field_selector {
+        field  = "eventCategory"
+        equals = ["Data"]
+      }
+      field_selector {
+        field  = "resources.type"
+        equals = ["AWS::S3::Object"]
+      }
+      field_selector {
+        field       = "resources.ARN"
+        starts_with = ["${advanced_event_selector.value}/"]
+      }
+    }
+  }
+
+  depends_on = [aws_s3_bucket_policy.trail, aws_s3_bucket_object_lock_configuration.trail]
 }
 
 # ---------------------------------------------------------------- monthly budget alerts (03 §2.3 H)

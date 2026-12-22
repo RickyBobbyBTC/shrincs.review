@@ -140,9 +140,30 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// `l.target` of each link.
-fn link_targets(links: &[Value]) -> Res<Vec<&str>> {
-    links.iter().map(|l| l.get("target").and_then(Value::as_str).map_or_else(|| broken("a link has no target"), Ok)).collect()
+/// Valid `(link_object, target)` entries of `links`, mirroring `linksOf` in `checker/src/knowledge-web.ts`.
+pub fn link_entries(links: &[Value]) -> impl Iterator<Item = (&Value, &str)> {
+    links.iter().filter_map(|l| l.as_object()?.get("target")?.as_str().map(|t| (l, t)))
+}
+
+/// Object entries of `pins`, mirroring `pinsOf` in `checker/src/knowledge-web.ts`.
+pub fn pin_entries(pins: &[Value]) -> impl Iterator<Item = &Value> {
+    pins.iter().filter(|p| p.is_object())
+}
+
+/// Normalize a raw `pins` list into `PinRef` objects (`{ pin, path, blob?, lines?, symbol?, permalink? }`),
+/// mirroring `pinsOf` in `checker/src/knowledge-web.ts`.
+pub fn normalized_pins(pins: &[Value]) -> Vec<Value> {
+    pin_entries(pins).map(|item| {
+        let mut out = crate::util::Object::new();
+        out.insert("pin".into(), text(item, "pin").into());
+        out.insert("path".into(), text(item, "path").into());
+        for k in ["blob", "lines", "symbol", "permalink"] {
+            if let Some(s) = item.get(k).and_then(Value::as_str) {
+                out.insert(k.into(), s.into());
+            }
+        }
+        Value::Object(out)
+    }).collect()
 }
 
 /// `id.replace(/^PIN-(?:R\d+|EXT)-/, "")`.
@@ -191,8 +212,8 @@ macro_rules! patterns {
 }
 
 patterns! {
-    FORMAL = r"(sa-lean|libshrincs|-sa\b|prf-|formal|rocq|lean|security-analysis)";
-    REFERENCE = r"(bip-impl|bip-vectors|tvs-|cod-bip-)";
+    FORMAL = r"(sa-lean|libshrincs|fiat-crypto|s2n-bignum|-sa\b|prf-|formal|rocq|lean|security-analysis)";
+    REFERENCE = r"(bip-impl|bip-vectors|tvs-|cod-bip-|aws-lc-p521|openssl-ecc|botan-p521|libdecaf|schnorr448|boringssl-p521|go-p521|rustcrypto-p521|noble-curves-p521|pyca-cryptography-p521|mbedtls-p521|wolfssl-p521|bc-java-p521|ring-ecc|libsecp521r1)";
     CSM = r"(\bcsm\b|spc-csm|checksigmux)";
     CONSENSUS_CRYPTO = r"(crypto\/shrincs|crypto\/p521|-shrincs-|-p521-)";
     CONSENSUS_SCRIPT = r"(script\/interpreter|script\/p2mr|checksig|sighash|-witness|con-p2mr|-helpers)";
@@ -207,7 +228,7 @@ patterns! {
     STRIP_REPO_AND_SITE = r#"https?:\/\/(?:www\.)?shrincs\.review(?:\/[^\s"'<>)]*)?|\bshrincsnet\/[A-Za-z0-9._-]+|\bshrincs\.review\b|\bshrincsnet\b|\b(?:non|pre)[-_ ](?:pqc|shrincs|p2mr)\b"#;
     // Genuine SHRINCS / BIP-360 / P2MR / P-521 / Tripwire / CHECKSIGMUX upgrade terms, after stripping repo and site URLs.
     // The second alternative is `shrincs(?!net)`.
-    SHRINCS_UPGRADE_NEXUS = r"(?:libshrincs|shrincs(?:$|[^n]|n(?:$|[^e]|e(?:$|[^t])))|p2mr|tripwire|checksigmux|secp521r1|p521|signetblocktime)|(?:^|[^a-z0-9])(0xc2|0xc4|p-?521|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|-tw|_tw|_c)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_?grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^a-z0-9])";
+    SHRINCS_UPGRADE_NEXUS = r"(?:libshrincs|shrincs(?:$|[^n]|n(?:$|[^e]|e(?:$|[^t])))|p2mr|tripwire|checksigmux|secp521r1|p521|decaf448|schnorr448|curve448|ed448|goldilocks|golditree|signetblocktime)|(?:^|[^a-z0-9])(0xc2|0xc4|p-?521|rfc[-_ ]?9496|sp[-_ ]?800[-_ ]?186|fips[-_ ]?186[-_ ]?5|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|-tw|_tw|_c)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_?grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^a-z0-9])";
     SHRINCS_UPGRADE_PATH = r"(?:^|\/)(?:src\/crypto\/shrincs|src\/crypto\/p521|src\/script\/p2mr|doc\/p2mr-pqc)";
     CORE_SHRINCS_PIN_PATH = r"^(?:src\/crypto\/shrincs|src\/crypto\/p521|src\/script\/p2mr|src\/script\/interpreter|doc\/p2mr-pqc\.md)";
     CORE_SHRINCS_CONSENSUS_CODE_PIN = r"^(?:src\/crypto\/shrincs|src\/crypto\/p521|src\/script\/p2mr|src\/script\/interpreter)";
@@ -265,7 +286,7 @@ pub fn classify_sublayer(stratum: Stratum, id: Option<&str>, targets: &[String],
         tokens.push(' ');
         tokens.push_str(t);
     }
-    for p in pins {
+    for p in pin_entries(pins) {
         tokens.push_str(&format!(" {} {} {}", text(p, "pin"), text(p, "path"), text(p, "symbol")));
     }
     let tokens = tokens.to_lowercase();
@@ -357,10 +378,7 @@ impl<'a> Strata<'a> {
         if let Some(s) = self.concept_strata.get(id) {
             return Ok(s);
         }
-        let first_pin = || {
-            let p = pins.first()?;
-            Some(if p.get("pin").is_some_and(Value::is_string) { Ok(self.classify_pin(p)) } else { broken(&format!("{id}: a pin has no pin ID")) })
-        };
+        let first_pin = || pin_entries(pins).next().map(|p| self.classify_pin(p));
         if (id.starts_with("DIG-") || id.starts_with("TOP-")) && let Some(s) = normalize_explicit_stratum(n.str("stratum")) {
             return Ok(s);
         }
@@ -371,23 +389,23 @@ impl<'a> Strata<'a> {
             if id.starts_with("COD-net-node-") {
                 return Ok(self.net_node_cod(id));
             }
-            return first_pin().unwrap_or(Ok("auxiliary-apps"));
+            return Ok(first_pin().unwrap_or("auxiliary-apps"));
         }
         if let Some(key) = id.strip_prefix("IMP-") {
             if let Some(s) = first_pin() {
-                return s;
+                return Ok(s);
             }
             return Ok(self.classify_pin_key(key, "", ""));
         }
         if id.starts_with("SPC-") || id.starts_with("PRF-") {
-            return Ok(pins.first().filter(|p| !text(p, "pin").is_empty()).map_or("core-protocol", |p| self.classify_pin(p)));
+            return Ok(pin_entries(pins).next().filter(|p| !text(p, "pin").is_empty()).map_or("core-protocol", |p| self.classify_pin(p)));
         }
         if let Some(s) = first_pin() {
-            return s;
+            return Ok(s);
         }
         if ["TVS-", "ADP-", "EXP-", "DIG-", "TOP-"].iter().any(|p| id.starts_with(p)) {
             let mut refs = n.strings("targets");
-            refs.extend(list(n, "links").iter().map(|l| text(l, "target").to_owned()));
+            refs.extend(link_entries(list(n, "links")).map(|(_, t)| t.to_owned()));
             refs.extend(id.strip_prefix("ADP-").map(|key| format!("IMP-{key}")));
             if let Some(s) = most_concrete(refs.iter().map(|r| self.classify_target_id_stratum(r)).filter(|s| *s != "core-protocol")) {
                 return Ok(s);
@@ -410,14 +428,20 @@ impl<'a> Strata<'a> {
         if let Some(key) = id.strip_prefix("IMP-") {
             return self.classify_pin_key(key, "", "");
         }
-        if id.starts_with("COD-") {
-            return if id.starts_with("COD-bip-") || id.starts_with("COD-libshrincs") {
-                "core-protocol"
-            } else if id.starts_with("COD-net-node-") {
-                self.net_node_cod(id)
-            } else {
-                "auxiliary-apps"
-            };
+        if let Some(rest) = id.strip_prefix("COD-") {
+            if id.starts_with("COD-bip-") || id.starts_with("COD-libshrincs") {
+                return "core-protocol";
+            }
+            if id.starts_with("COD-net-node-") {
+                return self.net_node_cod(id);
+            }
+            let cod_rest = rest.to_lowercase();
+            for (i, s) in STRATA.iter().enumerate() {
+                if self.pin_keys[i].iter().any(|k| cod_rest == *k || (cod_rest.starts_with(k.as_str()) && cod_rest.as_bytes().get(k.len()) == Some(&b'-'))) {
+                    return s;
+                }
+            }
+            return "auxiliary-apps";
         }
         if id.starts_with("SPC-net-node-") {
             return if id.contains("-standardness") || id.contains("-signet") { "core-node" } else { "core-consensus" };
@@ -443,7 +467,7 @@ impl<'a> Strata<'a> {
         let subject = o.subject.filter(|s| !s.is_empty());
         let mut referenced: IndexSet<Stratum> = IndexSet::new();
         let (mut specific, mut multi_role): (Vec<Stratum>, Vec<Stratum>) = Default::default();
-        for r in o.targets.iter().map(String::as_str).chain(o.links.iter().map(|l| text(l, "target"))).chain(subject) {
+        for r in o.targets.iter().map(String::as_str).chain(link_entries(o.links).map(|(_, t)| t)).chain(subject) {
             let Some(hit) = nodes.get(r) else { continue };
             referenced.insert(hit.stratum);
             if hit.is_concrete {
@@ -451,7 +475,7 @@ impl<'a> Strata<'a> {
             }
         }
         let mut non_core_pins: Vec<Stratum> = vec![];
-        for p in o.pins.iter().filter(|p| !strip_pin(text(p, "pin")).is_empty()) {
+        for p in pin_entries(o.pins).filter(|p| !strip_pin(text(p, "pin")).is_empty()) {
             let s = self.classify_pin(p);
             referenced.insert(s);
             if s != "core-protocol" {
@@ -502,7 +526,7 @@ impl<'a> Strata<'a> {
                 continue;
             }
             let s = self.classify_curated_node(n)?;
-            let mut pin_keys: Vec<String> = list(n, "pins").iter().map(|p| strip_pin(text(p, "pin")).to_owned()).filter(|k| !k.is_empty()).collect();
+            let mut pin_keys: Vec<String> = pin_entries(list(n, "pins")).map(|p| strip_pin(text(p, "pin")).to_owned()).filter(|k| !k.is_empty()).collect();
             if pin_keys.is_empty() && let Some(key) = id.strip_prefix("IMP-") {
                 pin_keys.push(key.into());
             }
@@ -531,7 +555,9 @@ impl<'a> Strata<'a> {
     /// Resolve `(stratum, sublayer, mission_tier, anchor_target)` for any finding, curated node, deliverable, or graveyard record.
     /// Works both with a loaded `LocusIndex` and standalone (falling back to target/pin prefix rules).
     pub fn classify_record_mission(&self, o: &MissionInput, index: Option<&LocusIndex>, pp: Option<&PointsPolicy>) -> Res<MissionClassification> {
-        let links = link_targets(&o.links)?;
+        let link_pairs: Vec<(&Value, &str)> = link_entries(&o.links).collect();
+        let links: Vec<&str> = link_pairs.iter().map(|(_, t)| *t).collect();
+        let pins: Vec<&Value> = pin_entries(&o.pins).collect();
         let id = o.id.as_deref().filter(|id| !id.is_empty());
         let explicit = o.explicit_stratum.as_deref().filter(|s| !s.is_empty());
         let keys = |key: &str, default: &[String]| match pp.and_then(|pp| pp.get(key)) { None | Some(Value::Null) => default.to_vec(), v => strings(v) };
@@ -541,7 +567,7 @@ impl<'a> Strata<'a> {
         let mut subject: Option<&str> = o.subject.as_deref();
         let given = subject.filter(|s| !s.is_empty());
         if given.is_none_or(|s| !s.starts_with("TASK-") && index.is_some()) {
-            let about = o.links.iter().zip(&links).find(|(l, t)| t.starts_with("TASK-") && matches!(text(l, "type"), "about" | "derived-from" | "answers"));
+            let about = link_pairs.iter().find(|(l, t)| t.starts_with("TASK-") && matches!(text(l, "type"), "about" | "derived-from" | "answers"));
             if let Some((_, target)) = about {
                 subject = Some(target);
             }
@@ -565,8 +591,8 @@ impl<'a> Strata<'a> {
             self.resolve_locus_stratum(input, &index.node_meta, &index.inherited_stratum).primary
         } else if let Some(s) = explicit.and_then(stratum) {
             s
-        } else if !o.pins.is_empty() && o.finding_type.as_deref() != Some("ambiguity") {
-            most_concrete(o.pins.iter().map(|p| self.classify_pin(p))).unwrap()
+        } else if !pins.is_empty() && o.finding_type.as_deref() != Some("ambiguity") {
+            most_concrete(pins.iter().map(|p| self.classify_pin(p))).unwrap()
         } else {
             let refs = targets.iter().map(String::as_str).chain(links.iter().copied()).chain(id);
             most_concrete(refs.map(|r| self.classify_target_id_stratum(r))).unwrap_or("core-protocol")
@@ -574,7 +600,7 @@ impl<'a> Strata<'a> {
         let mut sublayer = classify_sublayer(stratum, id, targets, &o.pins);
 
         // Collect concrete pin keys referenced by targets, links, pins, or record ID to distinguish core-libraries vs inventory-only inside auxiliary-apps.
-        let mut pin_keys: HashSet<&str> = o.pins.iter().map(|p| strip_pin(text(p, "pin"))).filter(|k| !k.is_empty()).collect();
+        let mut pin_keys: HashSet<&str> = pins.iter().map(|p| strip_pin(text(p, "pin"))).filter(|k| !k.is_empty()).collect();
         let all_refs: Vec<&str> = targets.iter().map(String::as_str).chain(links.iter().copied()).chain(id).collect();
         for r in &all_refs {
             if let Some(meta) = index.and_then(|ix| ix.node_meta.get(*r)) {
@@ -618,7 +644,7 @@ impl<'a> Strata<'a> {
 
         let anchor = |t: &&str| ["SPC-", "COD-", "CON-", "IMP-", "PIN-"].iter().any(|p| t.starts_with(p));
         let candidates = targets.iter().map(String::as_str).chain(links.iter().copied()).filter(anchor).map(str::to_owned);
-        let pin_anchors = o.pins.iter().filter(|p| !text(p, "pin").is_empty()).map(|p| match text(p, "path") { "" => text(p, "pin").to_owned(), path => format!("{}:{path}", text(p, "pin")) });
+        let pin_anchors = pins.iter().filter(|p| !text(p, "pin").is_empty()).map(|p| match text(p, "path") { "" => text(p, "pin").to_owned(), path => format!("{}:{path}", text(p, "pin")) });
         let mut anchor_targets: IndexSet<String> = candidates.chain(pin_anchors).collect();
         // An empty subject or ID is still one here: `??` passes over `undefined` only.
         let anchor_target = anchor_targets.first().cloned().unwrap_or_else(|| subject.or(o.id.as_deref()).unwrap_or("unanchored").to_owned());
@@ -678,12 +704,12 @@ impl Deprioritization<'_> {
     /// Whether a record's targets, pins, title, summary, or claim demonstrate an explicit SHRINCS / BIP-360 upgrade nexus.
     pub fn has_shrincs_upgrade_nexus(&self) -> bool {
         let nexus = |t: &str| SHRINCS_UPGRADE_NEXUS.is_match(&STRIP_REPO_AND_SITE.blank(t));
-        self.pins.iter().any(|p| SHRINCS_UPGRADE_PATH.is_match(text(p, "path")) || nexus(text(p, "path")) || nexus(text(p, "symbol")))
+        pin_entries(self.pins).any(|p| SHRINCS_UPGRADE_PATH.is_match(text(p, "path")) || nexus(text(p, "path")) || nexus(text(p, "symbol")))
             || self.targets.iter().any(|t| nexus(t)) || self.texts().any(nexus)
     }
 
     fn matches_qt_gui(&self) -> bool {
-        self.pins.iter().any(|p| {
+        pin_entries(self.pins).any(|p| {
             let path = without_slashes(text(p, "path"));
             QT_GUI.is_match(path) || (QT_UI_PATH.is_match(path) && path.to_lowercase().ends_with(".ui")) || QT_GUI.is_match(text(p, "symbol"))
         }) || self.targets.iter().any(|t| QT_GUI.is_match(t) || QT_COD_TARGET.is_match(t)) || self.texts().any(|t| QT_GUI.is_match(t))
@@ -691,7 +717,7 @@ impl Deprioritization<'_> {
 
     fn matches_generic_core_wallet(&self) -> bool {
         let wallet = |t: &str| NET_NODE_GENERIC_WALLET.is_match(t);
-        self.pins.iter().any(|p| wallet(without_slashes(text(p, "path"))) || wallet(text(p, "symbol"))) || self.targets.iter().any(|t| wallet(t)) || self.texts().any(wallet)
+        pin_entries(self.pins).any(|p| wallet(without_slashes(text(p, "path"))) || wallet(text(p, "symbol"))) || self.targets.iter().any(|t| wallet(t)) || self.texts().any(wallet)
     }
 
     /// Pure, fast detector for Bitcoin Core desktop Qt/GUI bugs, legacy/generic C++ `src/wallet/` bugs without SHRINCS nexus,
@@ -700,18 +726,18 @@ impl Deprioritization<'_> {
     pub fn is_deprioritized_wallet_qt_or_generic_core(&self, pin_keys: &HashSet<&str>) -> bool {
         let all_refs: Vec<&str> = self.targets.iter().map(String::as_str).chain(self.links.iter().copied()).chain(self.id).collect();
         let mut keys: HashSet<&str> = pin_keys.clone();
-        keys.extend(self.pins.iter().map(|p| strip_pin(text(p, "pin"))).filter(|k| !k.is_empty()));
+        keys.extend(pin_entries(self.pins).map(|p| strip_pin(text(p, "pin"))).filter(|k| !k.is_empty()));
         keys.extend(all_refs.iter().filter_map(|r| ref_pin_key(r)));
 
         // Safeguard: Core Ecosystem Libraries (bdk-dev net-wallet, rust-miniscript-dev net-miniscript) are NEVER deprioritized.
-        let direct: Vec<&str> = self.targets.iter().map(String::as_str).chain(self.pins.iter().map(|p| text(p, "pin"))).chain(self.id).collect();
+        let direct: Vec<&str> = self.targets.iter().map(String::as_str).chain(pin_entries(self.pins).map(|p| text(p, "pin"))).chain(self.id).collect();
         let net_node = |r: &&str| is_net_node_repo(r) || r.starts_with("COD-net-node-") || r.starts_with("SPC-net-node-");
         let directly_net_node = direct.iter().any(net_node);
         if direct.iter().any(|r| CORE_LIB_REF.is_match(r)) || (!directly_net_node && (keys.contains("net-wallet") || keys.contains("net-miniscript"))) {
             return false;
         }
 
-        let pinned = |re: &Folded| self.pins.iter().any(|p| re.is_match(without_slashes(text(p, "path"))));
+        let pinned = |re: &Folded| pin_entries(self.pins).any(|p| re.is_match(without_slashes(text(p, "path"))));
         let has_core_shrincs_target = all_refs.iter().any(|r| CORE_SHRINCS_COD_TARGET.is_match(r));
         // Rule 1: ANY Qt / desktop GUI finding or record (src/qt/, bitcoin-qt, QDialog, WalletModel, PSBTOperationsDialog, etc.)
         if self.matches_qt_gui() {
@@ -748,6 +774,247 @@ pub fn classify_curated_node(node: &RecordFile, policy: &Policy) -> Res<Stratum>
 /// A question's stratum from one target ID.
 pub fn classify_target_id_stratum(target: &str, policy: &Policy) -> Res<Stratum> {
     Ok(Strata::of(policy)?.classify_target_id_stratum(target))
+}
+
+// ---- deterministic structural locus primitives (for structural dedup & overlap scoring) ----
+
+/// Inclusive 1-based source line span parsed from a pin's `lines` field (e.g. `"42"` or `"10-25"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub struct LineSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl LineSpan {
+    /// Parse a line number or inclusive range (`"42"`, `"10-25"`, `"L10-L25"`). Returns None for 0 or invalid input.
+    pub fn parse(raw: &str) -> Option<LineSpan> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parse_num = |s: &str| {
+            let s = s.trim();
+            let s = s.strip_prefix('L').or_else(|| s.strip_prefix('l')).unwrap_or(s);
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<u32>().ok().filter(|&n| n > 0)
+        };
+        if let Some((a, b)) = trimmed.split_once('-') {
+            let (s, e) = (parse_num(a)?, parse_num(b)?);
+            Some(LineSpan { start: s.min(e), end: s.max(e) })
+        } else {
+            let n = parse_num(trimmed)?;
+            Some(LineSpan { start: n, end: n })
+        }
+    }
+
+    /// Number of lines covered by the inclusive span.
+    pub const fn len(&self) -> u32 {
+        self.end - self.start + 1
+    }
+
+    /// Whether the span covers no line. `LineSpan` is inclusive, so this is never true for a parsed span.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of shared lines between two inclusive spans (0 when disjoint).
+    pub const fn overlap_lines(&self, other: &LineSpan) -> u32 {
+        if self.end < other.start || other.end < self.start {
+            return 0;
+        }
+        let lo = if self.start > other.start { self.start } else { other.start };
+        let hi = if self.end < other.end { self.end } else { other.end };
+        hi - lo + 1
+    }
+
+    /// Intersection-over-Union (Jaccard) of two inclusive line spans, in `[0.0, 1.0]`.
+    pub fn overlap_iou(&self, other: &LineSpan) -> f64 {
+        let inter = self.overlap_lines(other);
+        if inter == 0 {
+            return 0.0;
+        }
+        let union = self.len() + other.len() - inter;
+        f64::from(inter) / f64::from(union)
+    }
+
+    /// Containment ratio `overlap / min(len_a, len_b)` in `[0.0, 1.0]`, catching a narrow pin inside a broader span.
+    pub fn overlap_containment(&self, other: &LineSpan) -> f64 {
+        let inter = self.overlap_lines(other);
+        if inter == 0 {
+            return 0.0;
+        }
+        f64::from(inter) / f64::from(self.len().min(other.len()))
+    }
+
+    /// Combined overlap score in `[0.0, 1.0]`: `0.5 * IoU + 0.5 * containment` when overlapping, `0.0` when disjoint.
+    pub fn overlap_score(&self, other: &LineSpan) -> f64 {
+        if self.overlap_lines(other) == 0 {
+            return 0.0;
+        }
+        0.5 * self.overlap_iou(other) + 0.5 * self.overlap_containment(other)
+    }
+}
+
+/// Normalize a pinned source path for deterministic structural comparison:
+/// slashes unified to `/`, leading `./` and `/` stripped, repeated `/` collapsed, trailing `/` stripped, ASCII-lowercased.
+pub fn normalize_locus_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_slash = false;
+        }
+    }
+    while out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+/// Normalized structural code locus `(pin_key, normalized_path, line_span, symbol)` extracted from a record's `pins`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+pub struct StructuralLocus {
+    pub pin_key: String,
+    pub path: String,
+    pub lines: Option<LineSpan>,
+    pub symbol: Option<String>,
+}
+
+/// Aggregated deterministic overlap between two sets of `StructuralLocus`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LocusOverlap {
+    /// Combined structural overlap in `[0.0, 1.0]`.
+    pub score: f64,
+    /// Strongest inclusive line-span overlap in `[0.0, 1.0]` across matched `(pin_key, path)` pairs.
+    pub best_line_overlap: f64,
+    /// Distinct `(pin_key, normalized_path)` pairs shared between both sets.
+    pub matched_files: usize,
+    /// Number of shared `(pin_key, normalized_path)` pairs with overlapping line spans.
+    pub overlapping_line_spans: usize,
+    /// Whether any matched locus shares the exact normalized symbol name.
+    pub same_symbol: bool,
+}
+
+impl StructuralLocus {
+    /// Construct a normalized structural locus from raw pin ID/key, path, optional line span, and optional symbol.
+    pub fn new(pin: &str, path: &str, lines: Option<&str>, symbol: Option<&str>) -> Option<StructuralLocus> {
+        let pin_key = strip_pin(pin.trim()).trim().to_ascii_lowercase();
+        let path = normalize_locus_path(path);
+        if pin_key.is_empty() || path.is_empty() || path == "." {
+            return None;
+        }
+        let lines = lines.and_then(LineSpan::parse);
+        let symbol = symbol.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        Some(StructuralLocus { pin_key, path, lines, symbol })
+    }
+
+    /// Extract a normalized structural locus from a front-matter pin object (`{ pin, path, lines?, symbol? }`).
+    pub fn from_pin(pin: &Value) -> Option<StructuralLocus> {
+        StructuralLocus::new(
+            text(pin, "pin"),
+            text(pin, "path"),
+            pin.get("lines").and_then(Value::as_str),
+            pin.get("symbol").and_then(Value::as_str),
+        )
+    }
+
+    /// Canonical `(pin_key, normalized_path)` key used for inverted structural posting lists.
+    pub fn file_key(&self) -> (&str, &str) {
+        (&self.pin_key, &self.path)
+    }
+
+    /// Deterministic pairwise overlap in `[0.0, 1.0]`.
+    /// - Different `(pin_key, path)` -> `0.0`.
+    /// - Same file + overlapping `lines` -> `LineSpan::overlap_score` in `(0.0, 1.0]` (boosted to at least `0.85` if same symbol too).
+    /// - Same file + disjoint `lines` -> `0.55` if same symbol, else `0.15` (weak file-only signal).
+    /// - Same file + missing `lines` on one/both -> `0.85` if same symbol, else `0.45`.
+    pub fn overlap(&self, other: &StructuralLocus) -> f64 {
+        if self.pin_key != other.pin_key || self.path != other.path {
+            return 0.0;
+        }
+        let same_sym = matches!((&self.symbol, &other.symbol), (Some(a), Some(b)) if a == b);
+        match (self.lines, other.lines) {
+            (Some(a), Some(b)) => {
+                let line = a.overlap_score(&b);
+                if line > 0.0 {
+                    if same_sym { line.max(0.85) } else { line }
+                } else if same_sym {
+                    0.55
+                } else {
+                    0.15
+                }
+            }
+            _ => if same_sym { 0.85 } else { 0.45 },
+        }
+    }
+}
+
+/// Extract, normalize, sort, and deduplicate all structural loci from a front-matter `pins` slice.
+pub fn extract_structural_loci(pins: &[Value]) -> Vec<StructuralLocus> {
+    let mut out: Vec<StructuralLocus> = pins.iter().filter_map(StructuralLocus::from_pin).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Deterministic structural overlap summary between two locus slices.
+pub fn loci_overlap(a: &[StructuralLocus], b: &[StructuralLocus]) -> LocusOverlap {
+    if a.is_empty() || b.is_empty() {
+        return LocusOverlap::default();
+    }
+    let mut matched_files: HashSet<(&str, &str)> = HashSet::new();
+    let mut best_line_overlap = 0.0f64;
+    let mut overlapping_line_spans = 0usize;
+    let mut same_symbol = false;
+    let mut max_pair = 0.0f64;
+    let mut sum_best_a = 0.0f64;
+
+    for la in a {
+        let mut best_for_la = 0.0f64;
+        for lb in b {
+            if la.file_key() != lb.file_key() {
+                continue;
+            }
+            matched_files.insert(la.file_key());
+            let pair = la.overlap(lb);
+            best_for_la = best_for_la.max(pair);
+            max_pair = max_pair.max(pair);
+            if let (Some(sa), Some(sb)) = (la.lines, lb.lines) {
+                let lo = sa.overlap_score(&sb);
+                if lo > 0.0 {
+                    overlapping_line_spans += 1;
+                    best_line_overlap = best_line_overlap.max(lo);
+                }
+            }
+            if matches!((&la.symbol, &lb.symbol), (Some(sa), Some(sb)) if sa == sb) {
+                same_symbol = true;
+            }
+        }
+        sum_best_a += best_for_la;
+    }
+
+    let mean_a = sum_best_a / a.len() as f64;
+    let score = if max_pair == 0.0 { 0.0 } else { (0.7 * max_pair + 0.3 * mean_a).min(1.0) };
+    LocusOverlap { score, best_line_overlap, matched_files: matched_files.len(), overlapping_line_spans, same_symbol }
 }
 
 #[cfg(test)]
@@ -810,5 +1077,94 @@ mod tests {
         assert_eq!(c.stratum, "core-node");
         let c = cls(vec!["IMP-net-node".into()], vec![json!({ "pin": "PIN-R4-net-node", "path": "src/script/interpreter.cpp" })]);
         assert_eq!(c.stratum, "core-consensus");
+    }
+
+    #[test]
+    fn malformed_front_matter_degrades_without_error() {
+        use super::super::knowledge_web::{BuildAtlasOptions, build_knowledge_atlas, compare_source_pin};
+
+        let policy = Policy::default();
+        let strata = Strata::of(&policy).unwrap();
+
+        let bad_node = RecordFile {
+            path: "graph/code/COD-net-node-bad.md".into(),
+            data: json!({
+                "id": "COD-net-node-bad",
+                "type": "code-location",
+                "pins": [null, 42, "x", {}, { "pin": 42, "path": {}, "symbol": [] }],
+                "links": [{ "type": "about" }, 42, "x"],
+                "targets": 42,
+            }),
+            body: String::new(),
+        };
+        assert_eq!(strata.classify_curated_node(&bad_node).unwrap(), "core-consensus");
+
+        let norm = normalized_pins(&[json!(null), json!("x"), json!({ "pin": "PIN-R1-bip" }), json!({ "pin": 7, "path": "a.rs", "blob": 42, "lines": "1-2" })]);
+        assert_eq!(norm, vec![json!({ "pin": "PIN-R1-bip", "path": "" }), json!({ "pin": "", "path": "a.rs", "lines": "1-2" })]);
+
+        let mission = strata
+            .classify_record_mission(
+                &MissionInput {
+                    id: Some("FND-000001".into()),
+                    targets: vec!["SPC-fxmss".into()],
+                    pins: vec![json!(null), json!({ "pin": 42 })],
+                    links: vec![json!(null), json!({}), json!({ "target": 7 }), json!({ "type": "about", "target": "TASK-000001" })],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(mission.stratum, "core-protocol");
+
+        let repo = RepoContent {
+            baseline_current: "R1".into(),
+            tasks: vec![Arc::new(RecordFile {
+                path: "tasks/TASK-000001.md".into(),
+                data: json!({ "id": "TASK-000001", "type": "task", "title": "t", "summary": "s", "created": "2026-12-01" }),
+                body: String::new(),
+            })],
+            findings: vec![super::super::model::FindingBundle {
+                dir: "findings/FND-000001".into(),
+                finding: Arc::new(RecordFile {
+                    path: "findings/FND-000001/finding.md".into(),
+                    data: json!({
+                        "id": "FND-000001",
+                        "type": "finding",
+                        "links": [null, 42, {}, { "type": "about" }, { "type": "about", "target": "TASK-000001" }],
+                        "pins": [null, { "pin": "PIN-R1-bip" }],
+                        "claimed_severity": "bogus",
+                        "misalignment_origin": "not-an-object",
+                    }),
+                    body: String::new(),
+                }),
+                reviews: vec![],
+                decisions: vec![],
+                withdrawal: None,
+                evidence: vec![],
+            }],
+            nodes: vec![
+                Arc::new(bad_node),
+                Arc::new(RecordFile {
+                    path: "web/digests/DIG-bogus-0001.md".into(),
+                    data: json!({
+                        "id": "DIG-bogus-0001",
+                        "type": "web-digest",
+                        "stratum": "bogus-stratum",
+                        "records": [null, 7, {}, { "id": 42 }, { "id": "FND-000001", "sha256": {}, "state": 42 }],
+                        "inputs_merkle_root": "0".repeat(64),
+                    }),
+                    body: String::new(),
+                }),
+            ],
+            ..Default::default()
+        };
+        let atlas = build_knowledge_atlas(&repo, BuildAtlasOptions { outcomes: Some(&[]), ..Default::default() }).unwrap();
+        let f = atlas.records.get("FND-000001").unwrap();
+        assert_eq!(f.parent_task.as_deref(), Some("TASK-000001"));
+        assert_eq!(f.severity, None);
+        assert_eq!(f.misalignment_origin, None);
+        assert_eq!(atlas.records.get("DIG-bogus-0001").unwrap().stratum, "core-protocol");
+        assert_eq!(compare_source_pin(&atlas, &json!({ "pin": "PIN-R1-bip" }), Some("R1")), json!({ "pin": "PIN-R1-bip", "path": "", "current_pin": null, "compatibility": "unknown" }));
     }
 }

@@ -5,7 +5,7 @@ import type {
   FindingBundle, FindingState, NodeStatus, RecordFile, ReviewFrontMatter, Severity, Tier, CommonFrontMatter,
   GraveyardKind, GraveyardReason, RepoContent, DecisionFrontMatter,
 } from "./model.ts";
-import { activeException, activeImplementers } from "./governance.ts";
+import { activeException, conflictedAccountIds } from "./governance.ts";
 import { GRAVEYARD_REASONS, SEVERITIES, TIER_RANK } from "./model.ts";
 import type { Policy } from "./policy.ts";
 import { designationAdvisory, designationRequiresConfirmation, designationState, type Designation } from "./auto-review.ts";
@@ -213,6 +213,33 @@ function tally(reviews: CountedReview[]): Tally {
 /** Supporting reviews at level ≥ s. A supporting review without a severity assessment supports `informational` only. */
 const supportAt = (S: CountedReview[], s: Severity) => S.filter((r) => RANK[r.level ?? "informational"] >= RANK[s]);
 
+/** All counted reviews point the same way (all support, all refute, or all duplicate the same finding). */
+function unanimousCountedReviews(reviews: CountedReview[]): boolean {
+  const counted = reviews.filter((r) => r.counted);
+  if (counted.length === 0) return false;
+  const first = counted[0]!;
+  if (SUPPORT.has(first.verdict)) return counted.every((r) => SUPPORT.has(r.verdict));
+  if (REFUTE.has(first.verdict)) return counted.every((r) => REFUTE.has(r.verdict));
+  if (first.verdict === "duplicate-of" && first.duplicate_of) {
+    return counted.every((r) => r.verdict === "duplicate-of" && r.duplicate_of === first.duplicate_of);
+  }
+  return false;
+}
+
+function needsInfoFallbackHours(ctx: DeriveContext): number {
+  const hours = Number(ctx.policy.quorum.needs_info_fallback_hours ?? 24);
+  return Number.isFinite(hours) && hours > 0 ? hours : 0;
+}
+
+/** A `needs-info` designation falls back to the normal counted-review quorum rule after this many hours. */
+function needsInfoFallbackElapsed(des: Designation, ctx: DeriveContext): boolean {
+  const hours = needsInfoFallbackHours(ctx);
+  if (hours <= 0) return false;
+  const desMs = Date.parse(des.at);
+  const nowMs = ctx.now.getTime();
+  return Number.isFinite(desMs) && Number.isFinite(nowMs) && nowMs - desMs >= hours * 3_600_000;
+}
+
 interface Decided {
   state: FindingState;
   verified?: Severity;
@@ -293,10 +320,12 @@ export function evaluateRound(findingId: string, claimed: Severity, round: numbe
   if (t.R.length >= Q(claimed) && meetsRatio(t.R.length, t.total, sm.refute_ratio)) {
     return { state: "refuted", escalated: true, explanation: `step 4: supermajority ${t.R.length}/${t.total} refute` };
   }
-  let best: [string, number] = ["", 0];
-  for (const [id, v] of t.D) if (v.length > best[1] || (v.length === best[1] && id < best[0])) best = [id, v.length];
-  if (best[1] >= sm.duplicate_min && meetsRatio(best[1], t.total, sm.duplicate_ratio)) {
-    return { state: "duplicate", duplicate_of: best[0], escalated: true, explanation: `step 4: supermajority ${best[1]}/${t.total} name ${best[0]}` };
+  let best: [string, CountedReview[]] = ["", []];
+  for (const [id, v] of t.D) if (v.length > best[1].length || (v.length === best[1].length && id < best[0])) best = [id, v];
+  const hc = q.badge_required_at.includes(claimed);
+  const qualified = !hc || best[1].some((r) => q.duplicate.high_critical_requires.some((req) => (req === "badge" ? r.badge : tierAtLeast(r.tier, req))));
+  if (best[1].length >= sm.duplicate_min && meetsRatio(best[1].length, t.total, sm.duplicate_ratio) && qualified) {
+    return { state: "duplicate", duplicate_of: best[0], escalated: true, explanation: `step 4: supermajority ${best[1].length}/${t.total} name ${best[0]}` };
   }
   return { state: "maintainer-decision", escalated: true, explanation: "step 4: no supermajority after escalation; a maintainer DEC- decides (REQ-208)" };
 }
@@ -389,10 +418,24 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     });
     const byReviews = evaluateRound(f.id, f.claimed_severity, round, inWindow, ctx);
     const reviewsDecided = TERMINAL_BY_REVIEW.has(byReviews.state);
+    // ADR 0035 amendment (issue #43896): a needs-info designation that has waited its fallback window no longer
+    // stalls a finding whose counted reviews are unanimous and reach the normal quorum rule.
+    const fallback =
+      !reviewsDecided && des.verdict === "needs-info" && needsInfoFallbackElapsed(des, ctx) && unanimousCountedReviews(reviews)
+        ? evaluateRound(f.id, f.claimed_severity, round, reviews, ctx)
+        : undefined;
+    const fallbackDecided = fallback && TERMINAL_BY_REVIEW.has(fallback.state) ? fallback : undefined;
     let applied = false;
     if (reviewsDecided) {
       decided = byReviews;
       refutationReviews = inWindow.filter((r) => r.counted && REFUTE.has(r.verdict));
+    } else if (fallbackDecided) {
+      const hours = needsInfoFallbackHours(ctx);
+      decided = {
+        ...fallbackDecided,
+        explanation: `${fallbackDecided.explanation}; automatic designation needs-info fell back to the normal quorum rule after ${hours} hours with unanimous counted reviews`,
+      };
+      refutationReviews = reviews.filter((r) => r.counted && REFUTE.has(r.verdict));
     } else if (dstate) {
       decided = {
         state: dstate,
@@ -887,10 +930,8 @@ export function defaultContext(policy: Policy, repo: RepoContent, now = new Date
   const badges = new Set(g.badges.filter((b) => !b.revoked).map((b) => b.id));
   // Tier by exception (ADR 0019), in force on `now`; everyone else defaults to T1.
   // Implementers on the roster are conflicted for every SHRINCS finding (ADR 0025): no quorum, no review slots.
-  const conflicted = new Set([
-    ...g.conflicts.map((c) => c.id).filter((x): x is number => typeof x === "number"),
-    ...activeImplementers(g, now).map((e) => e.id),
-  ]);
+  // Declared `second account of @login` switches (#39518) are conflicted only if the referenced `@login` is conflicted.
+  const conflicted = conflictedAccountIds(g, now);
   return {
     policy,
     now,

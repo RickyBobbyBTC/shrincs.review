@@ -34,6 +34,9 @@ pub struct ReplenishPolicy {
     /// Sourcing leases one person may take per UTC day.
     #[serde(serialize_with = "js::serialize_num")]
     pub per_person_tasks_per_day: f64,
+    /// Hours after a completed or already-reported sourcing lease before the same contributor may take that part again on the same baseline. 0 turns it off.
+    #[serde(serialize_with = "js::serialize_num")]
+    pub per_person_area_cooldown_hours: f64,
     /// Claim-order priority of a sourcing task.
     #[serde(serialize_with = "js::serialize_num")]
     pub priority: f64,
@@ -69,9 +72,11 @@ pub fn replenish_policy(policy: &Policy) -> ReplenishPolicy {
     let n = |k, default: f64| policy.num(&key(k)).unwrap_or(default);
     let texts = |k| policy.strings(&key(k)).into_iter().filter(|s| !s.is_empty()).collect();
     let kinds = policy.at(&key("area_kinds")).and_then(|v| crate::util::string_array(Some(v)));
+    let cooldown = policy.num(&key("per_person_area_cooldown_hours")).filter(|v| v.is_finite()).unwrap_or(24.0);
     ReplenishPolicy {
         enabled: policy.on(&key("enabled")), low_water: n("low_water", 300.0), target: n("target", 1000.0), questions_per_task: n("questions_per_task", 50.0),
         max_open_sourcing_tasks: n("max_open_sourcing_tasks", 20.0), per_person_concurrent: n("per_person_concurrent", 1.0), per_person_tasks_per_day: n("per_person_tasks_per_day", 5.0),
+        per_person_area_cooldown_hours: cooldown,
         priority: n("priority", 96.0), area_pool: n("area_pool", 12.0), area_kinds: kinds.unwrap_or_else(|| vec!["SPC".into(), "COD".into()]), min_area_lines: n("min_area_lines", 20.0),
         close_after_declined: n("close_after_declined", 2.0), check_interval_seconds: n("check_interval_seconds", 60.0), recycle_productive_areas: policy.on(&key("recycle_productive_areas")),
         stratum_weights: stratum_weights(policy.at(&key("stratum_weights"))), excluded_pin_keys: texts("excluded_pin_keys"), excluded_path_prefixes: texts("excluded_path_prefixes"),
@@ -115,6 +120,9 @@ pub struct Area {
     pub place: String,
     /// Records that name this part: findings, null results, coverage notes, question tasks, leads, questions.
     pub existing: Vec<String>,
+    /// Adjusted exploration score used for ranking and the draw cutoff (internal, not serialized).
+    #[serde(skip)]
+    pub score: i64,
 }
 
 /// A node title for use inside task text the API writes. Titles are contributor text, so only a short title made of
@@ -229,14 +237,14 @@ pub fn rank_areas(repo: &RepoContent, extra: &[AreaMention], policy: &Policy, ut
         existing.sort_by(|a, b| js::cmp(a, b));
         out.push(Area {
             id: id.to_owned(), stratum: classify_curated_node(n, policy)?, label: area_label(n.str("title")), path: n.path.clone(), pins: pin_ids.into_iter().collect(),
-            place: format!("{path}{shown}"), existing,
+            place: format!("{path}{shown}"), existing, score: 0,
         });
     }
-    let score = |a: &Area| {
+    for a in &mut out {
         let (useful, not_useful) = a.pins.iter().filter_map(|p| utility.get(pin_key_of(p))).fold((0, 0), |sum, s| (sum.0 + s.useful, sum.1 + s.not_useful));
-        a.existing.len() as i64 + (not_useful - useful).clamp(-3, 3)
-    };
-    out.sort_by(|a, b| score(a).cmp(&score(b)).then(a.existing.len().cmp(&b.existing.len())).then_with(|| locale_cmp(&a.id, &b.id)));
+        a.score = a.existing.len() as i64 + (not_useful - useful).clamp(-3, 3);
+    }
+    out.sort_by(|a, b| a.score.cmp(&b.score).then(a.existing.len().cmp(&b.existing.len())).then_with(|| locale_cmp(&a.id, &b.id)));
     Ok(out)
 }
 
@@ -265,9 +273,35 @@ pub fn pick_area<'a>(ranked: &'a [Area], exclude: &HashSet<String>, pool_size: f
             acc += weight;
         }
     }
-    let cutoff = scoped[(pool_size.max(1.0) as usize).min(scoped.len()) - 1].existing.len();
-    scoped.retain(|a| a.existing.len() <= cutoff);
+    let cutoff = scoped[(pool_size.max(1.0) as usize).min(scoped.len()) - 1].score;
+    scoped.retain(|a| a.score <= cutoff);
     Some(scoped[((u * scoped.len() as f64) as usize).min(scoped.len() - 1)])
+}
+
+pub const HOUR_MS: f64 = 3_600_000.0;
+
+/// The end of one sourcing lease the per-person area cooldown looks at.
+#[derive(Clone, Debug)]
+pub struct SourcingLeaseHistory {
+    pub holder: i64,
+    pub subject: String,
+    pub baseline: String,
+    pub state: String,
+    pub release_reason: Option<String>,
+    /// End time in milliseconds since the epoch, when known.
+    pub ended_at_ms: Option<f64>,
+}
+
+/// Whether `lease` blocks `person` from the target `<area>#sourcing` scope on the same baseline at `now_ms`: a
+/// fulfilled lease (batch complete or sourcing-done) or an already-reported release inside
+/// `per_person_area_cooldown_hours`.
+pub fn sourcing_lease_blocks_area(pol: &ReplenishPolicy, lease: &SourcingLeaseHistory, person: i64, target_subject: &str, target_baseline: &str, now_ms: f64) -> bool {
+    let hours = pol.per_person_area_cooldown_hours;
+    if !hours.is_finite() || hours <= 0.0 || lease.holder != person || lease.subject != target_subject || lease.baseline != target_baseline {
+        return false;
+    }
+    let ended = lease.state == "fulfilled" || (lease.state == "released" && lease.release_reason.as_deref() == Some("already-reported"));
+    ended && lease.ended_at_ms.is_some_and(|at| at.is_finite() && at + hours * HOUR_MS > now_ms)
 }
 
 const SOURCED_TITLE_MIN_WORDS: usize = 3;
@@ -313,6 +347,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn area_cooldown_policy_and_scope_check() {
+        let policy = |replenish: Value| Policy(json!({ "dispatch": { "replenish": replenish } }));
+        assert_eq!(replenish_policy(&policy(json!({}))).per_person_area_cooldown_hours, 24.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": 6 }))).per_person_area_cooldown_hours, 6.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": "6" }))).per_person_area_cooldown_hours, 24.0);
+        assert_eq!(replenish_policy(&policy(json!({ "per_person_area_cooldown_hours": 0 }))).per_person_area_cooldown_hours, 0.0);
+
+        let pol = replenish_policy(&policy(json!({ "enabled": true })));
+        let t0 = 1_797_300_000_000.0;
+        let lease = |holder, subject: &str, baseline: &str, state: &str, release_reason: Option<&str>| SourcingLeaseHistory {
+            holder, subject: subject.into(), baseline: baseline.into(), state: state.into(), release_reason: release_reason.map(str::to_owned), ended_at_ms: Some(t0),
+        };
+        let target = "SPC-a#sourcing";
+        assert!(sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+        assert!(sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "released", Some("already-reported")), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 2, target, "R0", t0 + HOUR_MS), "another contributor can claim round 2");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + 24.0 * HOUR_MS), "cooldown expired");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "fulfilled", None), 1, target, "R1", t0 + HOUR_MS), "baseline changed");
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, target, "R0", "released", Some("out-of-scope")), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&pol, &lease(1, "SPC-b#sourcing", "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+        assert!(!sourcing_lease_blocks_area(&ReplenishPolicy { per_person_area_cooldown_hours: 0.0, ..pol.clone() }, &lease(1, target, "R0", "fulfilled", None), 1, target, "R0", t0 + HOUR_MS));
+    }
+
+    #[test]
     fn lines_and_labels() {
         assert_eq!([json!("16-25"), json!("3,10-12"), json!("9-4"), json!("all")].map(|l| line_count(Some(&l))), [Some(10.0), Some(4.0), Some(1.0), None]);
         assert_eq!(area_label(Some(" Section\u{a0}\n 5.2 ")), Some("Section 5.2".into()));
@@ -330,6 +388,57 @@ mod tests {
         assert_eq!(plain_question_issue("Counter after restart", q), None);
         assert!(plain_question_issue("About SPC-x now", q).unwrap().starts_with("project identifier SPC-x "));
         assert_eq!([batch_pay(125.0, 25.0, 25.0), batch_pay(125.0, 50.0, 3.0), batch_pay(0.0, 25.0, 3.0)], [125.0, 6.0, 0.0]);
+    }
+
+    #[test]
+    fn draw_cutoff_uses_adjusted_score_and_keeps_ties() {
+        use std::sync::Arc;
+        let pinned = |slug: &str| Arc::new(RecordFile {
+            path: format!("graph/spec/SPC-{slug}.md"),
+            data: json!({
+                "id": format!("SPC-{slug}"), "type": "spec-section", "title": format!("Area {slug}"), "summary": "s",
+                "pins": [{ "pin": format!("PIN-R0-{slug}"), "path": "SHRINCS.md", "blob": "b", "lines": "1-50" }], "links": []
+            }),
+            body: String::new(),
+        });
+        let mention = |id: &str, target: &str| AreaMention { id: id.to_owned(), targets: vec![target.to_owned()] };
+        let utility = |entries: [(&str, i64); 1]| {
+            let mut map = IndexMap::new();
+            for (key, useful) in entries {
+                map.insert(key.to_owned(), MirrorUtility { useful, not_useful: 0, needs_info: 0 });
+            }
+            map
+        };
+
+        // Raw counts 3, 1, 2; SPC-a's -3 adjustment makes scores 0, 1, 2 and puts it first.
+        let repo = RepoContent { nodes: vec![pinned("a"), pinned("b"), pinned("c")], ..Default::default() };
+        let extra = vec![
+            mention("M-1", "SPC-a"), mention("M-2", "SPC-a"), mention("M-3", "SPC-a"),
+            mention("M-4", "SPC-b"), mention("M-5", "SPC-c"), mention("M-6", "SPC-c"),
+        ];
+        let ranked = rank_areas(&repo, &extra, &Policy::default(), &utility([("a", 3)])).unwrap();
+        assert_eq!(ranked.iter().map(|a| (a.id.as_str(), a.existing.len(), a.score)).collect::<Vec<_>>(), [("SPC-a", 3, 0), ("SPC-b", 1, 1), ("SPC-c", 2, 2)]);
+        assert!(serde_json::to_value(&ranked[0]).unwrap().get("score").is_none());
+        let picks: Vec<&str> = [0.0, 0.3, 0.6, 0.99].iter().map(|u| pick_area(&ranked, &HashSet::new(), 2.0, &|| *u, None).unwrap().id.as_str()).collect();
+        assert_eq!(picks, ["SPC-a", "SPC-a", "SPC-b", "SPC-b"]);
+        assert!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.99, None).is_some_and(|a| a.id == "SPC-b"));
+
+        // SPC-b (raw 1, score 1) and SPC-c (raw 2, adjusted by -1, score 1) tie at the cutoff and both enter the draw.
+        let repo = RepoContent { nodes: vec![pinned("a"), pinned("b"), pinned("c"), pinned("d")], ..Default::default() };
+        let extra = vec![
+            mention("M-1", "SPC-a"), mention("M-2", "SPC-a"), mention("M-3", "SPC-a"), mention("M-4", "SPC-b"),
+            mention("M-5", "SPC-c"), mention("M-6", "SPC-c"), mention("M-7", "SPC-d"), mention("M-8", "SPC-d"),
+        ];
+        let mut map = utility([("a", 3)]);
+        map.insert("c".into(), MirrorUtility { useful: 1, not_useful: 0, needs_info: 0 });
+        let ranked = rank_areas(&repo, &extra, &Policy::default(), &map).unwrap();
+        assert_eq!(ranked.iter().map(|a| (a.id.as_str(), a.existing.len(), a.score)).collect::<Vec<_>>(), [("SPC-a", 3, 0), ("SPC-b", 1, 1), ("SPC-c", 2, 1), ("SPC-d", 2, 2)]);
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.0, None).unwrap().id, "SPC-a");
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.5, None).unwrap().id, "SPC-b");
+        assert_eq!(pick_area(&ranked, &HashSet::new(), 2.0, &|| 0.99, None).unwrap().id, "SPC-c");
+        for u in [0.0, 0.3, 0.6, 0.99] {
+            assert_ne!(pick_area(&ranked, &HashSet::new(), 2.0, &|| u, None).unwrap().id, "SPC-d");
+        }
     }
 
     #[test]

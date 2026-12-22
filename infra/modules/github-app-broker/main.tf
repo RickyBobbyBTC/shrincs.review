@@ -29,6 +29,7 @@ locals {
   hygiene_permissions = merge(
     { contents = "read", checks = "write", issues = "write", pull_requests = "write", discussions = "write" },
     var.verify_merge_group_ci ? { actions = "read", merge_queues = "read" } : {},
+    var.enable_hygiene_org_blocking ? { organization_user_blocking = "write" } : {},
   )
 
   # Fixed scope per broker; the broker never trusts a scope requested in the caller's event.
@@ -46,15 +47,17 @@ locals {
     "hygiene-read" = { enabled = local.queue_app == "queue", app = "queue", caller = aws_iam_role.fn["hygiene"].arn, mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
     reconciler     = { enabled = true, app = "bot", caller = aws_iam_role.fn["reconciler"].arn, mode = "reconciler", permissions = {} }
     sweeper        = { enabled = true, app = "bot", caller = aws_iam_role.fn["sweeper"].arn, mode = "installation-token", permissions = { pull_requests = "write", issues = "write", discussions = "write", checks = "read", contents = "read" } }
-    dispatcher     = { enabled = var.enable_runner_fleet, app = "bot", caller = var.callers.dispatcher, mode = "installation-token", permissions = { contents = "read" } }
+    dispatcher     = { enabled = var.enable_runner_fleet, app = "bot", caller = var.callers.dispatcher, mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
     collector      = { enabled = var.enable_runner_fleet, app = "bot", caller = var.callers.collector, mode = "installation-token", permissions = { checks = "write" } }
     webhost        = { enabled = var.enable_prelaunch_brokers, app = "bot", caller = var.callers.webhost, mode = "installation-token", permissions = { contents = "read" } }
     deployer       = { enabled = var.enable_prelaunch_brokers || var.enable_deployer_broker, app = "bot", caller = var.callers.deployer, mode = "installation-token", permissions = { contents = "read" } }
-    # API host bug reports (POST /api/v1/reports/bug, MCP report_bug): issues only, never pre-launch-gated.
-    reporter     = { enabled = true, app = "bot", caller = var.callers.reporter, mode = "installation-token", permissions = { issues = "write" } }
+    # API host bug reports (POST /api/v1/reports/bug, MCP report_bug): action-scoped reporter broker, never returns a raw token.
+    reporter     = { enabled = true, app = "bot", caller = var.callers.reporter, mode = "reporter", permissions = {} }
     orchestrator = { enabled = var.enable_orchestrator, app = "orchestrator", caller = var.callers.orchestrator, mode = "installation-token", permissions = { contents = "write", pull_requests = "write", issues = "write", discussions = "write" } }
     # Merge-train host (ADR 5098): read-only in dry-run; contents and pull_requests write only when live.
     train = { enabled = var.enable_merge_train, app = local.train_app, caller = var.callers.train, mode = "installation-token", permissions = local.train_permissions }
+    # Read-only broker dedicated to the isolated train-verdict Lambda so merge-train can never invoke write-capable hygiene.
+    "train-verdict" = { enabled = var.enable_merge_train, app = local.train_app, caller = one(aws_iam_role.train_verdict[*].arn), mode = "installation-token", permissions = { contents = "read", pull_requests = "read" } }
     # broker-backup is disabled (owner decision): no caller exists.
   }
   # One read-only broker per extra reader App (var.reader_apps): the gate spreads its reads over all of them.
@@ -103,14 +106,17 @@ locals {
       HYGIENE_FUNCTION_NAME       = "${var.name_prefix}-hygiene"
       MERGE_QUEUE_FUNCTION_NAME   = "${var.name_prefix}-merge-queue"
       SITE_DEPLOYER_FUNCTION_NAME = var.site_deployer_function_name
+      VERIFY_MERGE_GROUP_CI       = tostring(var.verify_merge_group_ci)
       MAX_BODY_BYTES              = tostring(var.webhook_max_body_bytes)
       BOT_SENDER_LOGINS           = join(",", var.bot_sender_logins)
+      PR_BROKER_BOT_USER_IDS      = join(",", var.pr_broker_bot_user_ids)
     }
     hygiene = {
       BROKER_FUNCTION_NAME       = "${var.name_prefix}-broker-hygiene"
       VERIFY_MERGE_GROUP_CI      = tostring(var.verify_merge_group_ci)
       QUEUE_CI_BUCKET            = aws_s3_bucket.audit.id
       ORCHESTRATOR_BOT_USER_ID   = var.orchestrator_bot_user_id
+      PR_BROKER_BOT_USER_IDS     = join(",", var.pr_broker_bot_user_ids)
       DISCUSSION_QUEUE_URL       = aws_sqs_queue.discussions.url
       DISCUSSION_RATE_PER_MINUTE = tostring(var.discussion_rate_per_minute)
       DISCUSSION_RATE_PER_HOUR   = tostring(var.discussion_rate_per_hour)
@@ -125,7 +131,7 @@ locals {
       REQUIRE_CI_MERGE_GROUP = "true"
       MAX_QUEUE_REMOVALS     = "5"
       MAX_SCAN_PAGES         = "50"
-      MAX_ENQUEUE_PER_RUN    = "250"
+      MAX_ENQUEUE_PER_RUN    = "10"
       MAX_API_CALLS_PER_RUN  = "1500"
       DIRECT_MERGE_RECORDS   = "false"
       DIRECT_MERGE_PACE_MS   = "150"
@@ -141,7 +147,7 @@ locals {
       BROKER_FUNCTION_NAME     = "${var.name_prefix}-broker-sweeper"
       CHECKPOINT_BUCKET        = aws_s3_bucket.audit.bucket
       MAX_API_CALLS_PER_RUN    = "2500"
-      RESWEEP_INTERVAL_MINUTES = "45"
+      RESWEEP_INTERVAL_MINUTES = "180"
       CONFLICT_CLOSE_DAYS      = "0.25"
       STALE_WARN_DAYS          = "0.25"
       STALE_CLOSE_DAYS         = "0.5"
@@ -160,11 +166,15 @@ locals {
     "webhook-ingest" = { memory = 512, timeout = 60, reserved = var.webhook_reserved_concurrency }
     # Raised 2026-12-15 to 8192 MB: with the merge train asking for verdicts 10 PRs at a time (ADR 5098) a typical
     # invocation used 1,900 MB and some reached 3,070/3,072 MB and died with Runtime.OutOfMemory; the train then
-    # parks those PRs for two minutes, and verdicts took one to two minutes.
-    hygiene       = { memory = 8192, timeout = 300, reserved = -1 }
+    # parks those PRs for two minutes, and verdicts took one to two minutes. Not capped by default: it reached 188
+    # concurrent runs on 2026-12-17. The brokers it waits on have their own reservations, so it cannot starve them.
+    hygiene       = { memory = 10240, timeout = 600, reserved = var.hygiene_reserved_concurrency }
     "merge-queue" = { memory = 512, timeout = 300, reserved = var.merge_queue_reserved_concurrency }
     reconciler    = { memory = 512, timeout = 300, reserved = 1 }
-    sweeper       = { memory = 1024, timeout = 600, reserved = 1 }
+    # sweeper derives every finding outcome (`deriveAll`) from main's records after unpacking the tarball: at 1024 MB it
+    # hit 1024/1024 MB on every run on 2026-12-16/17 (9 OOM errors after 207-503 s, 30 Lambda 600 s timeouts). 5120 MB
+    # covers the observed 4315 MB peak so download, extraction and deriveAll finish well inside the timeout.
+    sweeper = { memory = 5120, timeout = 600, reserved = 1 }
   }
 }
 
@@ -237,10 +247,27 @@ resource "aws_secretsmanager_secret" "webhook" {
   tags                    = { "shrincs:role" = "webhook-ingest" }
 }
 
-# The ONE internal HMAC key (checker/src/internal-hmac.ts) shared by the API host and the internal callers.
+# Core-tier internal HMAC key (checker/src/internal-hmac.ts) used by webhook-ingest, hygiene, reconciler,
+# sweeper, dispatcher, and result-collector.
 resource "aws_secretsmanager_secret" "internal_hmac" {
   name                    = "${var.name_prefix}/internal-hmac"
   description             = "Shared internal HMAC key for /internal/* (checker/src/internal-hmac.ts). Value set from the admin box."
+  recovery_window_in_days = 7
+  tags                    = { "shrincs:role" = "internal-hmac" }
+}
+
+# LLM-tier internal HMAC key (auto-reviewer, orchestrator): strictly scoped to LLM routes/events in rust-api.
+resource "aws_secretsmanager_secret" "internal_hmac_llm" {
+  name                    = "${var.name_prefix}/internal-hmac-llm"
+  description             = "LLM-tier internal HMAC key for auto-reviewer and orchestrator."
+  recovery_window_in_days = 7
+  tags                    = { "shrincs:role" = "internal-hmac" }
+}
+
+# Mirror-tier internal HMAC key (mirror-feedback-translator, mirror-sync): strictly scoped to mirror routes/events in rust-api.
+resource "aws_secretsmanager_secret" "internal_hmac_mirror" {
+  name                    = "${var.name_prefix}/internal-hmac-mirror"
+  description             = "Mirror-tier internal HMAC key for mirror-feedback-translator and mirror-sync."
   recovery_window_in_days = 7
   tags                    = { "shrincs:role" = "internal-hmac" }
 }
@@ -332,6 +359,15 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
     }
   }
   rule {
+    # Reclaim expired object delete markers left by versioned deletes with no noncurrent versions.
+    id     = "cleanup-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+  rule {
     id     = "queue-ci-attempts"
     status = "Enabled"
     filter {
@@ -363,7 +399,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "audit" {
 
 resource "aws_sqs_queue" "discussions" {
   name                       = "${var.name_prefix}-discussions"
-  visibility_timeout_seconds = 360 # 6x the hygiene timeout
+  visibility_timeout_seconds = 3600 # 6x the hygiene timeout (600 s)
   sqs_managed_sse_enabled    = true
 }
 
@@ -428,7 +464,8 @@ resource "aws_iam_role_policy" "broker" {
   })
 }
 
-# One broker.zip, deployed once per caller with a fixed-scope configuration.
+# One broker.zip, deployed once per caller with a fixed-scope configuration. A reader App's broker serves the
+# gate like hygiene-read does, so it takes that broker's reserved concurrency.
 resource "aws_lambda_function" "broker" {
   for_each                       = local.brokers
   function_name                  = "${var.name_prefix}-broker-${each.key}"
@@ -440,7 +477,7 @@ resource "aws_lambda_function" "broker" {
   architectures                  = ["arm64"]
   memory_size                    = 256
   timeout                        = 30
-  reserved_concurrent_executions = var.broker_reserved_concurrency
+  reserved_concurrent_executions = lookup(var.broker_reserved_concurrency_overrides, startswith(each.key, "hygiene-read") ? "hygiene-read" : each.key, var.broker_reserved_concurrency)
 
   environment {
     # infra/lambdas/broker/main.ts: BROKER_SCOPE is required unless BROKER_MODE=reconciler.
@@ -455,7 +492,7 @@ resource "aws_lambda_function" "broker" {
         CONTENT_REPO           = var.content_repo
         TOKEN_CACHE_SECONDS    = tostring(var.token_cache_seconds)
       },
-      each.value.mode == "reconciler" ? {} : { BROKER_SCOPE = jsonencode(each.value.permissions) },
+      contains(["reconciler", "reporter"], each.value.mode) ? {} : { BROKER_SCOPE = jsonencode(each.value.permissions) },
     )
   }
   lifecycle {
@@ -580,9 +617,10 @@ resource "aws_lambda_function" "fn" {
 
   # The gate unpacks each PR head and merge group under /tmp and a warm instance keeps them: on 2026-12-13 the default
   # 512 MB filled and it failed with ENOSPC on most merge groups until the size was raised. The sweeper unpacks main
-  # once per run: more than the 1 GiB lib/tar.ts allows, as every small file takes whole disk blocks.
+  # once per run (filtered to records and policy, ~68k files / ~675 MiB on 2026-12-17, plus whole-block rounding); at
+  # 3072 MB a timed-out run leaked its tree until /tmp filled (ENOSPC 2026-12-17). 6144 MB leaves room for growth.
   ephemeral_storage {
-    size = lookup({ hygiene = 10240, sweeper = 3072 }, each.key, 512)
+    size = lookup({ hygiene = 10240, sweeper = 6144 }, each.key, 512)
   }
 
   environment {
@@ -610,13 +648,75 @@ resource "aws_lambda_function_url" "webhook" {
   authorization_type = "NONE"
 }
 
-# Merge train (ADR 5098): the train host's role may invoke hygiene synchronously for train.verdict. Hygiene's handler
-# answers that kind with an evaluation only (no check run, label or comment).
+# Merge train (ADR 5098): dedicated read-only verdict Lambda reusing hygiene.zip with TRAIN_VERDICT_ONLY=true and
+# its own read-only broker (`broker-train-verdict`). The train host role can invoke only this function, never the
+# write-capable hygiene Lambda.
+resource "aws_cloudwatch_log_group" "train_verdict" {
+  count             = var.enable_merge_train ? 1 : 0
+  name              = "/aws/lambda/${var.name_prefix}-train-verdict"
+  retention_in_days = var.lambda_log_retention_days
+}
+
+resource "aws_iam_role" "train_verdict" {
+  count              = var.enable_merge_train ? 1 : 0
+  name               = "${var.name_prefix}-train-verdict"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+  tags               = { "shrincs:role" = "train-verdict" }
+}
+
+resource "aws_iam_role_policy" "train_verdict" {
+  count = var.enable_merge_train ? 1 : 0
+  name  = "train-verdict"
+  role  = aws_iam_role.train_verdict[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Sid = "BrokerTrainVerdictReadOnly", Effect = "Allow", Action = "lambda:InvokeFunction", Resource = aws_lambda_function.broker["train-verdict"].arn },
+      { Sid = "InternalHmac", Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = aws_secretsmanager_secret.internal_hmac.arn },
+      { Sid = "Logs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "${aws_cloudwatch_log_group.train_verdict[0].arn}:*" },
+    ]
+  })
+}
+
+resource "aws_lambda_function" "train_verdict" {
+  count                          = var.enable_merge_train ? 1 : 0
+  function_name                  = "${var.name_prefix}-train-verdict"
+  role                           = aws_iam_role.train_verdict[0].arn
+  filename                       = local.zips["hygiene"]
+  source_code_hash               = fileexists(local.zips["hygiene"]) ? filebase64sha256(local.zips["hygiene"]) : null
+  handler                        = "index.handler"
+  runtime                        = "nodejs22.x"
+  architectures                  = ["arm64"]
+  memory_size                    = var.train_verdict_memory_mb
+  timeout                        = local.fn_settings["hygiene"].timeout
+  reserved_concurrent_executions = var.hygiene_reserved_concurrency
+
+  ephemeral_storage {
+    size = 2048
+  }
+
+  environment {
+    variables = {
+      CONTENT_REPO             = var.content_repo
+      PLATFORM_REPO            = var.platform_repo
+      TASK_API_BASE            = var.task_api_base
+      INTERNAL_HMAC_SECRET_ARN = aws_secretsmanager_secret.internal_hmac.arn
+      BROKER_FUNCTION_NAME     = aws_lambda_function.broker["train-verdict"].function_name
+      ORCHESTRATOR_BOT_USER_ID = var.orchestrator_bot_user_id
+      TRAIN_VERDICT_ONLY       = "true"
+      GITHUB_CALL_BUDGET       = "250"
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.train_verdict]
+  tags       = { "shrincs:role" = "train-verdict" }
+}
+
 resource "aws_lambda_permission" "hygiene_train_verdict" {
   count         = var.enable_merge_train ? 1 : 0
   statement_id  = "merge-train-verdict"
   action        = "lambda:InvokeFunction"
-  function_name = aws_lambda_function.fn["hygiene"].function_name
+  function_name = aws_lambda_function.train_verdict[0].function_name
   principal     = var.callers.train
 }
 
@@ -662,6 +762,14 @@ resource "aws_cloudwatch_event_target" "scheduled" {
 # scheduled run is the retry, so the two default async retries would only multiply broker calls and alarm noise.
 resource "aws_lambda_function_event_invoke_config" "reconciler" {
   function_name          = aws_lambda_function.fn["reconciler"].function_name
+  maximum_retry_attempts = 0
+}
+
+# These functions acknowledge transient/superseded work cleanly or recover on the next scheduled run
+# (reconciler, sweeper); their large async retries would only amplify error storms.
+resource "aws_lambda_function_event_invoke_config" "no_async_retry" {
+  for_each               = toset(["hygiene", "merge-queue", "sweeper"])
+  function_name          = aws_lambda_function.fn[each.key].function_name
   maximum_retry_attempts = 0
 }
 

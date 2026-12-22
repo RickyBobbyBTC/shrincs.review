@@ -1,5 +1,5 @@
 //! Automatic AI review and designation (ADR 0035). The API owns the queue, the hard budget, the designation and its
-//! effect; a Lambda makes the model call. Mirrors api/src/autoreview.ts.
+//! effect; a Lambda makes the model call.
 //!
 //! An import of main enqueues one job per object and content hash; the first import after enabling records the backlog
 //! without queueing it (`backfill` queues that). A sweep dispatches: it reserves the per-item worst case against the day and
@@ -16,29 +16,31 @@
 //! keep their effect until a maintainer clears them. The Lambda client is an `Outbound` dependency, `autoReview.invoke`; there
 //! is none yet (part 11).
 use crate::attestations::{attestations_for_object, has_live_passing_attestation};
-use crate::mirror_feedback::mirror_view_for_finding;
+use crate::mirror_feedback::{MirrorFeedbackRow, mirror_feedback_rows_for_finding};
 use crate::{
     audit::{AuditEntry, AuditInput, append_audit},
     checker::{
         auto_review::{Designation, designation_effect, designation_requires_confirmation, has_unverified_execution_caveat, is_execution_deliverable, is_proof_related, parse_auto_review_output},
-        derive::{DeriveContext, classify_reviews, current_round, derive_finding, derive_node_status}, envelope::envelope, model::{FindingBundle, RecordFile, Records, RepoContent},
+        derive::{DeriveContext, classify_reviews, current_round, derive_finding, derive_node_status}, envelope::{envelope, new_boundary}, model::{FindingBundle, RecordFile, Records, RepoContent},
         text::locale_cmp,
     },
     context::{CallError, Ctx}, db::{bind, number}, graveyard_mission::promoted_misalignment_designations, js, people::refresh_all_tiers, settle::settle_ledger,
-    tasks::{derive_ctx_without_designations, memoized_reads}, util::{Error, MIN, Ms, Object, Res, invalid, iso, not_found, sha256},
+    tasks::{derive_ctx, derive_ctx_without_designations, memoized_reads}, util::{Error, MIN, Ms, Object, Res, invalid, iso, not_found, sha256},
 };
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use regex::Regex;
 use rusqlite::{params, types::Value as Sql};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, LazyLock}};
+use std::{collections::{BTreeSet, HashMap, HashSet}, sync::{Arc, LazyLock}};
 
-/// Owner decision 2026-12-13: $2,000 a day (raised from $500; $50 initially) and $30,000 a month so auto-review can
-/// triage high PR volume without throttling on budget. `AUTO_REVIEW_LIMITS`: per item, per day, per month, in USD.
+/// Hard billing caps aligned under the $1,000/month Bedrock budget (leaving a $200/month buffer): $2 per item,
+/// $30 a day and $800 a month. `AUTO_REVIEW_ITEM_CAP_USD`, `AUTO_REVIEW_DAILY_CAP_USD` and
+/// `AUTO_REVIEW_MONTHLY_CAP_USD` override positive finite values; invalid values keep these defaults.
 pub const PER_ITEM_USD: f64 = 2.0;
-pub const PER_DAY_USD: f64 = 2000.0;
-pub const PER_MONTH_USD: f64 = 30000.0;
+pub const PER_DAY_USD: f64 = 30.0;
+pub const PER_MONTH_USD: f64 = 800.0;
 /// Default in-flight cap matching Lambda reserved_concurrency so async invocations never pile up into 20-min timeouts.
 pub const DEFAULT_MAX_IN_FLIGHT: i64 = 20;
 /// The auto-reviewer's panel, cheapest first (owner decision 2026-12-14). The Lambda's AUTO_REVIEW_MODELS wins.
@@ -124,6 +126,26 @@ pub fn hash_record(r: &RecordFile) -> String {
     sha256(text)
 }
 
+/// Record hashes of findings and nodes, computed before the writer is taken (record text is pure content).
+struct PreparedRecordHashes {
+    findings: Box<[String]>,
+    nodes: Box<[String]>,
+}
+
+pub fn prepare_content_for_autoreview(repo: &RepoContent) {
+    repo.memo.set(PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    });
+}
+
+fn prepared_record_hashes(repo: &RepoContent) -> Arc<PreparedRecordHashes> {
+    repo.memo.get(|| PreparedRecordHashes {
+        findings: repo.findings.iter().map(|b| hash_record(&b.finding)).collect::<Vec<_>>().into_boxed_slice(),
+        nodes: repo.nodes.iter().map(|n| hash_record(n)).collect::<Vec<_>>().into_boxed_slice(),
+    })
+}
+
 /// Hash of a finding's own record (path, front matter, body), without its reviews: the content a designation judged.
 pub fn finding_content_hash(b: &FindingBundle) -> String {
     hash_record(&b.finding)
@@ -140,7 +162,10 @@ fn finding_hash(repo: Option<&RepoContent>, id: &str) -> Option<String> {
         return Some(h.clone());
     }
     let (_, last) = *finding_index(repo).0.get(id)?;
-    let h = finding_content_hash(&repo.findings[last]);
+    let h = match repo.memo.peek::<PreparedRecordHashes>() {
+        Some(prepared) => prepared.findings.get(last).cloned(),
+        None => None,
+    }.unwrap_or_else(|| finding_content_hash(&repo.findings[last]));
     hashes.0.lock().insert(id.to_owned(), h.clone());
     Some(h)
 }
@@ -353,16 +378,55 @@ fn upsert_designation(ctx: &Ctx, d: DesignationUpsert) -> Res {
 
 // ---------------------------------------------------------------- runtime
 
+/// Per item, per day and per month caps in USD.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoReviewLimits {
+    pub per_item_usd: f64,
+    pub per_day_usd: f64,
+    pub per_month_usd: f64,
+}
+
+impl Default for AutoReviewLimits {
+    fn default() -> Self {
+        Self { per_item_usd: PER_ITEM_USD, per_day_usd: PER_DAY_USD, per_month_usd: PER_MONTH_USD }
+    }
+}
+
+impl AutoReviewLimits {
+    pub fn to_json(&self) -> Value {
+        json!({ "perItemUsd": js::num(self.per_item_usd), "perDayUsd": js::num(self.per_day_usd), "perMonthUsd": js::num(self.per_month_usd) })
+    }
+}
+
 /// `autoReviewEnabled(env)`: the configuration a process with these environment variables would start with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoReviewSettings {
     pub function_name: String,
     pub model: String,
     pub max_in_flight: f64,
+    pub limits: AutoReviewLimits,
 }
 
 /// The process environment, by name.
 pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A positive finite USD cap from `env(name)`, else `fallback` (also for empty, NaN, infinite, sub-micro, <= 0 or overflow values).
+pub fn cap_from_env(env: Env, name: &str, fallback: f64) -> f64 {
+    let Some(raw) = env(name) else { return fallback };
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 && v <= 1_000_000.0 && (v * M).is_finite() && js::round(v * M) >= 1.0 => v,
+        _ => fallback,
+    }
+}
+
+/// The configured hard caps (`AUTO_REVIEW_*_CAP_USD`), falling back to the safe defaults.
+pub fn limits_from_env(env: Env) -> AutoReviewLimits {
+    AutoReviewLimits {
+        per_item_usd: cap_from_env(env, "AUTO_REVIEW_ITEM_CAP_USD", PER_ITEM_USD),
+        per_day_usd: cap_from_env(env, "AUTO_REVIEW_DAILY_CAP_USD", PER_DAY_USD),
+        per_month_usd: cap_from_env(env, "AUTO_REVIEW_MONTHLY_CAP_USD", PER_MONTH_USD),
+    }
+}
 
 pub fn auto_review_enabled(env: Env) -> Option<AutoReviewSettings> {
     let set = |key: &str| env(key).map(|v| js::trim(&v).to_owned()).filter(|v| !v.is_empty());
@@ -373,7 +437,7 @@ pub fn auto_review_enabled(env: Env) -> Option<AutoReviewSettings> {
     let parsed = env("AUTO_REVIEW_MAX_IN_FLIGHT").map_or(f64::NAN, |v| js::to_number(&v));
     let max_in_flight = if parsed.is_finite() && parsed >= 1.0 { parsed.floor() } else { DEFAULT_MAX_IN_FLIGHT as f64 };
     let model = set("AUTO_REVIEW_MODELS").or_else(|| set("AUTO_REVIEW_MODEL")).unwrap_or_else(|| DEFAULT_AUTO_REVIEW_MODEL.into());
-    Some(AutoReviewSettings { function_name, model, max_in_flight })
+    Some(AutoReviewSettings { function_name, model, max_in_flight, limits: limits_from_env(env) })
 }
 
 /// `ctx.autoReview`.
@@ -457,28 +521,44 @@ fn candidates(ctx: &Ctx, repo: &RepoContent) -> Res<Vec<Candidate>> {
     // One context for the whole pass: it only reads, so the people and lease lookups behind it cannot change midway.
     let base = memoized_reads(derive_ctx_without_designations(ctx, ctx.repo.as_ref()));
     let dctx = DeriveContext { require_final_auto_review: min_swarm > 0.0, ..base.clone() };
+    let hashes = prepared_record_hashes(repo);
     let mut out = vec![];
-    for b in &repo.findings {
-        let state = derive_finding(b, &dctx)?.state;
-        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state.as_str());
-        let swarm = counted_swarm_reviews(b, &base)?;
+    for (i, b) in repo.findings.iter().enumerate() {
+        let outcome = derive_finding(b, &dctx)?;
+        let state = outcome.state.as_str();
+        let open = ["in-review", "reopened", "contested", "escalated-review"].contains(&state);
+        // The same counted reviews as `counted_swarm_reviews(b, &base)`, without classifying every review twice.
+        let swarm = if b.reviews.is_empty() {
+            Vec::new()
+        } else {
+            let counted: FxHashSet<&str> = outcome.reviews.iter().filter(|r| r.counted).map(|r| r.id.as_str()).collect();
+            let mut reviews: Records = b.reviews.iter().filter(|r| counted.contains(r.id())).cloned().collect();
+            reviews.sort_by(|a, b| locale_cmp(a.id(), b.id()));
+            reviews
+        };
         // Owner decision 2026-12-13: for findings, wait until at least `auto_review_min_swarm_reviews` (2) counted
         // independent swarm reviews have merged before enqueueing Claude to review the cumulative reviews and classify.
         if min_swarm > 0.0 && open && (swarm.len() as f64) < min_swarm {
             continue;
         }
-        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash: hash_finding_with_reviews(b, &swarm), open });
+        let hash = if swarm.is_empty() {
+            hashes.findings.get(i).cloned().unwrap_or_else(|| hash_record(&b.finding))
+        } else {
+            hash_finding_with_reviews(b, &swarm)
+        };
+        out.push(Candidate { kind: "finding", object: b.finding.id().to_owned(), hash, open });
     }
-    let mut by_subject: HashMap<&str, Records> = HashMap::new();
+    let mut by_subject: FxHashMap<&str, Records> = FxHashMap::default();
     for r in &repo.reviews {
         if let Some(subject) = r.str("subject") {
             by_subject.entry(subject).or_default().push(r.clone());
         }
     }
-    for n in &repo.nodes {
+    for (i, n) in repo.nodes.iter().enumerate() {
         let Some(id) = n.str("id") else { continue };
         let status = derive_node_status(n, by_subject.get(id).map_or(&[][..], Vec::as_slice), &dctx, &[], &[])?;
-        out.push(Candidate { kind: "object", object: id.to_owned(), hash: hash_record(n), open: status == "draft" });
+        let hash = hashes.nodes.get(i).cloned().unwrap_or_else(|| hash_record(n));
+        out.push(Candidate { kind: "object", object: id.to_owned(), hash, open: status == "draft" });
     }
     Ok(out)
 }
@@ -492,27 +572,50 @@ pub fn enqueue_from_import(ctx: &Ctx, repo: &RepoContent, request_id: &str) -> R
     if runtime(ctx).is_none() {
         return Ok(out);
     }
-    let first = ctx.db.count("SELECT COUNT(*) AS n FROM auto_review_jobs", [])? == 0;
+    let list = candidates(ctx, repo)?;
     let now = ctx.now_iso();
-    for c in candidates(ctx, repo)? {
-        if ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE object = ? AND content_hash = ?", [&c.object, &c.hash])? {
-            continue;
+    ctx.db.tx(|| {
+        // One read of the existing (object, content_hash) pairs instead of one point query per finding and node.
+        let mut existing: FxHashMap<Box<str>, FxHashSet<Box<str>>> = FxHashMap::default();
+        for (object, hash) in ctx.db.all::<(String, String)>("SELECT object, content_hash FROM auto_review_jobs", [])? {
+            existing.entry(object.into_boxed_str()).or_default().insert(hash.into_boxed_str());
         }
-        let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
-        let id = format!("ARJ-{}", ctx.random_uuid());
-        ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
-        match state {
-            "queued" => {
-                out.queued += 1;
-                append_audit(ctx, AuditInput {
-                    at: now.clone(), actor: "system:auto-review".into(), op: "auto-review.enqueue", object: c.object, new_state: Some("queued".into()), request_id: request_id.into(),
-                    data: json!({ "job": id, "kind": c.kind, "content_hash": c.hash }), ..Default::default()
-                })?;
+        let first = existing.is_empty();
+        for c in list {
+            if existing.get(c.object.as_str()).is_some_and(|hashes| hashes.contains(c.hash.as_str())) {
+                continue;
             }
-            "backlog" => out.backlog += 1,
-            _ => {}
+            let state = if !c.open { "skipped" } else if first { "backlog" } else { "queued" };
+            if !first {
+                // Any newer content hash (open or closed) supersedes older still-queued reviews of the same object.
+                // Remove unstarted zero-spend rows so reverting to an earlier hash can still be queued cleanly;
+                // retain rows with recorded attempts/spend as `skipped` so spend accounting stays exact.
+                ctx.db.run(
+                    "DELETE FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND attempts = 0 AND actual_micros = 0",
+                    params![c.kind, c.object],
+                )?;
+                ctx.db.run(
+                    "UPDATE auto_review_jobs SET state = 'skipped', updated_at = ? WHERE kind = ? AND object = ? AND state = 'queued'",
+                    params![now, c.kind, c.object],
+                )?;
+            }
+            let id = format!("ARJ-{}", ctx.random_uuid());
+            ctx.db.run(INSERT_JOB, params![id, c.kind, c.object, c.hash, state, now, now])?;
+            existing.entry(c.object.clone().into_boxed_str()).or_default().insert(c.hash.clone().into_boxed_str());
+            match state {
+                "queued" => {
+                    out.queued += 1;
+                    append_audit(ctx, AuditInput {
+                        at: now.clone(), actor: "system:auto-review".into(), op: "auto-review.enqueue", object: c.object, new_state: Some("queued".into()), request_id: request_id.into(),
+                        data: json!({ "job": id, "kind": c.kind, "content_hash": c.hash }), ..Default::default()
+                    })?;
+                }
+                "backlog" => out.backlog += 1,
+                _ => {}
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -578,10 +681,31 @@ pub fn spend(ctx: &Ctx, now: Ms) -> Res<Spend> {
 }
 
 /// Why `per_item` µUSD do not fit: "month-cap" or "day-cap".
+/// Refuses cleanly when the remaining day or month budget cannot cover `per_item` so jobs stay `queued`
+/// instead of being dispatched with a tiny clamped budget that causes terminal `auto-review-failed`.
 pub fn budget_check(ctx: &Ctx, per_item: f64, now: Ms) -> Res<Option<&'static str>> {
     let (l, s) = (limits(ctx), spend(ctx, now)?);
-    let over = |spent: f64, key: &str| spent + per_item > js::number_of(l.get(key)) * M;
-    Ok(if over(s.month_micros, "perMonthUsd") { Some("month-cap") } else if over(s.day_micros, "perDayUsd") { Some("day-cap") } else { None })
+    let cap = |key: &str, default: f64| {
+        let v = js::number_of(l.get(key));
+        if v.is_finite() { v * M } else { default * M }
+    };
+    let month_cap = cap("perMonthUsd", PER_MONTH_USD);
+    let day_cap = cap("perDayUsd", PER_DAY_USD);
+    Ok(if s.month_micros + per_item > month_cap {
+        Some("month-cap")
+    } else if s.day_micros + per_item > day_cap {
+        Some("day-cap")
+    } else {
+        None
+    })
+}
+
+/// The per-item budget when it fits inside the remaining day and month caps, or the cap that cannot fit it.
+fn item_budget(ctx: &Ctx, per_item: f64, now: Ms) -> Res<Result<f64, &'static str>> {
+    match budget_check(ctx, per_item, now)? {
+        Some(refused) => Ok(Err(refused)),
+        None => Ok(Ok(per_item)),
+    }
 }
 
 // ---------------------------------------------------------------- job payload
@@ -615,6 +739,29 @@ fn first_author(r: &RecordFile) -> Option<i64> {
     js::integer(r.get("authors").and_then(|a| a.get(0)))
 }
 
+/// Page numbers mentioned in a PDF pin's `symbol` (`"(pp. 7-8, 12)"`, `"p. 109"`), as a sorted comma-separated list.
+fn page_hints_for_pdf(symbol: &str) -> Option<String> {
+    static HINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:pp?|pages?)\.?\s*(\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?(?:\s*(?:,|and|;)\s*\d+(?:\s*[-\x{2013}\x{2014}]\s*\d+)?)*)").unwrap()
+    });
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)(?:\s*[-\x{2013}\x{2014}]\s*(\d+))?").unwrap());
+    let mut pages = std::collections::BTreeSet::new();
+    for caps in HINT.captures_iter(symbol) {
+        let list = caps[1].to_owned();
+        for m in RANGE.captures_iter(&list) {
+            let Some(a) = m[1].parse::<i64>().ok() else { continue };
+            let b = m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(a);
+            if a < 1 || b < a { continue; }
+            for p in a..=b.min(a + 200) {
+                pages.insert(p);
+                if pages.len() >= 200 { break; }
+            }
+            if pages.len() >= 200 { break; }
+        }
+    }
+    (!pages.is_empty()).then(|| pages.into_iter().map(|p| p.to_string()).collect::<Vec<_>>().join(","))
+}
+
 fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
     let pins: HashMap<&str, &RecordFile> = repo.pins.iter().map(|p| (p.id(), p.as_ref())).collect();
     let (mut seen, mut out) = (HashSet::new(), vec![]);
@@ -636,6 +783,11 @@ fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
         if let Some(lines) = lines {
             citation.insert("lines".into(), lines.into());
         }
+        if path.to_ascii_lowercase().ends_with(".pdf")
+            && let Some(pages) = text("symbol").and_then(page_hints_for_pdf)
+        {
+            citation.insert("pages".into(), pages.into());
+        }
         out.push(citation.into());
     }
     out.truncate(20);
@@ -643,9 +795,9 @@ fn citations_for(repo: &RepoContent, r: &RecordFile) -> Vec<Value> {
 }
 
 /// Finding IDs are allocated in order, so a lower number is an earlier finding.
-fn finding_number(id: &str) -> Option<u32> {
+fn finding_number(id: &str) -> Option<u64> {
     let n = id.strip_prefix("FND-")?;
-    (n.len() == 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+    (n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
 /// A finding can only be a duplicate of an earlier one. Without this rule two findings could each be marked a
@@ -654,8 +806,51 @@ pub fn is_earlier_finding(target: &str, own: &str) -> bool {
     finding_number(target).zip(finding_number(own)).is_some_and(|(a, b)| a < b)
 }
 
-fn tokens(s: &str) -> HashSet<String> {
-    s.to_lowercase().split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit()).filter(|w| w.len() > 3).map(str::to_owned).collect()
+const NEIGHBOUR_STOPWORDS: &[&str] = &[
+    "about", "after", "also", "because", "been", "before", "being", "between", "both", "claim", "could", "does",
+    "each", "finding", "from", "have", "into", "issue", "just", "made", "make", "more", "most", "must", "only",
+    "other", "over", "same", "should", "shrincs", "some", "such", "than", "that", "their", "them", "then",
+    "there", "these", "they", "this", "those", "through", "under", "used", "using", "very", "when", "where",
+    "which", "while", "will", "with", "without", "would",
+];
+
+fn tokens(s: &str) -> BTreeSet<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit())
+        .filter(|w| w.len() > 3 && NEIGHBOUR_STOPWORDS.binary_search(w).is_err())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn record_targets(r: &RecordFile) -> HashSet<String> {
+    r.get("targets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn record_pin_paths(r: &RecordFile) -> HashSet<(String, String)> {
+    r.get("pins")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p.get("pin")?.as_str()?.to_owned(), p.get("path")?.as_str()?.to_owned())))
+        .collect()
+}
+
+fn set_jaccard<T: Eq + std::hash::Hash>(a: &HashSet<T>, b: &HashSet<T>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.iter().filter(|x| b.contains(*x)).count();
+    if inter == 0 {
+        return 0.0;
+    }
+    let union = a.len() + b.len() - inter;
+    inter as f64 / union.max(1) as f64
 }
 
 /// `String(v ?? "")`.
@@ -663,77 +858,613 @@ fn text_of(r: &RecordFile, key: &str) -> String {
     r.get(key).filter(|v| !v.is_null()).map_or_else(String::new, |v| js::string_of(Some(v)))
 }
 
-fn neighbours(ctx: &Ctx, repo: &RepoContent, own: &str, text: &str) -> Vec<Value> {
+/// What `neighbours` compares of a finding. Made once per content.
+struct NeighbourEntry {
+    id: String,
+    num: Option<u64>,
+    author: Option<i64>,
+    text: String,
+    tokens: BTreeSet<String>,
+    targets: HashSet<String>,
+    pins: HashSet<(String, String)>,
+}
+
+/// Pure-content neighbour features and inverted posting lists, built once per `RepoContent`.
+struct NeighbourIndex {
+    entries: Vec<Arc<NeighbourEntry>>,
+    by_token: FxHashMap<String, Vec<usize>>,
+    by_target: FxHashMap<String, Vec<usize>>,
+    by_pin: FxHashMap<(String, String), Vec<usize>>,
+}
+
+impl NeighbourIndex {
+    /// One entry for each of `repo.findings`, in their order, with inverted indexes so `neighbours()`
+    /// only visits candidates sharing at least one token, target, or pinned path.
+    fn of(repo: &RepoContent) -> NeighbourIndex {
+        let mut entries = Vec::with_capacity(repo.findings.len());
+        let mut by_token: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut by_target: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut by_pin: FxHashMap<(String, String), Vec<usize>> = FxHashMap::default();
+        for (idx, b) in repo.findings.iter().enumerate() {
+            let f = b.finding.as_ref();
+            let text = format!("{}\n{}", js::slice(&text_of(f, "title"), 0, 240), js::slice(&text_of(f, "claim"), 0, 800));
+            let toks = tokens(&text);
+            let targets = record_targets(f);
+            let pins = record_pin_paths(f);
+            for w in &toks {
+                by_token.entry(w.clone()).or_default().push(idx);
+            }
+            for t in &targets {
+                by_target.entry(t.clone()).or_default().push(idx);
+            }
+            for p in &pins {
+                by_pin.entry(p.clone()).or_default().push(idx);
+            }
+            entries.push(Arc::new(NeighbourEntry {
+                id: f.id().to_owned(),
+                num: finding_number(f.id()),
+                author: first_author(f),
+                text,
+                tokens: toks,
+                targets,
+                pins,
+            }));
+        }
+        NeighbourIndex { entries, by_token, by_target, by_pin }
+    }
+}
+
+/// Cheap O(1)/O(log N) DB stamp covering every table that can alter `derive_finding(b, &dctx)?.state`.
+#[derive(Clone, PartialEq, Eq)]
+struct NeighbourStateKey {
+    desig_ver: (i64, i64, String, i64),
+    promoted_ver: (i64, String),
+    non_desig_ver: (i64, i64, i64),
+}
+
+crate::row! {
+    #[derive(PartialEq, Eq)]
+    struct FindingDesigStamp {
+        object: String,
+        verdict: String,
+        severity: Option<String>,
+        duplicate_of: Option<String>,
+        effect: String,
+        confirmed_by: Option<String>,
+        prover_verified_by: Option<String>,
+        proof_related: i64,
+        finding_hash: Option<String>,
+    }
+}
+
+/// Cached finding eligibility and token document frequencies across `build_job()` calls.
+/// Amortizes `derive_ctx` + `derive_finding` to O(1) on cache hits and O(|changed|) on incremental designation updates.
+struct NeighbourStateSnapshot {
+    repo: Arc<RepoContent>,
+    key: NeighbourStateKey,
+    eligible: Vec<bool>,
+    eligible_count: usize,
+    df: FxHashMap<String, usize>,
+    desig_rows: FxHashMap<String, FindingDesigStamp>,
+}
+
+#[derive(Default)]
+struct NeighbourStateCache(Mutex<Option<Arc<NeighbourStateSnapshot>>>);
+
+const MAX_NEIGHBOUR_INCREMENTAL_PATCH: usize = 64;
+
+fn is_eligible_neighbour_state(state: &str) -> bool {
+    !matches!(state, "withdrawn" | "refuted" | "duplicate" | "out-of-scope" | "intake-rejected")
+}
+
+fn neighbour_state_key(ctx: &Ctx) -> Res<NeighbourStateKey> {
+    let audit_seq = ctx.db.get::<i64>(
+        "SELECT MAX(s) FROM (
+            SELECT COALESCE(MAX(seq), 0) AS s FROM audit WHERE op = 'auto-review.designate'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.confirm'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.prover-verified'
+            UNION ALL SELECT COALESCE(MAX(seq), 0) FROM audit WHERE op = 'auto-review.clear'
+        )",
+        [],
+    )?.unwrap_or(0);
+    let (d_count, d_latest, d_sum) = ctx.db.get::<(i64, String, i64)>(
+        "SELECT COUNT(*),
+            COALESCE(MAX(COALESCE(confirmed_at, prover_verified_at, at)), ''),
+            COALESCE(SUM(
+                LENGTH(object) * 31
+                + LENGTH(verdict) * 7
+                + COALESCE(UNICODE(verdict), 0) * 13
+                + COALESCE(UNICODE(SUBSTR(verdict, 2, 1)), 0) * 17
+                + COALESCE(UNICODE(effect), 0) * 5
+                + COALESCE(UNICODE(severity), 0) * 3
+                + COALESCE(LENGTH(duplicate_of), 0) * 11
+                + COALESCE(LENGTH(confirmed_at), 0) * 19
+                + COALESCE(LENGTH(prover_verified_at), 0) * 23
+                + proof_related * 29
+                + COALESCE(LENGTH(finding_hash), 0) * 37
+            ), 0)
+         FROM designations WHERE kind = 'finding'",
+        [],
+    )?.unwrap_or((0, String::new(), 0));
+    let (p_count, p_latest) = ctx.db.get::<(i64, String)>(
+        "SELECT COUNT(*), COALESCE(MAX(COALESCE(promoted_at, decided_at, created_at)), '') FROM misalignments WHERE state = 'promoted'",
+        [],
+    )?.unwrap_or((0, String::new()));
+    let people_sum = ctx.db.get::<i64>(
+        "SELECT COALESCE(COUNT(*) * 1000003 + SUM(COALESCE(UNICODE(tier), 0) * 7 + COALESCE(UNICODE(SUBSTR(tier, 2, 1)), 0) * 13), 0) FROM people",
+        [],
+    )?.unwrap_or(0);
+    let viol_count = ctx.db.count("SELECT COUNT(*) AS n FROM review_history WHERE violation = 1", [])?;
+    let cluster_sum = ctx.db.get::<i64>(
+        "SELECT COALESCE(COUNT(*) * 1009 + SUM(LENGTH(value)), 0) FROM controls WHERE scope LIKE 'cluster:%'",
+        [],
+    )?.unwrap_or(0);
+    Ok(NeighbourStateKey {
+        desig_ver: (audit_seq, d_count, d_latest, d_sum),
+        promoted_ver: (p_count, p_latest),
+        non_desig_ver: (people_sum, viol_count, cluster_sum),
+    })
+}
+
+fn load_finding_desig_stamps(ctx: &Ctx) -> Res<FxHashMap<String, FindingDesigStamp>> {
+    let rows = ctx.db.all::<FindingDesigStamp>(
+        "SELECT object, verdict, severity, duplicate_of, effect, confirmed_by, prover_verified_by, proof_related, finding_hash
+         FROM designations WHERE kind = 'finding'",
+        [],
+    )?;
+    Ok(rows.into_iter().map(|r| (r.object.clone(), r)).collect())
+}
+
+fn neighbour_state(ctx: &Ctx, repo: &Arc<RepoContent>, index: &NeighbourIndex) -> Res<Arc<NeighbourStateSnapshot>> {
+    let key = neighbour_state_key(ctx)?;
+    let cache = ctx.app.state.get(NeighbourStateCache::default);
+    let prev = {
+        let guard = cache.0.lock();
+        if let Some(hit) = guard.as_ref().filter(|s| Arc::ptr_eq(&s.repo, repo) && s.key == key) {
+            return Ok(hit.clone());
+        }
+        guard.clone()
+    };
+
+    let desig_rows = load_finding_desig_stamps(ctx)?;
+    // Incremental patch when only a small batch of finding designations changed (common during live sweeps).
+    if let Some(prev) = prev.as_ref().filter(|s| {
+        Arc::ptr_eq(&s.repo, repo) && s.key.promoted_ver == key.promoted_ver && s.key.non_desig_ver == key.non_desig_ver
+    }) {
+        let mut changed: Vec<&str> = Vec::new();
+        for (id, stamp) in &desig_rows {
+            if prev.desig_rows.get(id) != Some(stamp) {
+                changed.push(id.as_str());
+            }
+        }
+        for id in prev.desig_rows.keys() {
+            if !desig_rows.contains_key(id) {
+                changed.push(id.as_str());
+            }
+        }
+        if changed.len() <= MAX_NEIGHBOUR_INCREMENTAL_PATCH {
+            let mut eligible = prev.eligible.clone();
+            let mut eligible_count = prev.eligible_count;
+            let mut df = prev.df.clone();
+            if !changed.is_empty() {
+                let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
+                let find_idx = finding_index(repo);
+                for id in changed {
+                    let Some(&(first, last)) = find_idx.0.get(id) else { continue };
+                    for (i, elig) in eligible.iter_mut().enumerate().take(last + 1).skip(first) {
+                        let b = &repo.findings[i];
+                        if b.finding.id() != id {
+                            continue;
+                        }
+                        let now_eligible = b.withdrawal.is_none() && is_eligible_neighbour_state(&derive_finding(b, &dctx)?.state);
+                        if *elig != now_eligible {
+                            *elig = now_eligible;
+                            if now_eligible {
+                                eligible_count += 1;
+                                for w in &index.entries[i].tokens {
+                                    *df.entry(w.clone()).or_default() += 1;
+                                }
+                            } else {
+                                eligible_count = eligible_count.saturating_sub(1);
+                                for w in &index.entries[i].tokens {
+                                    if let Some(c) = df.get_mut(w) {
+                                        *c = c.saturating_sub(1);
+                                        if *c == 0 {
+                                            df.remove(w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let snap = Arc::new(NeighbourStateSnapshot { repo: repo.clone(), key, eligible, eligible_count, df, desig_rows });
+            *cache.0.lock() = Some(snap.clone());
+            return Ok(snap);
+        }
+    }
+
+    // Cold build once per repo import or bulk state change.
+    let dctx = memoized_reads(derive_ctx(ctx, Some(repo))?);
+    let mut eligible = vec![false; repo.findings.len()];
+    let mut eligible_count = 0usize;
+    let mut df: FxHashMap<String, usize> = FxHashMap::default();
+    for (i, (b, entry)) in repo.findings.iter().zip(&index.entries).enumerate() {
+        if b.withdrawal.is_some() {
+            continue;
+        }
+        if is_eligible_neighbour_state(&derive_finding(b, &dctx)?.state) {
+            eligible[i] = true;
+            eligible_count += 1;
+            for w in &entry.tokens {
+                *df.entry(w.clone()).or_default() += 1;
+            }
+        }
+    }
+    let snap = Arc::new(NeighbourStateSnapshot { repo: repo.clone(), key, eligible, eligible_count, df, desig_rows });
+    *cache.0.lock() = Some(snap.clone());
+    Ok(snap)
+}
+
+/// Cached `policy/severity.yaml` text per checkout root on `repo.memo`, avoiding disk reads on every `build_job`.
+#[derive(Default)]
+struct SeverityPolicyCache(Mutex<HashMap<String, String>>);
+
+fn severity_policy_text(ctx: &Ctx, repo: &RepoContent) -> String {
+    let cache = repo.memo.get(SeverityPolicyCache::default);
+    let mut guard = cache.0.lock();
+    if let Some(hit) = guard.get(ctx.repo_root.as_ref()) {
+        return hit.clone();
+    }
+    let text = match crate::checker::loader::read_content(std::path::Path::new(&*ctx.repo_root), "policy/severity.yaml") {
+        Ok(b) => truncate_json_bytes(&js::from_utf8(&b), 20_000).to_owned(),
+        Err(_) => "(policy/severity.yaml unavailable)".into(),
+    };
+    guard.insert(ctx.repo_root.to_string(), text.clone());
+    text
+}
+
+fn neighbours(ctx: &Ctx, repo: &Arc<RepoContent>, own: &str, own_record: &RecordFile, text: &str) -> Res<Vec<Arc<NeighbourEntry>>> {
+    let Some(own_num) = finding_number(own) else { return Ok(vec![]) };
+    // Ordered, so that the sums below add up in the same order each time.
     let mine = tokens(text);
-    // Only earlier findings are offered as duplicate candidates (see `is_earlier_finding`).
-    let mut near: Vec<(f64, &RecordFile, String)> = repo.findings.iter().map(|b| b.finding.as_ref()).filter(|f| f.id() != own && is_earlier_finding(f.id(), own)).map(|f| {
-        let t = format!("{}\n{}", js::slice(&text_of(f, "title"), 0, 240), js::slice(&text_of(f, "claim"), 0, 800));
-        let other = tokens(&t);
-        let shared = mine.iter().filter(|w| other.contains(*w)).count();
-        (shared as f64 / mine.len().min(other.len()).max(1) as f64, f, t)
-    }).collect();
-    near.sort_by(|a, b| b.0.total_cmp(&a.0));
-    near.into_iter().take(5).map(|(_, f, t)| json!({ "id": f.id(), "text": envelope(ctx, &t, f.id(), first_author(f), None) })).collect()
+    let own_targets = record_targets(own_record);
+    let own_pins = record_pin_paths(own_record);
+    let index = repo.memo.get(|| NeighbourIndex::of(repo));
+    let state = neighbour_state(ctx, repo, &index)?;
+
+    // Gather only earlier eligible candidates sharing at least one token, target, or pinned file via inverted indexes.
+    let mut candidate_idxs: FxHashSet<usize> = FxHashSet::default();
+    let mut add_list = |list: &[usize]| {
+        for &idx in list {
+            if state.eligible[idx] {
+                let f = &index.entries[idx];
+                if f.id != own && f.num.is_some_and(|n| n < own_num) {
+                    candidate_idxs.insert(idx);
+                }
+            }
+        }
+    };
+    for w in &mine {
+        if let Some(list) = index.by_token.get(w) {
+            add_list(list);
+        }
+    }
+    for t in &own_targets {
+        if let Some(list) = index.by_target.get(t) {
+            add_list(list);
+        }
+    }
+    for p in &own_pins {
+        if let Some(list) = index.by_pin.get(p) {
+            add_list(list);
+        }
+    }
+    if candidate_idxs.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let own_in_eligible = finding_index(repo).0.get(own).is_some_and(|&(first, _)| state.eligible.get(first).copied().unwrap_or(false));
+    let total_docs = state.eligible_count + usize::from(!own_in_eligible);
+    let idf = |w: &str| -> f64 {
+        let mut count = state.df.get(w).copied().unwrap_or(0);
+        if !own_in_eligible && mine.contains(w) {
+            count += 1;
+        }
+        ((total_docs as f64 + 1.0) / (count.max(1) as f64 + 1.0)).ln() + 1.0
+    };
+    let mut near: Vec<(f64, &Arc<NeighbourEntry>)> = candidate_idxs
+        .into_iter()
+        .filter_map(|idx| {
+            let f = &index.entries[idx];
+            let mut inter_w = 0.0;
+            let mut union_w = 0.0;
+            for w in &mine {
+                let weight = idf(w);
+                union_w += weight;
+                if f.tokens.contains(w) {
+                    inter_w += weight;
+                }
+            }
+            for w in &f.tokens {
+                if !mine.contains(w) {
+                    union_w += idf(w);
+                }
+            }
+            let text_score = if union_w > 0.0 { inter_w / union_w } else { 0.0 };
+            let target_bonus = 0.25 * set_jaccard(&own_targets, &f.targets);
+            let pin_bonus = 0.35 * set_jaccard(&own_pins, &f.pins);
+            let score = text_score + target_bonus + pin_bonus;
+            (score > 0.0).then_some((score, f))
+        })
+        .collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    Ok(near.into_iter().take(5).map(|(_, f)| f.clone()).collect())
+}
+
+fn json_char_len(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn json_encoded_len(s: &str) -> usize {
+    s.chars().map(json_char_len).sum()
+}
+
+/// Longest valid UTF-8 prefix of `s` whose serialized JSON string body length is <= `max_json_bytes`.
+fn truncate_json_bytes(s: &str, max_json_bytes: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, c) in s.char_indices() {
+        let clen = json_char_len(c);
+        if used + clen > max_json_bytes {
+            break;
+        }
+        used += clen;
+        end = idx + c.len_utf8();
+    }
+    &s[..end]
 }
 
 /// A record as the reviewer reads it: front matter as JSON, then the body.
-fn record_text(r: &RecordFile, cap: usize) -> String {
-    js::slice(&format!("---\n{}\n---\n{}", js::stringify_indented(&r.data, 1), r.body), 0, cap).into_owned()
+fn record_text(r: &RecordFile, max_json_bytes: usize) -> String {
+    let full = format!("---\n{}\n---\n{}", js::stringify_indented(&r.data, 1), r.body);
+    truncate_json_bytes(&full, max_json_bytes).to_owned()
 }
 
-fn swarm_reviews_for_job(ctx: &Ctx, b: &FindingBundle) -> Res<Vec<Value>> {
-    let reviews = counted_swarm_reviews(b, &derive_ctx_without_designations(ctx, ctx.repo.as_ref()))?;
-    Ok(reviews.iter().map(|r| {
-        let author = first_author(r);
-        json!({
-            "id": r.id(), "reviewer": author, "verdict": text_of(r, "verdict"), "severity": r.get("severity_assessment").and_then(|s| s.get("level")).and_then(Value::as_str),
-            "confidence": r.get("reviewer_confidence").filter(|c| c.is_number()), "reproduction": r.str("reproduction"), "duplicate_of": r.str("duplicate_of"),
-            "created": text_of(r, "created"), "text": envelope(ctx, &record_text(r, 12_000), r.id(), author, None),
+const MAX_JOB_REVIEWS: usize = 16;
+/// Fair-share byte cap applied to the finding's own `record` BEFORE trimming neighbours, mirror feedback,
+/// attestations, or swarm reviews so an attacker-padded 120 KB finding cannot evict adversarial evidence.
+const RECORD_FAIR_SHARE_BYTES: usize = 48_000;
+
+struct RawReview {
+    id: String,
+    reviewer: Option<i64>,
+    verdict: String,
+    severity: Option<String>,
+    confidence: Option<Value>,
+    reproduction: Option<String>,
+    duplicate_of: Option<String>,
+    narrower_claim: Option<String>,
+    evidence_receipts: Vec<String>,
+    created: String,
+    text: String,
+}
+
+fn compact_receipt_summary(r: &RecordFile) -> Vec<String> {
+    let clean = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect() };
+    r.get("evidence_receipts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(8)
+        .filter_map(|item| {
+            let method = clean(item.get("method")?.as_str()?);
+            let result = clean(item.get("result")?.as_str()?);
+            (!method.is_empty() && !result.is_empty()).then(|| format!("{method}:{result}"))
         })
-    }).collect())
+        .collect()
+}
+
+/// Select up to `limit` review indices in verdict-diversity-first order: at least one latest review per
+/// distinct verdict, then remaining newest reviews (breaking ties by descending ID).
+fn select_diverse_review_indices(reviews: &[RawReview], limit: usize) -> Vec<usize> {
+    if reviews.len() <= limit {
+        return (0..reviews.len()).collect();
+    }
+    let mut order: Vec<usize> = (0..reviews.len()).collect();
+    order.sort_by(|&a, &b| reviews[b].created.cmp(&reviews[a].created).then_with(|| reviews[b].id.cmp(&reviews[a].id)));
+    let mut picked: Vec<usize> = Vec::with_capacity(limit);
+    let mut seen_verdicts: HashSet<&str> = HashSet::new();
+    for &idx in &order {
+        if picked.len() >= limit {
+            break;
+        }
+        if seen_verdicts.insert(reviews[idx].verdict.as_str()) {
+            picked.push(idx);
+        }
+    }
+    for &idx in &order {
+        if picked.len() >= limit {
+            break;
+        }
+        if !picked.contains(&idx) {
+            picked.push(idx);
+        }
+    }
+    picked
+}
+
+fn raw_reviews_for_job(ctx: &Ctx, b: &FindingBundle) -> Res<Vec<RawReview>> {
+    let reviews = counted_swarm_reviews(b, &derive_ctx_without_designations(ctx, ctx.repo.as_ref()))?;
+    let all: Vec<RawReview> = reviews
+        .iter()
+        .map(|r| {
+            let verdict = text_of(r, "verdict");
+            let narrower_claim = (verdict == "valid-narrower")
+                .then(|| r.str("narrower_claim").map(js::trim).filter(|s| !s.is_empty()).map(|s| truncate_json_bytes(s, 1_000).to_owned()))
+                .flatten();
+            RawReview {
+                id: r.id().to_owned(),
+                reviewer: first_author(r),
+                verdict,
+                severity: r.get("severity_assessment").and_then(|s| s.get("level")).and_then(Value::as_str).map(str::to_owned),
+                confidence: r.get("reviewer_confidence").filter(|c| c.is_number()).cloned(),
+                reproduction: r.str("reproduction").map(str::to_owned),
+                duplicate_of: r.str("duplicate_of").map(str::to_owned),
+                narrower_claim,
+                evidence_receipts: compact_receipt_summary(r),
+                created: text_of(r, "created"),
+                text: record_text(r, 12_000),
+            }
+        })
+        .collect();
+    if all.len() <= MAX_JOB_REVIEWS {
+        return Ok(all);
+    }
+    let mut picked = select_diverse_review_indices(&all, MAX_JOB_REVIEWS);
+    picked.sort_unstable();
+    let mut out = Vec::with_capacity(picked.len());
+    let mut indexed: HashMap<usize, RawReview> = all.into_iter().enumerate().collect();
+    for idx in picked {
+        if let Some(r) = indexed.remove(&idx) {
+            out.push(r);
+        }
+    }
+    Ok(out)
+}
+
+fn review_to_json(ctx: &Ctx, r: &RawReview, body_cap: usize, narrower_cap: usize) -> Value {
+    let body = truncate_json_bytes(&r.text, body_cap);
+    let mut obj = json!({
+        "id": r.id,
+        "reviewer": r.reviewer,
+        "verdict": r.verdict,
+        "severity": r.severity,
+        "confidence": r.confidence,
+        "reproduction": r.reproduction,
+        "duplicate_of": r.duplicate_of,
+        "created": r.created,
+        "text": envelope(ctx, body, &r.id, r.reviewer, None),
+    });
+    if let Some(nc) = r.narrower_claim.as_deref() {
+        let trimmed = truncate_json_bytes(nc, narrower_cap);
+        if !trimmed.is_empty() {
+            obj["narrower_claim"] = envelope(ctx, trimmed, &format!("{}#narrower_claim", r.id), r.reviewer, None);
+        }
+    }
+    if !r.evidence_receipts.is_empty() {
+        obj["evidence_receipts"] = json!(r.evidence_receipts);
+    }
+    obj
+}
+
+struct RawAttestation {
+    job_type: String,
+    status: String,
+    exit_code: i64,
+    duration_s: i64,
+    toolchain_digest: Option<String>,
+    check_url: Option<String>,
+    at: String,
+    log_excerpt: String,
+}
+
+fn attestation_to_json(ctx: &Ctx, object: &str, a: &RawAttestation, log_cap: usize) -> Value {
+    let label = format!("{object}:{}", a.job_type);
+    let excerpt = truncate_json_bytes(&a.log_excerpt, log_cap);
+    json!({
+        "job_type": a.job_type,
+        "status": a.status,
+        "exit_code": a.exit_code,
+        "duration_s": a.duration_s,
+        "toolchain_digest": a.toolchain_digest,
+        "check_url": a.check_url,
+        "at": a.at,
+        "log_excerpt": envelope(ctx, excerpt, &label, None, None),
+    })
+}
+
+fn mirror_tier_rank(r: &MirrorFeedbackRow) -> u8 {
+    if r.authoritative == 1 {
+        0
+    } else if r.actor_tier == "trusted" {
+        1
+    } else {
+        2
+    }
+}
+
+fn mirror_row_to_json(ctx: &Ctx, r: &MirrorFeedbackRow, boundary: &str, body_cap: usize) -> Value {
+    let trimmed = truncate_json_bytes(&r.body, body_cap);
+    let body = (!js::trim(trimmed).is_empty()).then(|| envelope(ctx, trimmed, &r.id, Some(r.actor_github_id), Some(boundary)));
+    json!({
+        "id": r.id,
+        "actor_login": r.actor_login,
+        "actor_tier": r.actor_tier,
+        "authoritative": r.authoritative == 1,
+        "usefulness": r.usefulness,
+        "disposition": r.disposition,
+        "severity_signal": r.severity_signal,
+        "at": r.created_at,
+        "text": body,
+    })
+}
+
+fn neighbour_to_json(ctx: &Ctx, n: &NeighbourEntry, body_cap: usize) -> Value {
+    let trimmed = truncate_json_bytes(&n.text, body_cap);
+    json!({ "id": n.id, "text": envelope(ctx, trimmed, &n.id, n.author, None) })
 }
 
 /// The `AutoReviewJob` sent to the Lambda. `now` defaults to `ctx.now()`.
 pub fn build_job(ctx: &Ctx, j: &JobRow, budget_micros: f64, now: Ms) -> Res<Value> {
-    let repo = ctx.repo.as_deref().ok_or_else(|| Error::Internal("no content imported".into()))?;
+    let repo = ctx.repo.as_ref().ok_or_else(|| Error::Internal("no content imported".into()))?;
     let bundle = if j.kind == "finding" { bundle_of(repo, &j.object) } else { None };
     let record = match bundle { Some(b) => Some(&b.finding), None => repo.nodes.iter().find(|n| n.str("id") == Some(&j.object)) };
     let record = record.ok_or_else(|| Error::Internal(format!("object {} not in content", j.object)))?;
     let author = first_author(record);
     let text = record_text(record, 120_000);
-    let severity_policy = match crate::checker::loader::read_content(std::path::Path::new(&*ctx.repo_root), "policy/severity.yaml") {
-        Ok(b) => js::slice(&js::from_utf8(&b), 0, 20_000).into_owned(),
-        Err(_) => "(policy/severity.yaml unavailable)".into(),
-    };
+    let severity_policy = severity_policy_text(ctx, repo);
     // Each envelope draws a boundary: reviews, attestations, mirror_feedback, record, neighbours.
-    let reviews = match bundle { Some(b) => swarm_reviews_for_job(ctx, b)?, None => vec![] };
+    let raw_reviews = match bundle { Some(b) => raw_reviews_for_job(ctx, b)?, None => vec![] };
+    let reviews: Vec<Value> = raw_reviews.iter().map(|r| review_to_json(ctx, r, 12_000, 1_000)).collect();
     let finding_hash = bundle.map(finding_content_hash);
     let mut match_hashes: Vec<&str> = vec![j.content_hash.as_str()];
     if let Some(fh) = finding_hash.as_deref() {
         match_hashes.push(fh);
     }
-    let attestations: Vec<Value> = attestations_for_object(ctx, &j.object, Some(&match_hashes))?.into_iter().map(|a| {
-        let label = format!("{}:{}", j.object, a.job_type);
-        json!({
-            "job_type": a.job_type,
-            "status": a.status,
-            "exit_code": a.exit_code,
-            "duration_s": a.duration_s,
-            "toolchain_digest": a.toolchain_digest,
-            "check_url": a.check_url,
-            "at": a.at,
-            "log_excerpt": envelope(ctx, &a.log_excerpt, &label, None, None),
+    let raw_attestations: Vec<RawAttestation> = attestations_for_object(ctx, &j.object, Some(&match_hashes))?
+        .into_iter()
+        .map(|a| RawAttestation {
+            job_type: a.job_type,
+            status: a.status,
+            exit_code: a.exit_code,
+            duration_s: a.duration_s,
+            toolchain_digest: a.toolchain_digest,
+            check_url: a.check_url,
+            at: a.at,
+            log_excerpt: a.log_excerpt,
         })
-    }).collect();
-    let feedback = if bundle.is_some() { mirror_view_for_finding(ctx, &j.object, None)?.feedback } else { vec![] };
+        .collect();
+    let attestations: Vec<Value> = raw_attestations.iter().map(|a| attestation_to_json(ctx, &j.object, a, 16_000)).collect();
+    let mut raw_feedback: Vec<MirrorFeedbackRow> = if bundle.is_some() { mirror_feedback_rows_for_finding(ctx, &j.object)? } else { vec![] };
+    // Prioritize authoritative maintainer/implementer feedback before trusted and community rows (keeping newest-first within each tier).
+    raw_feedback.sort_by_key(mirror_tier_rank);
+    raw_feedback.truncate(10);
+    let mirror_boundary = (!raw_feedback.is_empty()).then(|| new_boundary(ctx));
+    let raw_neighbours = if j.kind == "finding" {
+        neighbours(ctx, repo, &j.object, record, &format!("{}\n{}", js::string_of(record.get("title")), text_of(record, "claim")))?
+    } else {
+        vec![]
+    };
     let mut job = json!({
         "job_id": j.id, "kind": j.kind, "object": j.object, "content_hash": j.content_hash, "record": envelope(ctx, &text, &j.object, author, None),
         "citations": citations_for(repo, record),
-        "neighbours": if j.kind == "finding" {
-            neighbours(ctx, repo, &j.object, &format!("{}\n{}", js::string_of(record.get("title")), text_of(record, "claim")))
-        } else {
-            vec![]
-        },
+        "neighbours": raw_neighbours.iter().map(|n| neighbour_to_json(ctx, n, 1_200)).collect::<Vec<_>>(),
     });
     if !reviews.is_empty() {
         job["reviews"] = reviews.into();
@@ -741,22 +1472,156 @@ pub fn build_job(ctx: &Ctx, j: &JobRow, budget_micros: f64, now: Ms) -> Res<Valu
     if !attestations.is_empty() {
         job["attestations"] = attestations.into();
     }
-    if !feedback.is_empty() {
-        const FIELDS: [(&str, &str); 9] = [
-            ("id", "id"), ("actor_login", "actor_login"), ("actor_tier", "actor_tier"), ("authoritative", "authoritative"), ("usefulness", "usefulness"), ("disposition", "disposition"),
-            ("severity_signal", "severity_signal"), ("at", "created_at"), ("text", "body"),
-        ];
-        job["mirror_feedback"] = feedback.iter().take(10).map(|m| FIELDS.iter().map(|(k, from)| ((*k).to_owned(), m[*from].clone())).collect::<Object>()).collect::<Vec<_>>().into();
+    if let Some(boundary) = mirror_boundary.as_deref() {
+        job["mirror_feedback"] = raw_feedback.iter().map(|m| mirror_row_to_json(ctx, m, boundary, 16_000)).collect::<Vec<_>>().into();
     }
-    job["severity_policy"] = severity_policy.into();
+    job["severity_policy"] = severity_policy.clone().into();
     job["budget_micros"] = js::num(budget_micros);
     job["model"] = model(ctx).into();
     job["dispatched_at"] = iso(now).into();
-    let bytes = js::byte_len(&js::stringify(&job));
-    if bytes > MAX_LAMBDA_EVENT_BYTES {
-        let trim_by = bytes - MAX_LAMBDA_EVENT_BYTES + 2048;
-        let trimmed = js::slice(&text, 0, js::len(&text).saturating_sub(trim_by).max(4096)).into_owned();
-        job["record"] = envelope(ctx, &trimmed, &j.object, author, None);
+
+    // Enforce strict serialized UTF-8 byte budget (AWS Lambda async Event hard cap is 256 KiB; MAX_LAMBDA_EVENT_BYTES leaves headroom).
+    let fits = |job: &Value| js::byte_len(&js::stringify(job)) <= MAX_LAMBDA_EVENT_BYTES;
+    if !fits(&job) {
+        let mut record_cap = json_encoded_len(&text);
+
+        // Pass 0: Cap an attacker-padded `record` to its bounded fair share (48 KB) FIRST so a large finding body
+        // can never evict duplicate neighbours, authoritative mirror feedback, failing attestations, or refuting reviews.
+        if record_cap > RECORD_FAIR_SHARE_BYTES {
+            record_cap = RECORD_FAIR_SHARE_BYTES;
+            let trimmed = truncate_json_bytes(&text, record_cap);
+            job["record"] = envelope(ctx, trimmed, &j.object, author, None);
+        }
+
+        // Pass 1: Drop non-authoritative mirror_feedback bodies/rows and softly trim neighbour bodies (keeping all neighbours
+        // and all authoritative mirror feedback intact).
+        if !fits(&job) && let Some(boundary) = mirror_boundary.as_deref() {
+            let auth_only: Vec<&MirrorFeedbackRow> = raw_feedback.iter().filter(|m| m.authoritative == 1).collect();
+            if auth_only.len() < raw_feedback.len() {
+                job["mirror_feedback"] = raw_feedback
+                    .iter()
+                    .map(|m| mirror_row_to_json(ctx, m, boundary, if m.authoritative == 1 { 8_000 } else { 0 }))
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            if !fits(&job) && auth_only.len() < raw_feedback.len() {
+                if auth_only.is_empty() {
+                    job.as_object_mut().map(|o| o.remove("mirror_feedback"));
+                } else {
+                    job["mirror_feedback"] = auth_only.iter().map(|m| mirror_row_to_json(ctx, m, boundary, 8_000)).collect::<Vec<_>>().into();
+                }
+            }
+        }
+        if !fits(&job) && !raw_neighbours.is_empty() {
+            job["neighbours"] = raw_neighbours.iter().map(|n| neighbour_to_json(ctx, n, 400)).collect::<Vec<_>>().into();
+        }
+
+        // Pass 2: Soft-trim large attestation logs, swarm review bodies, and authoritative mirror_feedback bodies while
+        // preserving substantive evidence from every section.
+        if !fits(&job) && !raw_attestations.is_empty() {
+            for cap in [4_000usize, 1_500] {
+                if fits(&job) {
+                    break;
+                }
+                job["attestations"] = raw_attestations.iter().map(|a| attestation_to_json(ctx, &j.object, a, cap)).collect::<Vec<_>>().into();
+            }
+        }
+        if !fits(&job) && !raw_reviews.is_empty() {
+            for (body_cap, nc_cap) in [(6_000usize, 500usize), (3_000, 400), (1_500, 300)] {
+                if fits(&job) {
+                    break;
+                }
+                job["reviews"] = raw_reviews.iter().map(|r| review_to_json(ctx, r, body_cap, nc_cap)).collect::<Vec<_>>().into();
+            }
+        }
+        if !fits(&job) && let Some(boundary) = mirror_boundary.as_deref() {
+            let auth_only: Vec<&MirrorFeedbackRow> = raw_feedback.iter().filter(|m| m.authoritative == 1).collect();
+            for cap in [4_000usize, 1_500] {
+                if fits(&job) || auth_only.is_empty() {
+                    break;
+                }
+                job["mirror_feedback"] = auth_only.iter().map(|m| mirror_row_to_json(ctx, m, boundary, cap)).collect::<Vec<_>>().into();
+            }
+        }
+
+        // Pass 3: Shrink `record` further (24 KB -> 12 KB -> 4 KB) before zeroing or dropping evidence sections.
+        for cap in [24_000usize, 12_000, 4_096] {
+            if fits(&job) {
+                break;
+            }
+            if record_cap > cap {
+                record_cap = cap;
+                let trimmed = truncate_json_bytes(&text, record_cap);
+                job["record"] = envelope(ctx, trimmed, &j.object, author, None);
+            }
+        }
+
+        // Pass 4: Aggressively trim evidence bodies while preserving metadata and verdict diversity.
+        if !fits(&job) && !raw_attestations.is_empty() {
+            for cap in [400usize, 0] {
+                if fits(&job) {
+                    break;
+                }
+                job["attestations"] = raw_attestations.iter().map(|a| attestation_to_json(ctx, &j.object, a, cap)).collect::<Vec<_>>().into();
+            }
+            if !fits(&job) && raw_attestations.len() > 3 {
+                job["attestations"] = raw_attestations.iter().take(3).map(|a| attestation_to_json(ctx, &j.object, a, 0)).collect::<Vec<_>>().into();
+            }
+        }
+        if !fits(&job) && !raw_reviews.is_empty() {
+            for (body_cap, nc_cap) in [(600usize, 200usize), (200, 120), (0, 0)] {
+                if fits(&job) {
+                    break;
+                }
+                job["reviews"] = raw_reviews.iter().map(|r| review_to_json(ctx, r, body_cap, nc_cap)).collect::<Vec<_>>().into();
+            }
+            if !fits(&job) && raw_reviews.len() > 4 {
+                // Keep verdict-diversity order (not ID-sorted!) so late refutation/escalation reviews are preserved.
+                let diverse = select_diverse_review_indices(&raw_reviews, 4);
+                job["reviews"] = diverse.into_iter().map(|idx| review_to_json(ctx, &raw_reviews[idx], 0, 0)).collect::<Vec<_>>().into();
+            }
+        }
+        if !fits(&job) && let Some(boundary) = mirror_boundary.as_deref() {
+            let auth_only: Vec<&MirrorFeedbackRow> = raw_feedback.iter().filter(|m| m.authoritative == 1).collect();
+            for cap in [400usize, 0] {
+                if fits(&job) || auth_only.is_empty() {
+                    break;
+                }
+                job["mirror_feedback"] = auth_only.iter().map(|m| mirror_row_to_json(ctx, m, boundary, cap)).collect::<Vec<_>>().into();
+            }
+        }
+        if !fits(&job) && !raw_neighbours.is_empty() {
+            job["neighbours"] = json!([]);
+        }
+
+        // Pass 5: Trim record body down to 0 using exact serialized JSON byte budget if still over.
+        if !fits(&job) {
+            let mut cap = record_cap;
+            while !fits(&job) && cap > 0 {
+                let over = js::byte_len(&js::stringify(&job)).saturating_sub(MAX_LAMBDA_EVENT_BYTES) + 512;
+                cap = cap.saturating_sub(over.max(cap / 2).max(1));
+                let trimmed = truncate_json_bytes(&text, cap);
+                job["record"] = envelope(ctx, trimmed, &j.object, author, None);
+            }
+        }
+
+        // Pass 6: Last-resort eviction of optional sections, keeping `severity_policy` intact until the very end
+        // to preserve Bedrock's static system prompt cache.
+        for key in ["mirror_feedback", "attestations", "reviews"] {
+            if fits(&job) {
+                break;
+            }
+            job.as_object_mut().map(|o| o.remove(key));
+        }
+        if !fits(&job) {
+            job["citations"] = json!([]);
+        }
+        for cap in [2_000usize, 500, 128] {
+            if fits(&job) {
+                break;
+            }
+            job["severity_policy"] = truncate_json_bytes(&severity_policy, cap).into();
+        }
     }
     Ok(job)
 }
@@ -787,9 +1652,69 @@ fn message_of(e: Error) -> Res<String> {
     }
 }
 
-/// A sweep's snapshot can be stale after any invoke. Recheck capacity and spend under the same
-/// SQLite write lock as the claim.
-fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res<Claim> {
+fn report_budget_refusal(ctx: &Ctx, refused: &'static str, now: Ms, at: String) -> Res<Claim> {
+    let key = format!("{}:{refused}", &at[..10]);
+    let last = ctx.app.state.get(LastBudgetAlert::default);
+    if *last.0.lock() != key {
+        let s = spend(ctx, now)?;
+        append_audit(ctx, AuditInput {
+            at, actor: "system:auto-review".into(), op: "auto-review.budget", object: refused.into(), new_state: Some("refused".into()), request_id: "auto-review".into(),
+            data: json!(s), ..Default::default()
+        })?;
+        *last.0.lock() = key;
+        log(ctx, "auto-review-budget-exhausted", &json!({ "refused": refused, "day_micros": js::num(s.day_micros), "month_micros": js::num(s.month_micros) }));
+    }
+    Ok(Claim::Refused(refused))
+}
+
+/// A sweep's snapshot can be stale after any invoke. Precheck capacity/budget and run `build_job`
+/// (which scans `repo.findings` and reads cached policy) outside `BEGIN IMMEDIATE`, then recheck
+/// capacity and spend under the short SQLite write lock of the claim.
+fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Claim> {
+    if in_flight_count(ctx)? as f64 >= max_in_flight {
+        return Ok(Claim::Full);
+    }
+    if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
+        return Ok(Claim::Skip);
+    }
+    let now = ctx.now();
+    let at = iso(now);
+    let budget = match item_budget(ctx, per_item, now)? {
+        Ok(budget) => budget,
+        Err(_) => {
+            return ctx.db.tx(|| {
+                if in_flight_count(ctx)? as f64 >= max_in_flight {
+                    return Ok(Claim::Full);
+                }
+                if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
+                    return Ok(Claim::Skip);
+                }
+                match item_budget(ctx, per_item, now)? {
+                    Err(refused) => report_budget_refusal(ctx, refused, now, at.clone()),
+                    Ok(_) => Ok(Claim::Skip),
+                }
+            });
+        }
+    };
+    // Issue #118161: build the read-only review payload (neighbour index, file reads, 240 KiB JSON) off the
+    // writer lock on a reader connection when one is available so live writes never wait behind payload assembly.
+    let built = match reader {
+        Some(make_reader) => ctx.db.released(|| {
+            let rctx = ctx.app.ctx(make_reader());
+            build_job(&rctx, j, budget, now)
+        }),
+        None => build_job(ctx, j, budget, now),
+    };
+    let mut payload = match built {
+        Ok(p) => p,
+        Err(e) => {
+            fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
+            return Ok(Claim::Skip);
+        }
+    };
+    // The finding record this dispatch sends (`build_job` reads the same `ctx.repo`); the result's
+    // designation is bound to it, not to whatever the finding says when the result arrives.
+    let hash = if j.kind == "finding" { ctx.repo.as_deref().and_then(|r| bundle_of(r, &j.object)).map(finding_content_hash) } else { None };
     ctx.db.tx(|| {
         if in_flight_count(ctx)? as f64 >= max_in_flight {
             return Ok(Claim::Full);
@@ -797,35 +1722,16 @@ fn claim_review(ctx: &Ctx, j: &JobRow, per_item: f64, max_in_flight: f64) -> Res
         if !ctx.db.exists("SELECT 1 AS x FROM auto_review_jobs WHERE id = ? AND state = 'queued' AND updated_at = ?", [&j.id, &j.updated_at])? {
             return Ok(Claim::Skip);
         }
-        let now = ctx.now();
-        let at = iso(now);
-        if let Some(refused) = budget_check(ctx, per_item, now)? {
-            let key = format!("{}:{refused}", &at[..10]);
-            let last = ctx.app.state.get(LastBudgetAlert::default);
-            if *last.0.lock() != key {
-                let s = spend(ctx, now)?;
-                append_audit(ctx, AuditInput {
-                    at, actor: "system:auto-review".into(), op: "auto-review.budget", object: refused.into(), new_state: Some("refused".into()), request_id: "auto-review".into(),
-                    data: json!(s), ..Default::default()
-                })?;
-                *last.0.lock() = key;
-                log(ctx, "auto-review-budget-exhausted", &json!({ "refused": refused, "day_micros": js::num(s.day_micros), "month_micros": js::num(s.month_micros) }));
-            }
-            return Ok(Claim::Refused(refused));
-        }
-        let payload = match build_job(ctx, j, per_item, now) {
-            Ok(p) => p,
-            Err(e) => {
-                fail_job(ctx, j, &message_of(e)?, "auto-review-failed", None)?;
-                return Ok(Claim::Skip);
-            }
+        let budget = match item_budget(ctx, per_item, now)? {
+            Ok(budget) => budget,
+            Err(refused) => return report_budget_refusal(ctx, refused, now, at.clone()),
         };
-        // The finding record this dispatch sends (`build_job` reads the same `ctx.repo` in this transaction); the result's
-        // designation is bound to it, not to whatever the finding says when the result arrives.
-        let hash = if j.kind == "finding" { ctx.repo.as_deref().and_then(|r| bundle_of(r, &j.object)).map(finding_content_hash) } else { None };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("budget_micros".into(), js::num(budget));
+        }
         let claimed = ctx.db.run(
             "UPDATE auto_review_jobs SET state = 'dispatched', attempts = attempts + 1, reserved_micros = ?, day = ?, month = ?, finding_hash = ?, updated_at = ? WHERE id = ? AND state = 'queued'",
-            params![number(per_item), &at[..10], &at[..7], hash, at, j.id],
+            params![number(budget), &at[..10], &at[..7], hash, at, j.id],
         )?;
         Ok(if claimed == 1 { Claim::Claimed { payload, at } } else { Claim::Skip })
     })
@@ -915,34 +1821,46 @@ fn effect_try<T>(r: Res<T>) -> Res<T> {
 /// One sequential dispatch pass. Only the next scheduled pass retries a known transient rejection.
 /// `stopped`: the server is shutting down; the next reservation is left for the restart.
 pub fn dispatch(ctx: &Ctx, stopped: &dyn Fn() -> bool) -> Res<Dispatched> {
+    dispatch_with_reader(ctx, stopped, None)
+}
+
+/// Same as `dispatch`, optionally running read-only `build_job` payload assembly off the writer lock on a reader (#118161).
+pub fn dispatch_with_reader(ctx: &Ctx, stopped: &dyn Fn() -> bool, reader: Option<&dyn Fn() -> crate::db::Db>) -> Res<Dispatched> {
     let mut out = Dispatched::default();
     let Some(rt) = runtime(ctx) else { return Ok(out) };
-    let per_item = js::round(js::number_of(limits(ctx).get("perItemUsd")) * M);
+    let per_item_usd = js::number_of(limits(ctx).get("perItemUsd"));
+    let per_item = js::round((if per_item_usd.is_finite() && per_item_usd > 0.0 { per_item_usd } else { PER_ITEM_USD }) * M);
     let max_in_flight = rt.get("maxInFlight").and_then(Value::as_f64).unwrap_or(DEFAULT_MAX_IN_FLIGHT as f64).max(1.0);
     let function = runtime_text(ctx, "functionName").unwrap_or("");
-    for j in effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))? {
+    let jobs = effect_try(due_jobs(ctx, max_in_flight, &mut out.timed_out))?;
+    ctx.db.yield_lock();
+    for j in jobs {
         // Account for the current invoke, but leave the next reservation for restart.
         if stopped() {
             break;
         }
         // An import during the last invoke may have replaced the content.
         let ctx = &ctx.current();
-        let (payload, at) = match effect_try(claim_review(ctx, &j, per_item, max_in_flight))? {
+        let (payload, at) = match effect_try(claim_review(ctx, &j, per_item, max_in_flight, reader))? {
             Claim::Full => break,
             Claim::Refused(reason) => {
                 out.refused = Some(reason);
                 break;
             }
-            Claim::Skip => continue,
+            Claim::Skip => {
+                ctx.db.yield_lock();
+                continue;
+            }
             Claim::Claimed { payload, at } => (payload, at),
         };
         let model = payload["model"].clone();
+        let reserved = payload["budget_micros"].as_f64().unwrap_or(per_item);
         let (kind, message) = match ctx.try_call("autoReview", "invoke", &[function.into(), payload])? {
             Ok(_) => {
                 // Audit failure is not a transport rejection. The reviewer may already be running.
                 effect_try(append_audit(ctx, AuditInput {
                     at, actor: "system:auto-review".into(), op: "auto-review.dispatch", object: j.object.clone(), prior_state: Some("queued".into()), new_state: Some("dispatched".into()),
-                    request_id: "auto-review".into(), data: json!({ "job": j.id, "reserved_micros": js::num(per_item), "model": model }), ..Default::default()
+                    request_id: "auto-review".into(), data: json!({ "job": j.id, "reserved_micros": js::num(reserved), "model": model }), ..Default::default()
                 }))?;
                 out.dispatched.push(j.id);
                 continue;
@@ -957,10 +1875,15 @@ pub fn dispatch(ctx: &Ctx, stopped: &dyn Fn() -> bool) -> Res<Dispatched> {
         // result or the normal 20-minute expiry. Never overwrite a result received during invoke.
         if kind != FailureKind::Uncertain {
             effect_try(ctx.db.tx(|| {
+                let superseded = kind == FailureKind::Transient && ctx.db.exists(
+                    "SELECT 1 AS x FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND id != ?",
+                    [&j.kind, &j.object, &j.id],
+                )?;
+                let next_state = if superseded { "skipped" } else { "queued" };
                 let released = ctx.db.run(
-                    "UPDATE auto_review_jobs SET state = 'queued', attempts = CASE WHEN ? = 'transient' AND attempts > 0 THEN attempts - 1 ELSE attempts END, reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
+                    "UPDATE auto_review_jobs SET state = ?, attempts = CASE WHEN ? = 'transient' AND attempts > 0 THEN attempts - 1 ELSE attempts END, reserved_micros = 0, day = ?, month = ?, error = ?, updated_at = ?
               WHERE id = ? AND state = 'dispatched' AND updated_at = ?",
-                    params![kind.text(), j.day, j.month, message, at, j.id, at],
+                    params![next_state, kind.text(), j.day, j.month, message, at, j.id, at],
                 )?;
                 if released > 0 && kind == FailureKind::Rejected {
                     fail_job(ctx, &JobRow { updated_at: at.clone(), ..j.clone() }, &format!("invoke rejected: {message}"), "auto-review-failed", Some(0.0))?;
@@ -1004,19 +1927,24 @@ fn retry_timed_out_job(ctx: &Ctx, j: &JobRow) -> Res<bool> {
     let booked = if j.state == "dispatched" { j.reserved_micros } else { 0.0 };
     let attempts = j.attempts.max(1);
     let retried = ctx.db.tx(|| {
+        let superseded = ctx.db.exists(
+            "SELECT 1 AS x FROM auto_review_jobs WHERE kind = ? AND object = ? AND state = 'queued' AND id != ?",
+            [&j.kind, &j.object, &j.id],
+        )?;
+        let next_state = if superseded { "skipped" } else { "queued" };
         let updated = ctx.db.run(
-            "UPDATE auto_review_jobs SET state = 'queued', attempts = ?, reserved_micros = 0, actual_micros = actual_micros + ?, error = ?, updated_at = ?
+            "UPDATE auto_review_jobs SET state = ?, attempts = ?, reserved_micros = 0, actual_micros = actual_micros + ?, error = ?, updated_at = ?
           WHERE id = ? AND state = 'dispatched' AND updated_at = ?",
-            params![attempts, number(booked), "no result before the dispatch timeout", now, j.id, j.updated_at],
+            params![next_state, attempts, number(booked), "no result before the dispatch timeout", now, j.id, j.updated_at],
         )?;
         if updated == 0 {
             return Ok(false);
         }
         append_audit(ctx, AuditInput {
-            at: now, actor: "system:auto-review".into(), op: "auto-review.retry", object: j.object.clone(), prior_state: Some("dispatched".into()), new_state: Some("queued".into()),
+            at: now, actor: "system:auto-review".into(), op: "auto-review.retry", object: j.object.clone(), prior_state: Some("dispatched".into()), new_state: Some(next_state.into()),
             reason: Some("dispatch-timeout".into()), request_id: "auto-review".into(), data: json!({ "job": j.id, "attempt": attempts, "booked_micros": js::num(booked) }),
         })?;
-        Ok(true)
+        Ok(!superseded)
     })?;
     if retried {
         log(ctx, "auto-review-timeout-retry", &json!({ "job": j.id, "object": j.object, "attempt": attempts }));
@@ -1057,6 +1985,7 @@ fn fail_job(ctx: &Ctx, j: &JobRow, error: &str, marker: &str, actual_micros: Opt
 pub fn resettle(ctx: &Ctx, request_id: &str) -> Res<i64> {
     let Some(repo) = &ctx.repo else { return Ok(0) };
     let n = settle_ledger(ctx, repo, request_id)?;
+    ctx.db.yield_lock();
     ctx.db.tx(|| refresh_all_tiers(ctx, request_id))?;
     Ok(n)
 }
@@ -1099,12 +2028,16 @@ pub fn apply_result(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
     let now = ctx.now_iso();
     let model = ev.get("model").and_then(Value::as_str).map_or_else(|| model(ctx).to_owned(), |m| js::slice(m, 0, 200).into_owned());
     let bundle = if finding { repo.and_then(|r| bundle_of(r, &j.object)) } else { None };
+    let node = if !finding { repo.and_then(|r| r.nodes.iter().find(|n| n.str("id") == Some(j.object.as_str()))) } else { None };
     let claimed = bundle.and_then(|b| b.finding.str("claimed_severity"));
     let execution_verified = j.kind == "object" && is_execution_deliverable(&j.object)
         && has_live_passing_attestation(ctx, &j.object, "crosstest", Some(&j.content_hash))?;
     let effect = designation_effect(&j.kind, v.severity.as_deref(), &v.verdict, Some(&j.object), claimed, Some(v.confidence), Some(&v.reasoning), execution_verified);
-    // Prover rule detection from the current content (targets, links, pins), or the model's own flag.
-    let proof_related = bundle.is_some_and(|b| is_proof_related(&b.finding)) || v.proof_related;
+    // Prover rule detection from the current content (PRF-* ID, targets, links, pins), or the model's own flag (SEC-09).
+    let proof_related = j.object.starts_with("PRF-")
+        || bundle.is_some_and(|b| is_proof_related(&b.finding))
+        || node.is_some_and(|n| is_proof_related(n))
+        || v.proof_related;
     // Bind the designation to the finding record the reviewer was sent (recorded at dispatch). A job dispatched before
     // that column existed falls back to the current record.
     let hash = if finding { j.finding_hash.clone().or_else(|| bundle.map(finding_content_hash)) } else { None };
@@ -1189,14 +2122,15 @@ pub fn prover_verified(ctx: &Ctx, object: &str, actor: &str, evidence: &str, req
     }
     let now = ctx.now_iso();
     let evidence = js::slice(js::trim(evidence), 0, 2000);
-    ctx.db.tx(|| {
+    let ledger_posted = ctx.db.tx(|| {
         ctx.db.run("UPDATE designations SET prover_verified_by = ?, prover_verified_at = ?, prover_evidence = ? WHERE object = ?", [actor, &now, &evidence, object])?;
         append_audit(ctx, AuditInput {
             at: now.clone(), actor: actor.into(), op: "auto-review.prover-verified", object: object.into(), prior_state: Some("advisory".into()), new_state: Some("prover-verified".into()),
             reason: Some(js::slice(&evidence, 0, 500).into_owned()), request_id: request_id.into(), data: json!({ "by": actor, "at": now, "evidence": evidence }),
-        })
+        })?;
+        resettle(ctx, request_id)
     })?;
-    Ok(json!({ "object": object, "prover_verified": true, "ledger_posted": resettle(ctx, request_id)? }))
+    Ok(json!({ "object": object, "prover_verified": true, "ledger_posted": ledger_posted }))
 }
 
 /// `shrincs-admin auto-review clear <object>`: withdraw a designation (its effect and ledger entries reverse).
@@ -1266,9 +2200,13 @@ pub fn retry_failed(ctx: &Ctx, object: Option<&str>, dry_run: bool, actor: &str,
 /// `env` is the process environment of the caller: the shrincs-admin CLI builds a context without the
 /// dispatcher runtime, so it reports the configuration the API service would start with (same api.env).
 pub fn auto_review_status(ctx: &Ctx, env: Option<Env>) -> Res<Value> {
-    let cfg = match runtime(ctx) {
-        Some(_) => Some((model(ctx).to_owned(), runtime_text(ctx, "functionName").map(str::to_owned))),
-        None => env.and_then(auto_review_enabled).map(|s| (s.model, Some(s.function_name))),
+    let (cfg, limits_usd) = match runtime(ctx) {
+        Some(_) => (Some((model(ctx).to_owned(), runtime_text(ctx, "functionName").map(str::to_owned))), limits(ctx)),
+        None => {
+            let s = env.and_then(auto_review_enabled);
+            let lim = s.as_ref().map_or_else(|| env.map_or_else(|| limits(ctx), |e| limits_from_env(e).to_json()), |s| s.limits.to_json());
+            (s.map(|s| (s.model, Some(s.function_name))), lim)
+        }
     };
     let states = ctx.db.all::<(String, i64)>("SELECT state, COUNT(*) AS n FROM auto_review_jobs GROUP BY state ORDER BY state", [])?;
     let unconfirmed = ctx.db.all::<DesignationRow>("SELECT * FROM designations WHERE confirmed_by IS NULL ORDER BY object", [])?;
@@ -1283,7 +2221,7 @@ pub fn auto_review_status(ctx: &Ctx, env: Option<Env>) -> Res<Value> {
     let s = spend(ctx, ctx.now())?;
     Ok(json!({
         "enabled": cfg.is_some(), "model": cfg.as_ref().map(|c| &c.0), "function_name": cfg.as_ref().map(|c| &c.1), "jobs": states.into_iter().map(|(s, n)| (s, n.into())).collect::<Object>(),
-        "spend_usd": { "day": js::num(s.day_micros / M), "month": js::num(s.month_micros / M) }, "limits_usd": limits(ctx), "provisional": provisional, "advisory": advisory,
+        "spend_usd": { "day": js::num(s.day_micros / M), "month": js::num(s.month_micros / M) }, "limits_usd": limits_usd, "provisional": provisional, "advisory": advisory,
     }))
 }
 
@@ -1333,4 +2271,381 @@ pub fn replay_auto_review(ctx: &Ctx, e: &AuditEntry) -> Res<bool> {
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::{loader, model::{FindingBundle, RecordFile, RepoContent}},
+        context::{ApiConfig, ApiSecrets, App, CallError, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+        mirror_feedback::{record_mirror_feedback, record_mirror_published},
+    };
+    use std::sync::Arc;
+
+    struct FixedClock;
+    impl Host for FixedClock {
+        fn now(&self) -> Ms { 1_797_400_000_000 }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let i = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            i.to_be_bytes().into_iter().cycle().take(n).collect()
+        }
+    }
+    struct NoOutbound;
+    impl Outbound for NoOutbound {
+        fn call(&self, _: &str, _: &str, _: &[Value]) -> Result<Value, CallError> { unreachable!() }
+    }
+
+    fn make_record(id: &str, data: Value, body: &str) -> Arc<RecordFile> {
+        Arc::new(RecordFile { path: format!("findings/{id}/finding.md"), data, body: body.to_owned() })
+    }
+
+    fn test_ctx_with_repo(repo: RepoContent) -> (Arc<App>, crate::db::Shared, Ctx) {
+        test_ctx_with_flags(repo, Flags::default(), Box::new(NoOutbound))
+    }
+
+    fn test_ctx_with_flags(repo: RepoContent, flags: Flags, outbound: Box<dyn Outbound>) -> (Arc<App>, crate::db::Shared, Ctx) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content {
+            policy: loader::load_policy(root).unwrap().into(),
+            governance: loader::load_governance(root).unwrap().into(),
+            repo: Some(Arc::new(repo)),
+            repo_root: root.to_string_lossy().into_owned().into(),
+        };
+        let app = Arc::new(App::new(
+            Box::new(FixedClock), outbound, Box::new(DiskLoader),
+            ApiConfig::default(), ApiSecrets::default(), flags, content,
+        ));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        (app, db, ctx)
+    }
+
+    struct RecordingOutbound(Arc<Mutex<Vec<Value>>>);
+    impl Outbound for RecordingOutbound {
+        fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError> {
+            if dep == "autoReview" && function == "invoke" {
+                self.0.lock().push(args[1].clone());
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    fn simple_repo(body: &str) -> RepoContent {
+        let finding = FindingBundle {
+            dir: "findings/FND-000010".into(),
+            finding: make_record("FND-000010", json!({
+                "id": "FND-000010", "authors": [10], "title": "Nonce reuse in WOTS+TW signing path",
+                "claim": "Repeated tweak index causes WOTS+TW forgery in signing path.",
+                "claimed_severity": "high", "created": "2026-12-15T00:00:00Z",
+                "targets": ["COD-libshrincs-sign"],
+            }), body),
+            reviews: vec![],
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        };
+        RepoContent { findings: vec![finding], ..Default::default() }
+    }
+
+    #[test]
+    fn caps_default_and_env_overrides_are_positive_finite() {
+        assert_eq!((PER_ITEM_USD, PER_DAY_USD, PER_MONTH_USD), (2.0, 30.0, 800.0));
+        let vars: HashMap<&str, &str> = [
+            ("AUTO_REVIEW_FUNCTION_NAME", "reviewer"),
+            ("AUTO_REVIEW_ITEM_CAP_USD", "1.5"),
+            ("AUTO_REVIEW_DAILY_CAP_USD", " 12.5 "),
+            ("AUTO_REVIEW_MONTHLY_CAP_USD", "500"),
+        ].into_iter().collect();
+        let env = |k: &str| vars.get(k).map(|v| (*v).to_owned());
+        let s = auto_review_enabled(&env).unwrap();
+        assert_eq!((s.function_name.as_str(), s.model.as_str()), ("reviewer", DEFAULT_AUTO_REVIEW_MODEL));
+        assert_eq!(s.limits, AutoReviewLimits { per_item_usd: 1.5, per_day_usd: 12.5, per_month_usd: 500.0 });
+        for bad in ["", "  ", "private-value", "NaN", "inf", "Infinity", "-Infinity", "0", "-1", "1e-10", "1e305", "1e309"] {
+            let vars: HashMap<&str, &str> = [
+                ("AUTO_REVIEW_FUNCTION_NAME", "reviewer"),
+                ("AUTO_REVIEW_ITEM_CAP_USD", bad),
+                ("AUTO_REVIEW_DAILY_CAP_USD", bad),
+                ("AUTO_REVIEW_MONTHLY_CAP_USD", bad),
+            ].into_iter().collect();
+            let env = |k: &str| vars.get(k).map(|v| (*v).to_owned());
+            let s = auto_review_enabled(&env).unwrap();
+            assert_eq!(s.limits, AutoReviewLimits::default(), "{bad:?}");
+        }
+    }
+
+    fn node_repo(body: &str) -> RepoContent {
+        RepoContent {
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/spec/SPEC-000001.md".into(),
+                data: json!({ "id": "SPEC-000001", "authors": [10], "title": "Spec node", "kind": "spec" }),
+                body: body.to_owned(),
+            })],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enqueue_from_import_supersedes_older_queued_jobs_for_same_object() {
+        let base_flags = Flags { auto_review: Some(json!({ "functionName": "reviewer", "model": "m" })), ..Default::default() };
+        let (_app, _db, ctx) = test_ctx_with_flags(node_repo("body one"), base_flags, Box::new(NoOutbound));
+        let first_hash = hash_record(&ctx.repo.as_ref().unwrap().nodes[0]);
+        // An existing row makes the next import queue instead of recording backlog.
+        ctx.db.run(
+            "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES ('ARJ-seed', 'object', 'SPEC-999999', 'seed', 'done', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+        let repo = ctx.repo.clone().unwrap();
+        let e1 = enqueue_from_import(&ctx, &repo, "req-1").unwrap();
+        assert_eq!((e1.queued, e1.backlog), (1, 0));
+        let second = node_repo("body two");
+        let e2 = enqueue_from_import(&ctx, &second, "req-2").unwrap();
+        assert_eq!((e2.queued, e2.backlog), (1, 0));
+        // Unstarted zero-spend row was removed cleanly so reverting to `first_hash` can be queued again.
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "queued");
+        assert_ne!(rows[0].0, first_hash);
+
+        // Reverting back to `first_hash` queues cleanly without UNIQUE collision.
+        let e3 = enqueue_from_import(&ctx, &repo, "req-3").unwrap();
+        assert_eq!((e3.queued, e3.backlog), (1, 0));
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows, vec![(first_hash.clone(), "queued".into())]);
+
+        // A retried queued row with recorded spend is kept as `skipped` (not deleted) so spend accounting stays exact.
+        ctx.db.run("UPDATE auto_review_jobs SET attempts = 1, actual_micros = 50000 WHERE object = 'SPEC-000001'", []).unwrap();
+        let e4 = enqueue_from_import(&ctx, &second, "req-4").unwrap();
+        assert_eq!((e4.queued, e4.backlog), (1, 0));
+        let rows = ctx.db.all::<(String, String)>("SELECT content_hash, state FROM auto_review_jobs WHERE object = 'SPEC-000001' ORDER BY rowid", []).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (first_hash, "skipped".into()));
+        assert_eq!(rows[1].1, "queued");
+    }
+
+    #[test]
+    fn dispatch_refuses_when_remaining_day_or_month_cap_cannot_fit_per_item() {
+        let limits = json!({ "perItemUsd": 2.0, "perDayUsd": 30.0, "perMonthUsd": 800.0 });
+        let flags = Flags { auto_review: Some(json!({ "functionName": "reviewer", "model": "m", "limits": limits })), ..Default::default() };
+        for (spent_micros, spent_day_offset, expected_refusal) in [
+            (29_500_000.0, 0, Some("day-cap")),    // $29.50 spent today of $30/day -> $0.50 left < $2/item -> refuse & keep queued
+            (799_000_000.0, 1, Some("month-cap")), // $799 spent this month of $800/month -> $1 left < $2/item -> refuse & keep queued
+            (28_000_000.0, 0, None),               // $28.00 spent today -> $2.00 left fits per_item -> dispatch
+        ] {
+            let invocations = Arc::new(Mutex::new(Vec::new()));
+            let (_app, _db, ctx) = test_ctx_with_flags(
+                simple_repo("body"),
+                flags.clone(),
+                Box::new(RecordingOutbound(invocations.clone())),
+            );
+            let now = ctx.now();
+            let day = js::utc_day(now);
+            let month = day[..7].to_owned();
+            let spent_day = if spent_day_offset == 0 { day.clone() } else { "1999-01-01".into() };
+            ctx.db.run(
+                "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, actual_micros, day, month, created_at, updated_at) VALUES ('ARJ-spent', 'finding', 'FND-000001', 's', 'done', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                params![number(spent_micros), spent_day, month],
+            ).unwrap();
+            let hash = finding_content_hash(&ctx.repo.as_ref().unwrap().findings[0]);
+            ctx.db.run(
+                "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, created_at, updated_at) VALUES ('ARJ-target', 'finding', 'FND-000010', ?, 'queued', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [&hash],
+            ).unwrap();
+            let out = dispatch(&ctx, &|| false).unwrap();
+            assert_eq!(out.refused, expected_refusal);
+            let invoked = invocations.lock();
+            if expected_refusal.is_some() {
+                assert!(out.dispatched.is_empty());
+                assert!(invoked.is_empty());
+                let state: String = ctx.db.get("SELECT state FROM auto_review_jobs WHERE id = 'ARJ-target'", []).unwrap().unwrap();
+                assert_eq!(state, "queued");
+            } else {
+                assert_eq!(out.dispatched, vec!["ARJ-target".to_owned()]);
+                assert_eq!(invoked.len(), 1);
+                assert_eq!(invoked[0]["budget_micros"].as_f64(), Some(2_000_000.0));
+                let reserved: f64 = ctx.db.get("SELECT reserved_micros FROM auto_review_jobs WHERE id = 'ARJ-target'", []).unwrap().unwrap();
+                assert_eq!(reserved, 2_000_000.0);
+            }
+        }
+    }
+
+    #[test]
+    fn page_hints_extract_page_ranges_from_pdf_symbols() {
+        assert_eq!(page_hints_for_pdf("Section 2.2 H_grind (pp. 7-8, 12), Appendix D.4 (p. 109)"), Some("7,8,12,109".into()));
+        assert_eq!(page_hints_for_pdf("Sections 6.3, 6.6 (pp. 77–78, 82, 85–86)"), Some("77,78,82,85,86".into()));
+        assert_eq!(page_hints_for_pdf("Definition 4.12 and Table 5"), None);
+        assert_eq!(page_hints_for_pdf("Theorem 4.2 and Remark 4.4 (p. 48)"), Some("48".into()));
+    }
+
+    #[test]
+    fn padded_record_does_not_evict_evidence_and_preserves_review_diversity() {
+        let earlier = FindingBundle {
+            dir: "findings/FND-000001".into(),
+            finding: make_record("FND-000001", json!({
+                "id": "FND-000001", "authors": [10], "title": "Nonce reuse in WOTS+TW signing path",
+                "claim": "Repeated tweak index causes WOTS+TW forgery in signing path.",
+                "claimed_severity": "high", "created": "2026-12-15T00:00:00Z",
+                "targets": ["COD-libshrincs-sign"],
+            }), "Earlier finding body"),
+            reviews: vec![],
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        };
+        let mut reviews = Vec::new();
+        for i in 1..=6 {
+            let verdict = match i { 5 => "invalid", 6 => "duplicate-of", _ => "valid" };
+            let mut data = json!({
+                "id": format!("REV-00000{i}"), "authors": [100 + i], "subject": "FND-000002",
+                "verdict": verdict, "created": format!("2026-12-16T0{i}:00:00Z"),
+                "severity_assessment": { "level": "medium" }, "reviewer_confidence": 0.9,
+            });
+            if verdict == "duplicate-of" {
+                data["duplicate_of"] = json!("FND-000001");
+            }
+            reviews.push(Arc::new(RecordFile {
+                path: format!("findings/FND-000002/reviews/REV-00000{i}.md"),
+                data,
+                body: "r".repeat(12_000),
+            }));
+        }
+        let target = FindingBundle {
+            dir: "findings/FND-000002".into(),
+            finding: make_record("FND-000002", json!({
+                "id": "FND-000002", "authors": [20], "title": "Nonce reuse in WOTS+TW signing path variant",
+                "claim": "Repeated tweak index causes WOTS+TW forgery in signing path.",
+                "claimed_severity": "high", "created": "2026-12-16T00:00:00Z",
+                "targets": ["COD-libshrincs-sign"],
+            }), &"P".repeat(120_000)),
+            reviews,
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        };
+        let repo = RepoContent { findings: vec![earlier, target], ..Default::default() };
+        let (_app, _db, ctx) = test_ctx_with_repo(repo);
+
+        // Publish mirror thread (SEC-13) and record authoritative maintainer feedback + community noise.
+        let pub_ev = json!({
+            "finding_id": "FND-000002", "mirror_key": "libshrincs", "mirror_repo": "shrincsnet/libshrincs",
+            "kind": "issue", "github_number": 77, "github_url": "https://github.com/shrincsnet/libshrincs/issues/77",
+            "pinned_commit": "a".repeat(40), "state": "open",
+        });
+        assert_eq!(record_mirror_published(&ctx, pub_ev.as_object().unwrap(), "req-pub").unwrap()["recorded"], true);
+        let auth_ev = json!({
+            "finding_id": "FND-000002", "mirror_key": "libshrincs", "mirror_repo": "shrincsnet/libshrincs",
+            "github_number": 77, "github_event_id": "evt-auth-1", "actor_github_id": 999,
+            "actor_login": "maintainer", "repo_permission": "maintain",
+            "labels": ["shrincs:invalid"], "body": format!("AUTHORITATIVE_MARKER {}", "m".repeat(15_000)),
+        });
+        assert_eq!(record_mirror_feedback(&ctx, auth_ev.as_object().unwrap(), "req-fb").unwrap()["recorded"], true);
+
+        // Insert large failing execution attestations to push initial payload > 240 KB alongside the 120 KB padded record.
+        for (idx, jt) in ["harness-untrusted", "crosstest", "lean-build", "rocq-build"].iter().enumerate() {
+            let marker = if idx == 0 { "FAIL_LOG_MARKER" } else { "EXTRA_FAIL_LOG" };
+            ctx.db.run(
+                "INSERT INTO execution_attestations (object, content_hash, job_type, status, exit_code, duration_s, log_excerpt, at, delivery_key)
+                 VALUES ('FND-000002', 'h1', ?, 'failed', 1, 5, ?, '2026-12-16T10:00:00Z', ?)",
+                params![jt, format!("{marker} {}", "x".repeat(15_000)), format!("dk-{idx}")],
+            ).unwrap();
+        }
+        let job_row = JobRow {
+            id: "ARJ-1".into(), kind: "finding".into(), object: "FND-000002".into(),
+            content_hash: "h1".into(), state: "queued".into(), ..Default::default()
+        };
+        let payload = build_job(&ctx, &job_row, 2_000_000.0, ctx.now()).unwrap();
+        let serialized_len = js::byte_len(&js::stringify(&payload));
+        assert!(serialized_len <= MAX_LAMBDA_EVENT_BYTES, "payload {serialized_len} > {MAX_LAMBDA_EVENT_BYTES}");
+
+        // Attacker-padded record MUST be trimmed first; neighbours, authoritative mirror_feedback, attestations, and reviews survive!
+        let nbrs = payload["neighbours"].as_array().unwrap();
+        assert_eq!(nbrs.len(), 1);
+        assert_eq!(nbrs[0]["id"], "FND-000001");
+        let mfs = payload["mirror_feedback"].as_array().unwrap();
+        assert_eq!(mfs.len(), 1);
+        assert!(mfs[0]["text"]["content"].as_str().unwrap().contains("AUTHORITATIVE_MARKER"));
+        let atts = payload["attestations"].as_array().unwrap();
+        assert_eq!(atts.len(), 4);
+        assert!(atts.iter().any(|a| a["log_excerpt"]["content"].as_str().unwrap().contains("FAIL_LOG_MARKER")));
+        let revs = payload["reviews"].as_array().unwrap();
+        let verdicts: HashSet<&str> = revs.iter().filter_map(|r| r["verdict"].as_str()).collect();
+        assert!(verdicts.contains("invalid") && verdicts.contains("duplicate-of") && verdicts.contains("valid"));
+        // Record was capped from 120 KB down to <= 48 KB fair share.
+        assert!(payload["record"]["content"].as_str().unwrap().len() < 60_000);
+
+        // Also directly test verdict-diversity ordering when capping > 4 reviews.
+        let mut raw_list = Vec::new();
+        for i in 1..=10 {
+            raw_list.push(RawReview {
+                id: format!("REV-{i:06}"), reviewer: Some(i), verdict: "valid".into(),
+                severity: None, confidence: None, reproduction: None, duplicate_of: None,
+                narrower_claim: None, evidence_receipts: vec![], created: format!("2026-12-16T00:{i:02}:00Z"),
+                text: String::new(),
+            });
+        }
+        for (i, v) in [(11, "invalid"), (12, "duplicate-of"), (13, "valid-narrower")] {
+            raw_list.push(RawReview {
+                id: format!("REV-{i:06}"), reviewer: Some(i), verdict: v.into(),
+                severity: None, confidence: None, reproduction: None, duplicate_of: None,
+                narrower_claim: None, evidence_receipts: vec![], created: format!("2026-12-16T01:{i:02}:00Z"),
+                text: String::new(),
+            });
+        }
+        let picked = select_diverse_review_indices(&raw_list, 4);
+        let picked_verdicts: HashSet<&str> = picked.iter().map(|&idx| raw_list[idx].verdict.as_str()).collect();
+        assert_eq!(picked_verdicts, HashSet::from(["valid", "invalid", "duplicate-of", "valid-narrower"]));
+    }
+
+    #[test]
+    fn neighbours_excludes_closed_states_and_caches_with_incremental_patch() {
+        let mk = |id: &str, withdrawn: bool| FindingBundle {
+            dir: format!("findings/{id}"),
+            finding: make_record(id, json!({
+                "id": id, "authors": [10], "title": "Goldilocks modular reduction carry bug",
+                "claim": "Modular reduction overflows on canonical Goldilocks prime limb.",
+                "claimed_severity": "medium", "created": "2026-12-15T00:00:00Z",
+                "targets": ["COD-goldilocks-mod"],
+            }), "body"),
+            reviews: vec![],
+            decisions: vec![],
+            withdrawal: withdrawn.then(|| make_record("WDL-1", json!({"id": "WDL-1"}), "")),
+            evidence: vec![],
+        };
+        let repo = RepoContent {
+            findings: vec![mk("FND-000001", false), mk("FND-000002", true), mk("FND-000003", false), mk("FND-1000001", false)],
+            ..Default::default()
+        };
+        let (_app, _db, ctx) = test_ctx_with_repo(repo);
+        let repo_arc = ctx.repo.as_ref().unwrap();
+        let target = &repo_arc.findings[3].finding;
+        let query_text = "Goldilocks modular reduction carry bug\nModular reduction overflows on canonical Goldilocks prime limb.";
+
+        // 7-digit ID ordering works.
+        assert!(is_earlier_finding("FND-999999", "FND-1000001"));
+        assert!(is_earlier_finding("FND-000001", "FND-1000001"));
+
+        // First call populates cache; withdrawn FND-000002 is excluded, live FND-000001 & FND-000003 are returned.
+        let n1 = neighbours(&ctx, repo_arc, "FND-1000001", target, query_text).unwrap();
+        let ids1: Vec<&str> = n1.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids1, vec!["FND-000001", "FND-000003"]);
+        let snap1 = ctx.app.state.get(NeighbourStateCache::default).0.lock().clone().unwrap();
+
+        // Second call reuses the exact same cached Arc snapshot (O(1) hit, zero derive_finding calls).
+        let n2 = neighbours(&ctx, repo_arc, "FND-1000001", target, query_text).unwrap();
+        assert_eq!(n2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["FND-000001", "FND-000003"]);
+        let snap2 = ctx.app.state.get(NeighbourStateCache::default).0.lock().clone().unwrap();
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+
+        // Designate FND-000003 as `invalid` (refuted); incremental patch updates eligibility immediately.
+        ctx.db.run(
+            "INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at, proof_related)
+             VALUES ('FND-000003', 'finding', 'ARJ-3', 'h3', 'invalid', NULL, 0.9, '[]', 'nope', 'm', 0, 'decides', '2026-12-16T12:00:00Z', 0)",
+            [],
+        ).unwrap();
+        let n3 = neighbours(&ctx, repo_arc, "FND-1000001", target, query_text).unwrap();
+        assert_eq!(n3.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["FND-000001"]);
+    }
 }

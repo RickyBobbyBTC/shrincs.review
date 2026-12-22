@@ -36,16 +36,10 @@ resource "github_issue_label" "this" {
   color       = lookup({ kind = "1d76db", state = "5319e7", sev = "b60205", hygiene = "fbca04", triage = "c5def5", gate = "0e8a16" }, split(":", each.key)[0], "ededed")
 }
 
-# ---------------------------------------------------------------- Ruleset M (main): repo admins bypass (always)
-# Owner decision 2026-12-10 (ADR 0010, 5092 "Update"): the sole maintainer can't satisfy Code Owners review on their
-# own PRs, so the repository Admin role bypasses M always. `bypass_mode = "pull_request"` did not offer the merge
-# option while a merge queue is required. Trade-off: an admin can merge without checks. Mitigations: the org audit
-# log and the post-merge trailer audit (docs/runbooks/creating-main.md).
-# Update 2026-12-12 (ADR 0010): three maintainers hold the Admin role. Platform PRs take another maintainer's
-# approval and the merge queue; this bypass is the fallback only.
-
-resource "github_repository_ruleset" "main" {
-  name        = "M-main"
+# ---------------------------------------------------------------- Ruleset M0 (main immutable history): admin only
+# Split out of M-main so merge-train Integration bypass actors can never delete or force-push main.
+resource "github_repository_ruleset" "main_immutable_history" {
+  name        = "M0-main-immutable-history"
   repository  = local.repo_name
   target      = "branch"
   enforcement = "active"
@@ -66,12 +60,57 @@ resource "github_repository_ruleset" "main" {
   rules {
     deletion         = true
     non_fast_forward = true
+  }
+}
 
+# ---------------------------------------------------------------- Ruleset M (main): repo admins bypass (always)
+# Owner decision 2026-12-10 (ADR 0010, 5092 "Update"): the sole maintainer can't satisfy Code Owners review on their
+# own PRs, so the repository Admin role bypasses M always. `bypass_mode = "pull_request"` did not offer the merge
+# option while a merge queue is required. Trade-off: an admin can merge without checks. Mitigations: the org audit
+# log and the post-merge trailer audit (docs/runbooks/creating-main.md).
+# Update 2026-12-12 (ADR 0010): three maintainers hold the Admin role. Platform PRs take another maintainer's
+# approval and the merge queue; this bypass is the fallback only.
+
+resource "github_repository_ruleset" "main" {
+  name        = "M-main"
+  repository  = local.repo_name
+  target      = "branch"
+  enforcement = "active"
+
+  bypass_actors {
+    actor_id    = 5 # built-in repository role IDs: 2 = maintain, 4 = write, 5 = admin
+    actor_type  = "RepositoryRole"
+    bypass_mode = "always"
+  }
+
+  # Merge-train bypass actors (shrincs-review-queue and/or shrincs-review-train App, ADR 5098 / SEC-23).
+  dynamic "bypass_actors" {
+    for_each = var.merge_train_bypass_app_ids
+    content {
+      actor_id    = bypass_actors.value
+      actor_type  = "Integration"
+      bypass_mode = "always"
+    }
+  }
+
+  conditions {
+    ref_name {
+      include = ["~DEFAULT_BRANCH"]
+      exclude = []
+    }
+  }
+
+  rules {
     pull_request {
-      allowed_merge_methods             = ["squash"] # REQ-541/751: one squash commit keeps the trailers
-      required_approving_review_count   = 0          # approvals are counted by shrincs-gate; CODEOWNERS paths still need maintainers
-      require_code_owner_review         = true
-      dismiss_stale_reviews_on_push     = true
+      allowed_merge_methods           = ["squash"] # REQ-541/751: one squash commit keeps the trailers
+      required_approving_review_count = 0          # approvals are counted by shrincs-gate; CODEOWNERS paths still need maintainers
+      require_code_owner_review       = true
+      dismiss_stale_reviews_on_push   = true
+      # GitHub enforces require_last_push_approval on EVERY PR even when required_approving_review_count = 0,
+      # which rejects all unapproved non-record content PRs (withdrawals, digests, proofs, vectors) from
+      # enqueuePullRequest with UNPROCESSABLE ("New changes require approval from someone other than the last
+      # pusher"). Platform/baseline paths keep fresh non-author CODEOWNERS review via require_code_owner_review
+      # + dismiss_stale_reviews_on_push + shrincs-gate platform-approval-required.
       require_last_push_approval        = false
       required_review_thread_resolution = false
     }
@@ -215,6 +254,34 @@ resource "github_repository_ruleset" "site_current_tag" {
 
   # Maintainers only. site-publish never moves this tag: it replaces the release assets, and site-current.json
   # names the commit (ADR 5091). The release and its tag are created once, before this ruleset or by a maintainer.
+  bypass_actors {
+    actor_id    = data.github_team.maintainers.id
+    actor_type  = "Team"
+    bypass_mode = "always"
+  }
+
+  rules {
+    creation         = true
+    update           = true
+    deletion         = true
+    non_fast_forward = true
+  }
+}
+
+# Catch-all tag protection so compromised contents:write Apps cannot create arbitrary v*/release-* or nested tags (SEC-23).
+resource "github_repository_ruleset" "all_tags" {
+  name        = "T2-protected-tags-all"
+  repository  = local.repo_name
+  target      = "tag"
+  enforcement = "active"
+
+  conditions {
+    ref_name {
+      include = ["~ALL"]
+      exclude = []
+    }
+  }
+
   bypass_actors {
     actor_id    = data.github_team.maintainers.id
     actor_type  = "Team"

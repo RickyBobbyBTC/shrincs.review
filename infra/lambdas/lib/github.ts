@@ -56,15 +56,15 @@ export function assertOrgRepo(repo: string): void {
 export function assertOrgWrite(method: string, pathname: string): void {
   if (READ_METHODS.has(method.toUpperCase())) return;
   const p = pathname.toLowerCase();
-  if (p.startsWith(`/repos/${ALLOWED_OWNER}/`) || p === "/graphql" || p.startsWith("/app/")) return;
+  if (p.startsWith(`/repos/${ALLOWED_OWNER}/`) || p.startsWith(`/orgs/${ALLOWED_OWNER}/`) || p === "/graphql" || p.startsWith("/app/")) return;
   throw new Error(`github: refusing ${method.toUpperCase()} ${pathname} outside the ${ALLOWED_OWNER} organisation (protocol F4)`);
 }
 export const USER_AGENT = "shrincs-review-bot";
 export const DEFAULT_API = "https://api.github.com";
 /** Default per-request HTTP timeout (ms) so a stalled GitHub connection never burns a Lambda's timeout. */
 export const DEFAULT_TIMEOUT_MS = 15_000;
-/** Default per-hop download timeout (ms) for tarballs and release assets. */
-export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30_000;
+/** Default per-hop download timeout (ms) for tarballs and release assets (covers streamed transfer + extraction). */
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
 /** Default cap on a single retry/rate-limit sleep (ms). */
 export const DEFAULT_MAX_WAIT_MS = 8_000;
 
@@ -179,7 +179,7 @@ export interface GitHubClientOptions {
   backoffMs?: number;
   /** Per-attempt HTTP timeout including body reads in milliseconds. Default 15 s. */
   timeoutMs?: number;
-  /** Per-hop download timeout in milliseconds (`AbortSignal.timeout`). Default 30 s. */
+  /** Per-hop download timeout in milliseconds (`AbortSignal.timeout`). Default 120 s. */
   downloadTimeoutMs?: number;
   now?: () => number;
   random?: () => number;
@@ -866,13 +866,90 @@ export class GitHubClient {
     return runHttpClient(this.removeLabelEffect(n, label, options));
   }
 
+  // ---- issue & comment moderation (spam-guard)
+  async deleteIssueComment(commentId: number): Promise<void> {
+    if (!Number.isSafeInteger(commentId) || commentId <= 0) throw new Error("github: expected positive comment id");
+    await this.request("DELETE", this.r(`/issues/comments/${commentId}`), { allow: [404], noRetry: true });
+  }
+
+  async deletePullReviewComment(commentId: number): Promise<void> {
+    if (!Number.isSafeInteger(commentId) || commentId <= 0) throw new Error("github: expected positive review comment id");
+    await this.request("DELETE", this.r(`/pulls/comments/${commentId}`), { allow: [404], noRetry: true });
+  }
+
+  async commentOnIssue(issueNumber: number, body: string): Promise<void> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("github: expected positive issue number");
+    await this.request("POST", this.r(`/issues/${issueNumber}/comments`), { body: { body }, noRetry: true });
+  }
+
+  async updateIssue(
+    issueNumber: number,
+    patch: { title?: string; body?: string; state?: "open" | "closed"; state_reason?: "completed" | "not_planned" | "reopened" | "duplicate" },
+  ): Promise<void> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("github: expected positive issue number");
+    await this.request("PATCH", this.r(`/issues/${issueNumber}`), { body: patch, noRetry: true });
+  }
+
+  async lockIssue(issueNumber: number, lockReason: "off-topic" | "too heated" | "resolved" | "spam" = "spam"): Promise<void> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error("github: expected positive issue number");
+    await this.request("PUT", this.r(`/issues/${issueNumber}/lock`), { body: { lock_reason: lockReason }, allow: [404], noRetry: true });
+  }
+
+  /** GraphQL `minimizeComment` (works on issue comments, PR review comments, and discussion comments). */
+  async minimizeComment(
+    subjectId: string,
+    classifier: "SPAM" | "ABUSE" | "OFF_TOPIC" | "OUTDATED" | "DUPLICATE" | "RESOLVED" = "SPAM",
+  ): Promise<void> {
+    if (!subjectId || typeof subjectId !== "string") throw new Error("github: expected GraphQL node id");
+    const q = `mutation($id: ID!, $classifier: ReportedContentClassifiers!) { minimizeComment(input: { subjectId: $id, classifier: $classifier }) { minimizedComment { isMinimized } } }`;
+    await this.graphql(q, { id: subjectId, classifier }, { noRetry: true });
+  }
+
+  /** GraphQL `deleteDiscussion` (removes a malware Discussion root node; Discussions do not implement Minimizable). */
+  async deleteDiscussion(discussionId: string): Promise<void> {
+    if (!discussionId || typeof discussionId !== "string") throw new Error("github: expected GraphQL discussion node id");
+    const q = `mutation($id: ID!) { deleteDiscussion(input: { id: $id }) { discussion { id } } }`;
+    await this.graphql(q, { id: discussionId }, { noRetry: true });
+  }
+
+  /** GraphQL `updateDiscussion` (scrubs untrusted markup body on a Discussion root node). */
+  async updateDiscussion(discussionId: string, patch: { title?: string; body?: string }): Promise<void> {
+    if (!discussionId || typeof discussionId !== "string") throw new Error("github: expected GraphQL discussion node id");
+    const q = `mutation($discussionId: ID!, $title: String, $body: String) { updateDiscussion(input: { discussionId: $discussionId, title: $title, body: $body }) { discussion { id } } }`;
+    await this.graphql(q, { discussionId, ...patch }, { noRetry: true });
+  }
+
+  /** GraphQL `closeDiscussion` (closes a Discussion root node without blocking the author). */
+  async closeDiscussion(discussionId: string, reason: "OUTDATED" | "DUPLICATE" | "RESOLVED" = "OUTDATED"): Promise<void> {
+    if (!discussionId || typeof discussionId !== "string") throw new Error("github: expected GraphQL discussion node id");
+    const q = `mutation($discussionId: ID!, $reason: DiscussionCloseReason) { closeDiscussion(input: { discussionId: $discussionId, reason: $reason }) { discussion { id } } }`;
+    await this.graphql(q, { discussionId, reason }, { noRetry: true });
+  }
+
+  /**
+   * Best-effort organisation block (`PUT /orgs/{org}/blocks/{login}`).
+   * Gracefully returns `"unavailable"` on 403/404/422 (e.g. when `organization_user_blocking:write` is not enabled).
+   */
+  async blockOrgUser(login: string): Promise<"blocked" | "unavailable"> {
+    if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(login)) {
+      return "unavailable";
+    }
+    const org = this.repo.split("/")[0]!;
+    const r = await this.request("PUT", `/orgs/${encodeURIComponent(org)}/blocks/${encodeURIComponent(login)}`, {
+      allow: [204, 403, 404, 422],
+      noRetry: true,
+    });
+    return r.status >= 200 && r.status < 300 ? "blocked" : "unavailable";
+  }
+
   /**
    * Numbers of one author's open PRs, oldest first, optionally only those that carry `label`. Read from the issues
    * listing (core rate limit; at most 300 of the author's open issues and PRs are looked at), which reflects a
    * PR closed a moment ago; the search index can lag behind it.
    */
-  async listOpenPrNumbers(creator: string, label?: string): Promise<number[]> {
-    const items = await this.paginate<{ number: number; pull_request?: unknown }>(this.r("/issues"), { state: "open", creator, labels: label, sort: "created", direction: "asc" }, undefined, 3);
+  async listOpenPrNumbers(creator: string, label?: string, maxPages = 3): Promise<number[]> {
+    const pages = Math.max(1, Math.min(10, Math.floor(maxPages)));
+    const items = await this.paginate<{ number: number; pull_request?: unknown }>(this.r("/issues"), { state: "open", creator, labels: label, sort: "created", direction: "asc" }, undefined, pages);
     return items.filter((i) => i.pull_request !== undefined && i.pull_request !== null).map((i) => i.number);
   }
 
@@ -920,16 +997,36 @@ export function parseHookDeliveries(text: string): GhHookDelivery[] {
   return v as GhHookDelivery[];
 }
 
+/** Parse comma-separated positive numeric GitHub bot user IDs for `PR_BROKER_BOT_USER_IDS`. Invalid entries are ignored (fail-closed). */
+export function parsePrBrokerBotUserIds(raw: string | undefined): ReadonlySet<number> {
+  const out = new Set<number>();
+  if (!raw) return out;
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!/^[1-9]\d{0,15}$/.test(trimmed)) continue;
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && n > 0) out.add(n);
+  }
+  return out;
+}
+
 export interface EffectivePrAuthorInput {
   targetRepo: string | null | undefined;
   user: { id?: number | null; login?: string | null; type?: string | null } | null | undefined;
   headRepoFullName?: string | null | undefined;
   headRepoOwner?: { id?: number | null; login?: string | null } | null | undefined;
+  /**
+   * Explicit allowlist of trusted PR-broker numeric bot user IDs (SEC-31).
+   * When omitted, falls back to parsing `process.env.PR_BROKER_BOT_USER_IDS`.
+   * Fails closed to `user` when the allowlist is empty or `user.id` is not in it.
+   */
+  prBrokerBotUserIds?: ReadonlySet<number> | readonly number[];
 }
 
 /**
- * Attribute bot-opened fork PRs (created via `POST /api/v1/pulls` / `shrincs-review-broker-pulls`) to the fork's owner
- * (`head.repo.owner`), while keeping same-repository bot PRs (e.g. `orchestrator`) attributed to the bot account itself.
+ * Attribute fork PRs opened by an allowlisted platform PR-broker bot (created via `POST /api/v1/pulls` /
+ * `shrincs-review-broker-pulls`) to the fork's owner (`head.repo.owner`), while keeping same-repository bot PRs
+ * (e.g. `orchestrator`) and all non-allowlisted bots/users attributed to `pr.user` itself.
  */
 export function effectivePrAuthor(input: EffectivePrAuthorInput): { author_id: number; author_login: string } {
   const userId = typeof input.user?.id === "number" && Number.isFinite(input.user.id) ? input.user.id : 0;
@@ -937,10 +1034,15 @@ export function effectivePrAuthor(input: EffectivePrAuthorInput): { author_id: n
   const headFull = typeof input.headRepoFullName === "string" ? input.headRepoFullName.trim() : "";
   const target = typeof input.targetRepo === "string" ? input.targetRepo.trim() : "";
   const isFork = headFull.length > 0 && target.length > 0 && headFull.toLowerCase() !== target.toLowerCase();
-  const isBot = input.user?.type === "Bot" || /\[bot\]$/i.test(userLogin);
+  const allowedIds: ReadonlySet<number> = input.prBrokerBotUserIds === undefined
+    ? parsePrBrokerBotUserIds(process.env.PR_BROKER_BOT_USER_IDS)
+    : input.prBrokerBotUserIds instanceof Set
+      ? input.prBrokerBotUserIds
+      : new Set(input.prBrokerBotUserIds);
+  const isTrustedBrokerBot = Number.isSafeInteger(userId) && userId > 0 && allowedIds.has(userId);
   const ownerId = input.headRepoOwner?.id;
   const ownerLogin = typeof input.headRepoOwner?.login === "string" ? input.headRepoOwner.login.trim() : "";
-  if (isFork && isBot && typeof ownerId === "number" && Number.isSafeInteger(ownerId) && ownerId > 0 && ownerLogin.length > 0) {
+  if (isFork && isTrustedBrokerBot && typeof ownerId === "number" && Number.isSafeInteger(ownerId) && ownerId > 0 && ownerLogin.length > 0) {
     return { author_id: ownerId, author_login: ownerLogin };
   }
   return { author_id: userId, author_login: userLogin };

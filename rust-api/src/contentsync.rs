@@ -2,7 +2,7 @@
 //! content current between releases: on a push to main, and on a fallback timer, it fetches the public repo at the pushed (or
 //! latest main) commit into a versioned directory outside the release, verifies it, imports it, and only then swaps `current`
 //! atomically. Any failure keeps the last good content and is audited and logged with the stable marker
-//! "ALERT content-sync-failed". Reads only: GitHub's commits, compare and tarball endpoints. Mirrors api/src/contentsync.ts.
+//! `ALERT content-sync-failed`. Reads only: GitHub's commits, compare and tarball endpoints.
 //!
 //! **What is held when.** Fetching, unpacking and loading hold no lock and no connection. The import holds the writer, so other
 //! writes wait for it, and reads go on with the old content and the old rows: the import works on staged content
@@ -11,17 +11,67 @@ use crate::{
     audit::{AuditInput, append_audit}, checker::{loader, model::RepoContent, policy::Policy}, context::App, db::{Db, Shared}, http_client::{Base, Fault, Http, Stop, read_json, send, within},
     issuefiler::ReadCredential, js, tasks::{ImportResult, forget_answered_duplicates, import_repo, prepare_content_for_import}, util::{Error, Object},
 };
+use flate2::read::GzDecoder;
 use futures_util::{FutureExt, StreamExt, future::{BoxFuture, Shared as SharedFuture}};
 use parking_lot::Mutex;
 use regex::Regex;
 use reqwest::{Method, Response, header};
 use serde_json::{Value, json};
 use std::{
-    fs, io::Write as _, os::unix::fs::{DirBuilderExt, MetadataExt, symlink}, path::{Path, PathBuf}, process::Stdio, sync::{Arc, LazyLock, OnceLock}, time::{Duration, SystemTime},
+    fs, io::{Read as _, Write as _}, os::unix::fs::{DirBuilderExt, MetadataExt, symlink}, path::{Path, PathBuf}, process::Stdio, sync::{Arc, LazyLock, OnceLock}, time::{Duration, SystemTime},
 };
 use tokio::{io::AsyncReadExt, sync::mpsc, task::{AbortHandle, spawn_blocking}, time::Instant};
 
 const KEEP: usize = 3;
+/// Maximum compressed tarball download size (512 MiB).
+pub const DEFAULT_MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of file/directory entries permitted in a synced content tarball.
+pub const DEFAULT_MAX_TARBALL_ENTRIES: usize = 2_000_000;
+/// Bounds for `SHRINCS_CONTENT_SYNC_MAX_ENTRIES`.
+pub const MIN_MAX_TARBALL_ENTRIES: usize = 10_000;
+pub const MAX_MAX_TARBALL_ENTRIES: usize = 10_000_000;
+/// Maximum total uncompressed file bytes permitted in a synced content tarball (16 GiB).
+pub const DEFAULT_MAX_TARBALL_EXTRACTED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Bounds for `SHRINCS_CONTENT_SYNC_MAX_BYTES` (64 MiB..=64 GiB).
+pub const MIN_MAX_TARBALL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_MAX_TARBALL_EXTRACTED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Validation bounds for unpacking a synced content tarball.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TarballLimits {
+    pub max_entries: usize,
+    pub max_extracted_bytes: u64,
+}
+
+impl Default for TarballLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_TARBALL_ENTRIES,
+            max_extracted_bytes: DEFAULT_MAX_TARBALL_EXTRACTED_BYTES,
+        }
+    }
+}
+
+impl TarballLimits {
+    /// Parse optional `SHRINCS_CONTENT_SYNC_MAX_ENTRIES` and `SHRINCS_CONTENT_SYNC_MAX_BYTES`
+    /// overrides, clamping valid values to safe bounds and falling back to defaults on unset or
+    /// invalid inputs.
+    pub fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let max_entries = get("SHRINCS_CONTENT_SYNC_MAX_ENTRIES")
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(MIN_MAX_TARBALL_ENTRIES, MAX_MAX_TARBALL_ENTRIES))
+            .unwrap_or(DEFAULT_MAX_TARBALL_ENTRIES);
+        let max_extracted_bytes = get("SHRINCS_CONTENT_SYNC_MAX_BYTES")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(MIN_MAX_TARBALL_EXTRACTED_BYTES, MAX_MAX_TARBALL_EXTRACTED_BYTES))
+            .unwrap_or(DEFAULT_MAX_TARBALL_EXTRACTED_BYTES);
+        Self { max_entries, max_extracted_bytes }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(|k| std::env::var(k).ok())
+    }
+}
 
 pub fn is_commit_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -84,7 +134,7 @@ pub trait ContentFetcher: Send + Sync {
 /// A `GitHubContentFetcher` error: a request path of commit IDs and a fixed message, nothing foreign.
 static SAFE_FETCH_DETAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
     r"^(?:commits/(?:main|[0-9a-f]{40})|compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|tarball/[0-9a-f]{40}): (?:request timed out|request failed|aborted|",
-    r"invalid response(?: body or JSON)?|HTTP [0-9]{3}|no sha or invalid commit metadata|GitHub read credential unavailable|tarball file close failed|",
+    r"invalid response(?: body or JSON)?|HTTP [0-9]{3}|no sha or invalid commit metadata|GitHub read credential unavailable|tarball file close failed|tarball too large|",
     r"Transport error(?:: (?:[A-Z_]+|connection refused|DNS lookup failed|TLS failure))?)$",
 )).unwrap());
 
@@ -107,6 +157,8 @@ pub struct GitHubContentFetcher {
     pub token: Option<ReadCredential>,
     /// Of one request, its credential and body included; four times as long for the tarball.
     pub timeout: Duration,
+    /// Maximum compressed tarball download size in bytes.
+    pub max_tarball_bytes: u64,
     etags: Mutex<Etags>,
 }
 
@@ -151,7 +203,7 @@ async fn read_commit(r: Response) -> Result<CommitInfo, Failure> {
 
 impl GitHubContentFetcher {
     pub fn new(http: Http, api: Base, repo: &str, token: Option<ReadCredential>, timeout: Duration) -> GitHubContentFetcher {
-        GitHubContentFetcher { http, api, repo: repo.to_owned(), token, timeout, etags: Mutex::default() }
+        GitHubContentFetcher { http, api, repo: repo.to_owned(), token, timeout, max_tarball_bytes: DEFAULT_MAX_TARBALL_BYTES, etags: Mutex::default() }
     }
 
     async fn open(&self, path: &str, etag: Option<&str>) -> Result<Response, Failure> {
@@ -181,9 +233,18 @@ impl GitHubContentFetcher {
         if !response.status().is_success() {
             return Err(Failure::Status(response.status().as_u16()));
         }
+        if response.content_length().is_some_and(|len| len > self.max_tarball_bytes) {
+            return Err(Failure::Text("tarball too large"));
+        }
+        let mut downloaded: u64 = 0;
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
-            if chunks.send(chunk.map_err(|_| Failure::Fault(Fault::Body))?).await.is_err() {
+            let chunk = chunk.map_err(|_| Failure::Fault(Fault::Body))?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > self.max_tarball_bytes {
+                return Err(Failure::Text("tarball too large"));
+            }
+            if chunks.send(chunk).await.is_err() {
                 break; // The writer failed and says so.
             }
         }
@@ -362,6 +423,8 @@ pub struct ContentSyncOptions {
     /// Commit the API's content is at when the process starts.
     pub sha: Option<String>,
     pub date: Option<String>,
+    /// Tarball entry-count and extracted-byte caps applied before unpacking.
+    pub tarball_limits: TarballLimits,
 }
 
 type Run = SharedFuture<BoxFuture<'static, SyncOutcome>>;
@@ -560,6 +623,15 @@ impl ContentSync {
                 request_id: "content-sync".into(), data, ..Default::default()
             }).map(drop).map_err(internal)
         }).await;
+        // Verification already cached a full tree before publication started. Bound the cache even when
+        // repeated publications fail, staying inside the single-flight run after the writer is released.
+        if stage == "publish" && !self.stop.stopped() {
+            let this = self.clone();
+            let keep = candidate.clone();
+            if blocking(move || this.prune(keep.as_deref())).await.is_err() {
+                self.log("{\"msg\":\"content-sync.prune_failed\"}");
+            }
+        }
         Ok(SyncOutcome::Failed { sha: candidate, error })
     }
 
@@ -623,7 +695,8 @@ impl ContentSync {
         self.log(&js::stringify(&line));
         // Keep cleanup inside the single-flight run so a new import cannot reuse a directory being removed.
         let this = self.clone();
-        if blocking(move || this.prune()).await.is_err() {
+        let keep = target.sha.clone();
+        if blocking(move || this.prune(Some(&keep))).await.is_err() {
             self.log("{\"msg\":\"content-sync.prune_failed\"}");
         }
         Ok(Ok(SyncOutcome::Imported { sha: target.sha, result }))
@@ -738,8 +811,17 @@ impl ContentSync {
         }).await)
     }
 
-    /// Never returns while tar still writes into the workspace.
+    /// Validate a regular gzipped tar file before extraction, then extract with `tar`. Never returns while `tar` still
+    /// writes into the workspace.
     async fn untar(&self, file: &Path, out: &Path) -> Result<Result<(), SyncError>, Cancelled> {
+        if fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_file()) {
+            let (path, stop, limits) = (file.to_owned(), self.stop.clone(), self.opts.tarball_limits);
+            let checked = blocking(move || validate_tar_gz(&path, limits.max_entries, limits.max_extracted_bytes, &stop)).await;
+            self.check()?;
+            if let Err(e) = checked {
+                return Ok(Err(e));
+            }
+        }
         let child = tokio::process::Command::new("tar").arg("-xzf").arg(file).arg("-C").arg(out).args(["--no-same-owner", "--no-same-permissions"])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true).spawn();
         let mut child = match child { Ok(c) => c, Err(e) => return Ok(Err(SyncError::new(format!("tar: {e}")))) };
@@ -771,22 +853,19 @@ impl ContentSync {
     /// Import first; swap `current` and state.json only after the import succeeded. None: the server stopped before it began.
     /// With the result, the milliseconds for which it held the writer: every other write waited that long.
     fn import_and_swap(&self, v: Verified, target: &CommitInfo) -> Result<Option<(ImportResult, u64)>, SyncError> {
-        let db = Db::hold(&self.writer);
-        let held = Instant::now();
-        // The wait for the writer can be long.
         if self.stop.stopped() {
             return Ok(None);
         }
-        let ctx = self.app.ctx(db).staged();
         let io = |e: std::io::Error| SyncError::io(&e);
         let state_dir = &self.opts.state_dir;
         let (link, state_file) = (state_dir.join("current"), state_dir.join("state.json"));
+        // File staging needs no database and happens before the writer is taken.
         let stage = temp_dir(state_dir, ".publish-").map_err(io)?;
         let (next_link, next_state, prior_link, prior_state) = (stage.join("current"), stage.join("state.json"), stage.join("prior-current"), stage.join("prior-state.json"));
         let (mut link_published, mut state_published) = (false, false);
         // A file error inside the transaction keeps its code.
         let mut failed = None;
-        let result = (|| {
+        let prepared = (|| {
             if fs::symlink_metadata(&link).is_ok() {
                 symlink(fs::read_link(&link).map_err(io)?, &prior_link).map_err(io)?;
             }
@@ -794,26 +873,40 @@ impl ContentSync {
                 fs::copy(&state_file, &prior_state).map_err(io)?;
             }
             symlink(&target.sha, &next_link).map_err(io)?;
-            let synced_at = ctx.now_iso();
+            let synced_at = js::iso(self.app.host.now());
             let state = json!({ "sha": target.sha, "date": target.date, "at": synced_at, "synced_at": synced_at });
             fs::write(&next_state, format!("{}\n", js::stringify(&state))).map_err(io)?;
-            // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
-            self.app.publish(&ctx.db, || {
-                let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
-                let imported = import_repo(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), true)?;
-                let mut data = json!(imported);
-                data["date"] = target.date.as_str().into();
-                let entry = append_audit(ctx, AuditInput {
-                    at: ctx.now_iso(), actor: "system:content-sync".into(), op: "content.sync", object: target.sha.clone(), prior_state: self.current_sha(), new_state: Some("imported".into()),
-                    request_id: "content-sync".into(), data, ..Default::default()
-                })?;
-                for (from, to, published) in [(&next_link, &link, &mut link_published), (&next_state, &state_file, &mut state_published)] {
-                    fs::rename(from, to).map_err(|e| { failed = Some(SyncError::io(&e)); Error::Internal(e.to_string()) })?;
-                    *published = true;
-                }
-                Ok((imported, ctx.content(), entry.seq))
-            }).map_err(internal)
+            Ok(())
         })();
+        if let Err(e) = prepared {
+            self.remove(&stage);
+            return Err(e);
+        }
+        let db = Db::hold(&self.writer);
+        let held = Instant::now();
+        // The wait for the writer can be long.
+        if self.stop.stopped() {
+            drop(db);
+            self.remove(&stage);
+            return Ok(None);
+        }
+        let ctx = self.app.ctx(db).staged();
+        // All nested imports use savepoints; a failed publication also rolls back the ledger and queue.
+        let result = self.app.publish(&ctx.db, || {
+            let ctx = &ctx.replace_content(|c| (c.policy, c.repo_root) = (Arc::new(v.policy), v.dir.to_string_lossy().into()));
+            let imported = import_repo(ctx, "content-sync", "system:content-sync", Some(Arc::new(v.repo)), true)?;
+            let mut data = json!(imported);
+            data["date"] = target.date.as_str().into();
+            let entry = append_audit(ctx, AuditInput {
+                at: ctx.now_iso(), actor: "system:content-sync".into(), op: "content.sync", object: target.sha.clone(), prior_state: self.current_sha(), new_state: Some("imported".into()),
+                request_id: "content-sync".into(), data, ..Default::default()
+            })?;
+            for (from, to, published) in [(&next_link, &link, &mut link_published), (&next_state, &state_file, &mut state_published)] {
+                fs::rename(from, to).map_err(|e| { failed = Some(SyncError::io(&e)); Error::Internal(e.to_string()) })?;
+                *published = true;
+            }
+            Ok((imported, ctx.content(), entry.seq))
+        }).map_err(internal);
         let mut rollback_failed = false;
         if result.is_ok() {
             let mut s = self.state.lock();
@@ -833,27 +926,38 @@ impl ContentSync {
         // The writer is free from here on.
         drop(ctx);
         let writer_ms = held.elapsed().as_millis() as u64;
+        if writer_ms >= 5_000 {
+            self.log(&js::stringify(&json!({ "msg": "writer.slow_hold", "job": "content-sync", "held_ms": writer_ms, "sha": target.sha })));
+        }
         if !rollback_failed {
             self.remove(&stage);
         }
         result.map(|r| Some((r, writer_ms))).map_err(|e| failed.unwrap_or(e))
     }
 
-    /// Keeps the content in use and the two newest others.
-    fn prune(&self) -> Result<(), SyncError> {
+    /// Keep current and the latest attempt (even with an older commit date), then the newest remaining trees.
+    fn prune(&self, candidate: Option<&str>) -> Result<(), SyncError> {
         let state_dir = &self.opts.state_dir;
-        let Ok(keep) = fs::read_link(state_dir.join("current")) else { return Ok(()) };
-        let mut dirs: Vec<(SystemTime, PathBuf)> = vec![];
+        let current = match fs::read_link(state_dir.join("current")) {
+            Ok(link) if link.to_str().is_some_and(is_commit_sha) => Some(link),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !state_dir.join("state.json").try_exists().map_err(|e| SyncError::io(&e))? => None,
+            _ => return Ok(()), // Inconsistent publication: preserve the evidence for recovery.
+        };
+        let boot = read_state(state_dir).map(|s| s.sha);
+        let mut dirs: Vec<(bool, SystemTime, PathBuf)> = vec![];
         for e in fs::read_dir(state_dir).map_err(|e| SyncError::io(&e))?.flatten() {
-            if e.file_name().to_str().is_some_and(is_commit_sha) && Path::new(&e.file_name()) != keep {
-                dirs.push((e.metadata().and_then(|m| m.modified()).map_err(|e| SyncError::io(&e))?, e.path()));
-            }
+            let name = e.file_name();
+            let Some(sha) = name.to_str().filter(|s| is_commit_sha(s)) else { continue };
+            if !e.file_type().map_err(|e| SyncError::io(&e))?.is_dir() { continue }
+            let meta = e.metadata().map_err(|e| SyncError::io(&e))?;
+            let keep = current.as_deref() == Some(Path::new(sha)) || boot.as_deref() == Some(sha) || candidate == Some(sha);
+            dirs.push((keep, meta.modified().map_err(|e| SyncError::io(&e))?, e.path()));
         }
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+        dirs.sort_by_key(|d| std::cmp::Reverse((d.0, d.1)));
         let in_use = PathBuf::from(&*self.app.content.read().repo_root);
         let same = |a: &Path, b: &Path| fs::metadata(a).ok().zip(fs::metadata(b).ok()).is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()));
-        for (_, dir) in dirs.iter().skip(KEEP - 1).filter(|d| !same(&d.1, &in_use)) {
-            let _ = fs::remove_dir_all(dir);
+        for (_, _, dir) in dirs.iter().skip(KEEP).filter(|d| !same(&d.2, &in_use)) {
+            self.remove(dir);
         }
         Ok(())
     }
@@ -871,6 +975,230 @@ fn internal(e: Error) -> SyncError {
     SyncError::from(match e { Error::Api(e) => e.message(), Error::Internal(text) => text, Error::NotPorted(what) => format!("not ported: {what}") })
 }
 
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "extracted archive too large"));
+        }
+        Ok(n)
+    }
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    let trimmed = field.split(|&b| b == 0).next().unwrap_or(&[]);
+    let s = std::str::from_utf8(trimmed).ok()?.trim();
+    if s.is_empty() { Some(0) } else { u64::from_str_radix(s, 8).ok() }
+}
+
+fn parse_tar_size(field: &[u8]) -> Option<u64> {
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        if field.len() != 12 || (field[0] & 0x40) != 0 {
+            return None; // Negative or unsupported base-256 size.
+        }
+        let mut n: u64 = u64::from(field[0] & 0x7f);
+        for &b in &field[1..] {
+            n = n.checked_shl(8)?.checked_add(u64::from(b))?;
+        }
+        return Some(n);
+    }
+    parse_tar_octal(field)
+}
+
+fn verify_tar_checksum(header: &[u8; 512]) -> bool {
+    let Some(expected) = parse_tar_octal(&header[148..156]) else { return false };
+    let mut unsigned: u64 = 0;
+    let mut signed: i64 = 0;
+    for (i, &b) in header.iter().enumerate() {
+        let v = if (148..156).contains(&i) { b' ' } else { b };
+        unsigned += u64::from(v);
+        signed += i64::from(v as i8);
+    }
+    unsigned == expected || (signed >= 0 && signed as u64 == expected)
+}
+
+fn tar_header_string(field: &[u8]) -> Result<String, SyncError> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8(field[..end].to_vec()).map_err(|_| SyncError::new("tar: non-utf8 archive entry path"))
+}
+
+fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), SyncError> {
+    let (mut path, mut size, mut pos) = (None, None, 0usize);
+    while pos < data.len() {
+        let Some(sp) = data[pos..].iter().position(|&b| b == b' ') else { break };
+        let len = std::str::from_utf8(&data[pos..pos + sp]).ok().and_then(|s| s.parse::<usize>().ok())
+            .filter(|&l| l > sp + 1 && pos + l <= data.len())
+            .ok_or_else(|| SyncError::new("tar: invalid pax header"))?;
+        let record = &data[pos + sp + 1..pos + len];
+        let record = record.strip_suffix(b"\n").unwrap_or(record);
+        if let Some(eq) = record.iter().position(|&b| b == b'=') {
+            let key = &record[..eq];
+            let val = &record[eq + 1..];
+            if key == b"path" {
+                path = Some(String::from_utf8(val.to_vec()).map_err(|_| SyncError::new("tar: non-utf8 pax path"))?);
+            } else if key == b"size" {
+                size = Some(std::str::from_utf8(val).ok().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| SyncError::new("tar: invalid pax size"))?);
+            }
+        }
+        pos += len;
+    }
+    Ok((path, size))
+}
+
+fn is_safe_archive_path(path: &str) -> bool {
+    if path.is_empty() || path.contains('\0') || path.starts_with('/') || path.starts_with('\\') {
+        return false;
+    }
+    let trimmed = path.trim_end_matches('/');
+    !trimmed.is_empty() && trimmed.split('/').all(|seg| seg != ".." && !seg.contains('\\'))
+}
+
+fn read_exact_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match reader.read(&mut buf[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+fn skip_bytes<R: std::io::Read>(reader: &mut R, mut remaining: u64, stop: &Stop) -> Result<(), SyncError> {
+    let mut buf = [0u8; 16_384];
+    while remaining > 0 {
+        if stop.stopped() {
+            return Err(SyncError::new(CANCELLED));
+        }
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..want]).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+        if n == 0 {
+            return Err(SyncError::new("tar: unexpected EOF in archive entry"));
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+/// Validate a `.tar.gz` archive before extraction: rejects symlinks, hardlinks, device nodes, FIFOs,
+/// path traversal, excessive entry counts, and decompressed size bombs.
+pub fn validate_tar_gz(file: &Path, max_entries: usize, max_extracted_bytes: u64, stop: &Stop) -> Result<(), SyncError> {
+    let f = fs::File::open(file).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+    let stream_limit = max_extracted_bytes.saturating_add((max_entries as u64).saturating_mul(2048)).saturating_add(16 * 1024 * 1024);
+    let mut reader = BoundedReader { inner: GzDecoder::new(f), read: 0, limit: stream_limit };
+    let mut entries: usize = 0;
+    let mut extracted_bytes: u64 = 0;
+    let mut saw_header = false;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_longname: Option<String> = None;
+    let mut header = [0u8; 512];
+
+    loop {
+        if stop.stopped() {
+            return Err(SyncError::new(CANCELLED));
+        }
+        let n = read_exact_or_eof(&mut reader, &mut header).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+        if n == 0 {
+            if !saw_header {
+                return Err(SyncError::new("tar: empty archive"));
+            }
+            break;
+        }
+        if n < 512 {
+            return Err(SyncError::new("tar: truncated archive header"));
+        }
+        if header.iter().all(|&b| b == 0) {
+            // Drain any trailing zero padding so GzDecoder validates the gzip CRC32/ISIZE footer.
+            let mut pad = [0u8; 4096];
+            let mut drained = 0usize;
+            loop {
+                let k = reader.read(&mut pad).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+                if k == 0 {
+                    break;
+                }
+                drained += k;
+                if drained > 1024 * 1024 {
+                    return Err(SyncError::new("tar: excessive trailing archive data"));
+                }
+            }
+            if !saw_header {
+                return Err(SyncError::new("tar: empty archive"));
+            }
+            break;
+        }
+        if !verify_tar_checksum(&header) {
+            return Err(SyncError::new("tar: invalid archive header checksum"));
+        }
+        saw_header = true;
+        let typeflag = header[156];
+        let header_size = parse_tar_size(&header[124..136]).ok_or_else(|| SyncError::new("tar: invalid entry size"))?;
+        let pad_len = |sz: u64| -> u64 { (512 - (sz % 512)) % 512 };
+
+        match typeflag {
+            b'x' | b'g' => {
+                if header_size > 1024 * 1024 {
+                    return Err(SyncError::new("tar: pax header too large"));
+                }
+                let mut data = vec![0u8; header_size as usize];
+                reader.read_exact(&mut data).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+                skip_bytes(&mut reader, pad_len(header_size), stop)?;
+                if typeflag == b'x' {
+                    let (p, s) = parse_pax_records(&data)?;
+                    if p.is_some() { pax_path = p; }
+                    if s.is_some() { pax_size = s; }
+                }
+            }
+            b'L' => {
+                if header_size > 65_536 {
+                    return Err(SyncError::new("tar: long name header too large"));
+                }
+                let mut data = vec![0u8; header_size as usize];
+                reader.read_exact(&mut data).map_err(|e| SyncError::new(format!("tar: {e}")))?;
+                skip_bytes(&mut reader, pad_len(header_size), stop)?;
+                while data.last() == Some(&0) {
+                    data.pop();
+                }
+                gnu_longname = Some(String::from_utf8(data).map_err(|_| SyncError::new("tar: non-utf8 long name"))?);
+            }
+            b'0' | 0 | b'5' => {
+                let size = pax_size.take().unwrap_or(header_size);
+                let path = match pax_path.take().or_else(|| gnu_longname.take()) {
+                    Some(p) => p,
+                    None => {
+                        let name = tar_header_string(&header[0..100])?;
+                        let prefix = tar_header_string(&header[345..500])?;
+                        if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+                    }
+                };
+                if !is_safe_archive_path(&path) {
+                    return Err(SyncError::new("tar: unsafe archive entry path"));
+                }
+                entries += 1;
+                if entries > max_entries {
+                    return Err(SyncError::new("tar: too many archive entries"));
+                }
+                if typeflag != b'5' {
+                    extracted_bytes = extracted_bytes.saturating_add(size);
+                    if extracted_bytes > max_extracted_bytes {
+                        return Err(SyncError::new("tar: extracted archive too large"));
+                    }
+                }
+                let skip = size.checked_add(pad_len(size)).ok_or_else(|| SyncError::new("tar: entry size overflow"))?;
+                skip_bytes(&mut reader, skip, stop)?;
+            }
+            _ => return Err(SyncError::new("tar: unsupported archive entry type")),
+        }
+    }
+    Ok(())
+}
+
 /// `mkdtemp`: a new directory for this process only, `prefix` and six random characters.
 fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     loop {
@@ -881,6 +1209,82 @@ fn temp_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             out => return out.map(|()| dir),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> TarballLimits {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        TarballLimits::from_env_lookup(|k| map.get(k).map(|v| (*v).to_owned()))
+    }
+
+    #[test]
+    fn default_tarball_limits_match_scaled_thresholds() {
+        assert_eq!(DEFAULT_MAX_TARBALL_ENTRIES, 2_000_000);
+        assert_eq!(DEFAULT_MAX_TARBALL_EXTRACTED_BYTES, 16 * 1024 * 1024 * 1024);
+        assert_eq!(
+            TarballLimits::default(),
+            TarballLimits {
+                max_entries: 2_000_000,
+                max_extracted_bytes: 16 * 1024 * 1024 * 1024,
+            }
+        );
+        assert_eq!(lookup(&[]), TarballLimits::default());
+    }
+
+    #[test]
+    fn env_overrides_parse_clamp_and_fall_back_cleanly() {
+        // Valid overrides within bounds (including surrounding whitespace).
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", " 3500000 "),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", " 21474836480 "),
+            ]),
+            TarballLimits {
+                max_entries: 3_500_000,
+                max_extracted_bytes: 20 * 1024 * 1024 * 1024,
+            }
+        );
+
+        // Below-minimum values clamp up to safe floors.
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", "0"),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", "1024"),
+            ]),
+            TarballLimits {
+                max_entries: MIN_MAX_TARBALL_ENTRIES,
+                max_extracted_bytes: MIN_MAX_TARBALL_EXTRACTED_BYTES,
+            }
+        );
+
+        // Above-maximum values clamp down to safe ceilings.
+        assert_eq!(
+            lookup(&[
+                ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", "999999999"),
+                ("SHRINCS_CONTENT_SYNC_MAX_BYTES", "999999999999999"),
+            ]),
+            TarballLimits {
+                max_entries: MAX_MAX_TARBALL_ENTRIES,
+                max_extracted_bytes: MAX_MAX_TARBALL_EXTRACTED_BYTES,
+            }
+        );
+
+        // Invalid, empty, negative, or overflowing values fall back to the new defaults.
+        for bad in ["", "   ", "-1", "abc", "1.5", "99999999999999999999999999"] {
+            assert_eq!(
+                lookup(&[
+                    ("SHRINCS_CONTENT_SYNC_MAX_ENTRIES", bad),
+                    ("SHRINCS_CONTENT_SYNC_MAX_BYTES", bad),
+                ]),
+                TarballLimits::default(),
+                "bad value {bad:?} should fall back to default"
+            );
         }
     }
 }

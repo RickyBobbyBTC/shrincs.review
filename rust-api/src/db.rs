@@ -1,4 +1,4 @@
-//! SQLite access (ADR 0002): WAL, busy_timeout = 5000, BEGIN IMMEDIATE per mutation. Mirrors api/src/db.ts.
+//! SQLite access (ADR 0002): WAL, busy_timeout = 5000, BEGIN IMMEDIATE per mutation.
 //!
 //! `Db` is one request's hold on a connection. The API has one writer connection; a request that may write holds it from
 //! its first statement to its last, except during outbound calls. That gives what TypeScript has from its single thread:
@@ -41,6 +41,27 @@ impl Db {
         let db = Db::hold(source);
         *db.turn.borrow_mut() = Some((turns.clone(), Some(turn)));
         db
+    }
+    /// The writer, for a request that has its turn, bounded by `deadline`. Returns `None` if the writer lock
+    /// is still held past `deadline` (dropping `turn` immediately so waiting requests are not blocked and
+    /// preventing late phantom-lease writes after the caller/CDN disconnected, #118161).
+    pub fn try_hold_in_turn(source: &Shared, turns: &Arc<Turns>, turn: Turn, deadline: std::time::Instant) -> Option<Db> {
+        let guard = source.try_lock_arc_until(deadline)?;
+        Some(Db {
+            source: source.clone(), held: RefCell::new(Some(guard)), turn: RefCell::new(Some((turns.clone(), Some(turn)))),
+            depth: Cell::new(0), reader: false, suppressed: Cell::new(false), write_wanted: Cell::new(false), later: RefCell::default(),
+        })
+    }
+    /// Briefly drop and re-acquire the writer mutex outside a transaction so waiting HTTP write requests can
+    /// interleave between phases of a background job (#118161).
+    pub fn yield_lock(&self) {
+        if self.depth.get() > 0 || self.reader {
+            return;
+        }
+        let guard = self.held.borrow_mut().take();
+        drop(guard);
+        std::thread::yield_now();
+        *self.held.borrow_mut() = Some(self.source.lock_arc());
     }
     /// Whether this request has to be answered on the writer: it runs on a reader and tried to write.
     pub fn write_wanted(&self) -> bool {
@@ -170,6 +191,12 @@ impl Db {
 
     /// Run `f` inside BEGIN IMMEDIATE (nested calls use savepoints, so a caught inner error rolls back cleanly).
     pub fn tx<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        self.tx_with_begin_error(f, Error::from)
+    }
+
+    /// Only a failed outer BEGIN guarantees that no work in `f` has run. Leave
+    /// savepoint, statement and commit errors on the ordinary error path.
+    pub(crate) fn tx_with_begin_error<T>(&self, f: impl FnOnce() -> Res<T>, begin_error: impl FnOnce(rusqlite::Error) -> Error) -> Res<T> {
         if self.reader {
             return f(); // The whole request is one read transaction.
         }
@@ -178,7 +205,11 @@ impl Db {
             0 => ("BEGIN IMMEDIATE".to_owned(), "COMMIT".to_owned(), "ROLLBACK".to_owned()),
             n => (format!("SAVEPOINT s{n}"), format!("RELEASE s{n}"), format!("ROLLBACK TO s{n}; RELEASE s{n}")),
         };
-        self.batch(&begin)?;
+        if depth == 0 {
+            self.with(|c| c.execute_batch(&begin)).map_err(begin_error)?;
+        } else {
+            self.batch(&begin)?;
+        }
         let later = self.later.borrow().len();
         self.depth.set(depth + 1);
         let out = f().and_then(|v| self.batch(&commit).map(|()| v));
@@ -411,8 +442,8 @@ pub fn number(n: f64) -> Sql {
     if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 { Sql::Integer(n as i64) } else { Sql::Real(n) }
 }
 
-/// A JSON value as a parameter, as `normalizeBindParams` of api/src/sqlite-client.ts binds it: a missing key is NULL, a boolean
-/// 1 or 0, and a list or an object is refused. node:sqlite binds every number as a REAL: a TEXT column gets "1.0" for 1.
+/// A JSON value as a parameter: a missing key is NULL, a boolean 1 or 0, and a list or an object is refused. Every number is bound as
+/// a REAL, so that a TEXT column gets "1.0" for 1, as in the rows that are there.
 pub fn bind(v: Option<&Value>) -> Res<Sql> {
     Ok(match v {
         None | Some(Value::Null) => Sql::Null,
@@ -451,9 +482,26 @@ pub fn is_unique_violation(e: &rusqlite::Error) -> bool {
 
 // ---- opening ----------------------------------------------------------------------------------------------------
 
-fn tune(c: &Connection) -> rusqlite::Result<()> {
+/// Page cache budget per connection (negative = KiB): 64 MiB for writer, 16 MiB for readers.
+pub const WRITER_CACHE_KIB: i64 = -65_536;
+pub const READER_CACHE_KIB: i64 = -16_384;
+
+/// Connection options for opening the writer database.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbOptions {
+    /// Override `PRAGMA wal_autocheckpoint` (pages). `Some(0)`: only Litestream checkpoints, and the WAL grows while it is down.
+    pub wal_autocheckpoint: Option<u32>,
+}
+
+fn tune(c: &Connection, reader: bool) -> rusqlite::Result<()> {
+    let cache = if reader { READER_CACHE_KIB } else { WRITER_CACHE_KIB };
     // rusqlite's build turns foreign keys on by default; Bun's does not. No table declares one.
-    c.execute_batch("PRAGMA foreign_keys = OFF")?;
+    // `synchronous` stays FULL, SQLite's default: an answered write (points, the audit chain) survives a power cut.
+    c.execute_batch(&format!(
+        "PRAGMA foreign_keys = OFF;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = {cache};"
+    ))?;
     c.busy_timeout(Duration::from_millis(5000))?;
     c.set_prepared_statement_cache_capacity(512);
     Ok(())
@@ -461,10 +509,18 @@ fn tune(c: &Connection) -> rusqlite::Result<()> {
 
 /// The writer: opens or creates the database and brings its schema up to date.
 pub fn open_db(path: Option<&Path>) -> Res<Shared> {
+    open_db_with(path, DbOptions::default())
+}
+
+/// The writer with explicit SQLite connection options (e.g. `wal_autocheckpoint = Some(0)` under Litestream).
+pub fn open_db_with(path: Option<&Path>, opts: DbOptions) -> Res<Shared> {
     let c = match path { Some(p) => Connection::open(p)?, None => Connection::open_in_memory()? };
-    tune(&c)?;
+    tune(&c, false)?;
     if path.is_some() {
         c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        if let Some(pages) = opts.wal_autocheckpoint {
+            c.execute_batch(&format!("PRAGMA wal_autocheckpoint = {pages}"))?;
+        }
     }
     let shared = Arc::new(Mutex::new(c));
     migrate(&Db::hold(&shared))?;
@@ -475,15 +531,41 @@ pub fn open_db(path: Option<&Path>) -> Res<Shared> {
 pub fn open_image(image: &[u8]) -> Res<Shared> {
     let mut c = Connection::open_in_memory()?;
     c.deserialize_read_exact("main", image, image.len(), false)?;
-    tune(&c)?;
+    tune(&c, false)?;
     Ok(Arc::new(Mutex::new(c)))
 }
 
 /// One of the pool of read-only connections.
 pub fn open_reader(path: &Path) -> Res<Shared> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    tune(&c)?;
+    tune(&c, true)?;
     Ok(Arc::new(Mutex::new(c)))
+}
+
+/// The database of the server, for a command that runs beside it: neither created nor migrated here.
+pub fn open_existing(path: &Path) -> Res<Shared> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    tune(&c, false)?;
+    // The server holds the writer for most of a content import (40 s): an operator's `pause` has to get through all the same.
+    c.busy_timeout(Duration::from_secs(90))?;
+    let shared = Arc::new(Mutex::new(c));
+    require_schema(&shared)?;
+    Ok(shared)
+}
+
+/// A command that runs beside the server works on every schema that the server works on, except one that it would migrate first.
+/// A newer one is there after `shrincs-release back`: migrations only add (ADR 5100).
+pub fn require_schema(source: &Shared) -> Res {
+    let (version, own) = (schema_version(source)?, MIGRATIONS.len() as i64);
+    if version < own {
+        return Err(Error::Internal(format!("the database has schema {version}, this release {own}: the server of this release has to run first")));
+    }
+    Ok(())
+}
+
+/// How many migrations the database has seen.
+pub fn schema_version(source: &Shared) -> Res<i64> {
+    Db::hold(source).get::<i64>("SELECT version FROM schema_version", [])?.ok_or_else(|| Error::Internal("the database has no schema version".into()))
 }
 
 pub fn migrate(db: &Db) -> Res {
@@ -506,12 +588,26 @@ mod tests {
     use super::*;
     use crate::util::{Category, fail};
 
-    /// The same SQLite as Bun 1.4.5: another version may return rows in another order (PORTING.md).
+    /// The same SQLite as Bun 1.4.5: another version may return rows in another order.
     #[test]
     fn version() {
         let shared = open_db(None).unwrap();
         let v = Db::hold(&shared).get::<(String, String)>("SELECT sqlite_version(), sqlite_source_id()", []).unwrap().unwrap();
         assert_eq!(v, ("3.54.1".into(), "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76".into()));
+    }
+
+    /// A committed write is on the disk, and the checkpoints are SQLite's unless the host says otherwise.
+    #[test]
+    fn durability() {
+        let dir = std::env::temp_dir().join(format!("shrincs-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pragma = |s: &Shared, name: &str| s.lock().query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        for (file, set, pages) in [("a.sqlite", None, 1000), ("b.sqlite", Some(0), 0), ("c.sqlite", Some(5000), 5000)] {
+            let writer = open_db_with(Some(&dir.join(file)), DbOptions { wal_autocheckpoint: set }).unwrap();
+            assert_eq!((pragma(&writer, "synchronous"), pragma(&writer, "wal_autocheckpoint"), pragma(&writer, "mmap_size")), (2, pages, 0));
+            assert_eq!(pragma(&open_reader(&dir.join(file)).unwrap(), "synchronous"), 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What node:sqlite under Bun 1.4.5 stores and gives back.

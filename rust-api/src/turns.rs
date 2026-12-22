@@ -128,6 +128,11 @@ impl Turns {
     pub fn waiting(&self) -> usize {
         self.state.lock().waiting.iter().map(VecDeque::len).sum()
     }
+
+    /// True when at least one write class has reached its admission cap.
+    pub fn any_full(&self) -> bool {
+        (0..CLASSES).any(|i| self.inside[i].load(Ordering::Acquire) >= self.bounds[i])
+    }
 }
 
 impl Place {
@@ -136,9 +141,27 @@ impl Place {
     }
 }
 
+/// Adaptive `retry_after` (seconds) for `writes-overloaded` (#84376, #118161):
+/// stays at 5 s for an isolated refusal, then ramps to 15–20 s when the write queue is saturated or
+/// a refusal burst is active so protocol §11.2 6-attempt backoff cleanly spans a write-lock stall.
+pub fn adaptive_retry_after(saturated: bool, waiting: usize, recent_refusals: u64) -> f64 {
+    if !saturated && recent_refusals <= 1 {
+        5.0
+    } else if waiting >= 8 || recent_refusals >= 6 {
+        20.0
+    } else {
+        15.0
+    }
+}
+
 /// The answer to a write that cannot wait: it did nothing.
 pub fn busy() -> ApiError {
-    ApiError::new(Category::Unavailable, "writes-overloaded").retry(5.0)
+    busy_with(5.0)
+}
+
+/// The answer to a write that cannot wait, with an explicit `retry_after` duration in seconds.
+pub fn busy_with(retry_after: f64) -> ApiError {
+    ApiError::new(Category::Unavailable, "writes-overloaded").retry(retry_after)
 }
 
 #[cfg(test)]

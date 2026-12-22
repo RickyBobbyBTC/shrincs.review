@@ -89,6 +89,12 @@ variable "enable_prelaunch_brokers" {
   default     = true
 }
 
+variable "enable_tiered_internal_hmac" {
+  description = "Switch auto-reviewer/orchestrator to internal-hmac-llm and mirror-bridge to internal-hmac-mirror after populating both secret containers and rolling out api-host with tiered HMAC verification (zero-downtime cutover)."
+  type        = bool
+  default     = false
+}
+
 # ---------------------------------------------------------------- feature switches (a first deploy omits these)
 
 variable "enable_runner_fleet" {
@@ -119,6 +125,12 @@ variable "runner_test_person_ids" {
 variable "enable_orchestrator" {
   type    = bool
   default = false
+}
+
+variable "orchestrator_schedule_enabled" {
+  description = "In-place orchestrator kill switch (03 §2.3 C, REQ-816): false sets ORCHESTRATOR_ENABLED=false and disables the hourly schedule and SQS event-source mapping without destroying the module or budget table."
+  type        = bool
+  default     = true
 }
 
 variable "orchestrator_session_secret_arn" {
@@ -248,6 +260,12 @@ variable "alert_email" {
   description = "Alert address for SNS alarms and the Budgets action (03 §5.1 action 12). Mail to the domain is received by SES and forwarded (ADR 5081, 5082)."
   type        = string
   default     = "ops+alerts@shrincs.review"
+}
+
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert address (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder fails (SEC-24)."
+  type        = string
+  default     = null
 }
 
 variable "caa_iodef_email" {
@@ -420,11 +438,22 @@ variable "min_site_sha" {
 }
 
 variable "enable_waf" {
-  # Off until the owner turns it on: the WebACL blocks an IP above 2,000 /api/ or 300 /auth/ requests in five
-  # minutes and applies AWS's IP reputation list, and many contributor agents share one address.
-  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site distribution."
+  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api, /auth, and catch-all rate limits) to the site distribution."
   type        = bool
-  default     = false
+  default     = true
+}
+
+variable "enable_artifacts_waf" {
+  description = "Attach the per-IP rate-limiting CloudFront WAFv2 WebACL to the artifacts distribution (T-30 / SEC-21)."
+  type        = bool
+  default     = true
+}
+
+variable "github_main_bypass_app_ids" {
+  description = "GitHub App IDs that bypass Ruleset M. Null: only the live merge-train App. On 2026-12-17 the live ruleset had two, 6189320 (shrincs-review-queue) and 6223702 (shrincs-review-train): an apply with null removes the other one (SEC-23)."
+  type        = list(number)
+  default     = null
+  nullable    = true
 }
 
 # ---- Clean organizational mirror bridge (shrincsnet/review-*) ----
@@ -463,6 +492,9 @@ variable "mirror_allowed_repos" {
     "shrincsnet/review-libshrincs",
     "shrincsnet/review-bdk-hashcover",
     "shrincsnet/review-shrincs-bip",
+    "shrincsnet/review-aws-lc",
+    "shrincsnet/review-schnorr448",
+    "shrincsnet/review-libsecp521r1",
   ]
 }
 
@@ -476,5 +508,8 @@ variable "mirror_key_map" {
     "shrincsnet/review-libshrincs"          = "libshrincs"
     "shrincsnet/review-bdk-hashcover"       = "ext-bdk-hashcover"
     "shrincsnet/review-shrincs-bip"         = "shrincs-bip"
+    "shrincsnet/review-aws-lc"              = "ext-aws-lc-p521"
+    "shrincsnet/review-schnorr448"          = "ext-schnorr448"
+    "shrincsnet/review-libsecp521r1"        = "ext-libsecp521r1"
   }
 }

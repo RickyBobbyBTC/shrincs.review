@@ -15,7 +15,7 @@ import { GitHubClient, GitHubError, RateLimitedError } from "../lib/github.ts";
 import { retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, TokenSource } from "../lib/ports.ts";
 import { MergeQueue, type MergeQueueEvent, type MergeQueueResult } from "./handler.ts";
-import type { CheckRun, MergeQueueConfig, MergeQueueGithubPort, OpenPull, PullDetail, PullSummary, QueueGroup, ScanCursorState } from "./ports.ts";
+import { CheckRunsTruncatedError, type CheckRun, type MergeQueueConfig, type MergeQueueGithubPort, type OpenPull, type PullDetail, type PullSummary, type QueueGroup, type ScanCursorState } from "./ports.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 
 export const REQUIRED_ENV = ["AWS_REGION", "CONTENT_REPO", "BROKER_FUNCTION_NAME"] as const; // broker-merge
@@ -73,20 +73,23 @@ const summary = (p: RawPull): PullSummary => ({
   labels: (p.labels ?? []).map((l) => ({ name: l.name })),
 });
 
+interface CheckSuiteNode {
+  checkRuns?: { pageInfo: { hasNextPage: boolean }; nodes: ({ status: string; conclusion: string | null; completedAt: string | null } | null)[] } | null;
+  ciRuns?: { pageInfo: { hasNextPage: boolean }; nodes: ({ status: string; conclusion: string | null } | null)[] } | null;
+}
+
 interface OpenPullNode {
   number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string; updatedAt?: string;
-  labels: { nodes: { name: string }[] } | null;
+  labels: { nodes: ({ name: string } | null)[] | null } | null;
   changedFiles?: number;
-  files?: { nodes: { path: string; changeType: string }[] } | null;
+  files?: { nodes: ({ path: string; changeType: string } | null)[] | null } | null;
   mergeQueueEntry: { state: string } | null;
-  timelineItems: { nodes: { createdAt: string; reason?: string | null }[] };
-  commits?: { nodes: { commit: { oid: string; checkSuites: {
+  timelineItems: { nodes: ({ createdAt: string; reason?: string | null } | null)[] } | null;
+  commits?: { nodes: ({ commit: { oid: string; checkSuites: {
     pageInfo: { hasNextPage: boolean };
-    nodes: {
-      checkRuns: { pageInfo: { hasNextPage: boolean }; nodes: { status: string; conclusion: string | null; completedAt: string | null }[] } | null;
-      ciRuns?: { pageInfo: { hasNextPage: boolean }; nodes: { status: string; conclusion: string | null }[] } | null;
-    }[];
-  } | null } }[] };
+    // GraphQL list elements are nullable: GitHub returns null for a check suite the token cannot read.
+    nodes: (CheckSuiteNode | null)[] | null;
+  } | null } | null } | null)[] | null };
 }
 
 // The gate's runs on the head commit, whichever App posted them: the scan only uses them to leave out PRs with
@@ -133,19 +136,44 @@ export const QUEUE_GROUPS_QUERY = `query($owner: String!, $name: String!, $base:
 interface QueueGroupNode {
   pullRequest: { number: number } | null;
   baseCommit: { oid: string } | null;
-  headCommit: { oid: string; checkSuites: { pageInfo: { hasNextPage: boolean }; nodes: { createdAt: string; app: { slug: string } | null; checkRuns: { totalCount: number } | null }[] } | null } | null;
+  headCommit: { oid: string; checkSuites: {
+    pageInfo: { hasNextPage: boolean };
+    nodes: ({ createdAt: string; app: { slug: string } | null; checkRuns: { totalCount: number } | null } | null)[] | null;
+  } | null } | null;
+}
+
+function headCheckSuites(n: OpenPullNode) {
+  const commit = n.commits?.nodes?.[0]?.commit;
+  return commit?.oid === n.headRefOid ? commit.checkSuites : undefined;
 }
 
 function gateRuns(n: OpenPullNode): OpenPull["gateRuns"] {
-  const suites = n.commits?.nodes[0]?.commit.oid === n.headRefOid ? n.commits.nodes[0].commit.checkSuites : undefined;
-  if (!suites || suites.pageInfo.hasNextPage || suites.nodes.some((s) => !s.checkRuns || s.checkRuns.pageInfo.hasNextPage)) return undefined;
-  return suites.nodes.flatMap((s) => s.checkRuns!.nodes.map((r) => ({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null, completed_at: r.completedAt })));
+  const suites = headCheckSuites(n);
+  if (!suites || suites.pageInfo.hasNextPage) return undefined;
+  const out: NonNullable<OpenPull["gateRuns"]> = [];
+  for (const s of suites.nodes ?? []) {
+    // A null suite (or a suite whose runs are unreadable/truncated) makes the listing incomplete: fail over to REST.
+    if (!s?.checkRuns || s.checkRuns.pageInfo.hasNextPage) return undefined;
+    for (const r of s.checkRuns.nodes ?? []) {
+      if (!r) return undefined;
+      out.push({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null, completed_at: r.completedAt });
+    }
+  }
+  return out;
 }
 
 function ciMergeGroupRuns(n: OpenPullNode): OpenPull["ciMergeGroupRuns"] {
-  const suites = n.commits?.nodes[0]?.commit.oid === n.headRefOid ? n.commits.nodes[0].commit.checkSuites : undefined;
-  if (!suites || suites.pageInfo.hasNextPage || suites.nodes.some((s) => !s.ciRuns || s.ciRuns.pageInfo.hasNextPage)) return undefined;
-  return suites.nodes.flatMap((s) => s.ciRuns!.nodes.map((r) => ({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null })));
+  const suites = headCheckSuites(n);
+  if (!suites || suites.pageInfo.hasNextPage) return undefined;
+  const out: NonNullable<OpenPull["ciMergeGroupRuns"]> = [];
+  for (const s of suites.nodes ?? []) {
+    if (!s?.ciRuns || s.ciRuns.pageInfo.hasNextPage) return undefined;
+    for (const r of s.ciRuns.nodes ?? []) {
+      if (!r) return undefined;
+      out.push({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null });
+    }
+  }
+  return out;
 }
 
 export interface MergePullRequestEffectOptions {
@@ -247,10 +275,15 @@ export const listCheckRunsForRefEffect = Effect.fnUntraced(function* (
     if (batch.length < 100 || runs.length >= total) break;
   }
   if (total > runs.length) {
-    return yield* Effect.fail(new Error(`merge-queue: check-runs truncated (${runs.length}/${total})`));
+    return yield* Effect.fail(new CheckRunsTruncatedError(runs.length, total));
   }
   return runs;
 });
+
+/** GraphQL `timelineItems(last:)` limit needed to enforce `removalHold`'s cumulative `maxRemovals * 3` ceiling. */
+export function queueRemovalHistoryLimit(maxQueueRemovals = 2): number {
+  return Math.min(100, Math.max(10, maxQueueRemovals * 3));
+}
 
 /** MergeQueueGithubPort over the shared GitHubClient. */
 export function githubPort(
@@ -258,14 +291,16 @@ export function githubPort(
   repo: string,
   warn: (msg: string, data?: Record<string, unknown>) => void = () => {},
   sleep?: (ms: number) => Promise<void>,
+  maxQueueRemovals = 2,
 ): MergeQueueGithubPort {
   const [owner, name] = repo.split("/");
+  const historyLimit = queueRemovalHistoryLimit(maxQueueRemovals);
   // Reading checks through GraphQL may need a permission the token lacks. Without them the listing still names
   // every open PR, and the handler reads each gate over REST as before.
   let withGate = true;
   return {
     listOpenPulls: (q) => runHttpClient(Effect.gen(function* () {
-      type Page = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: OpenPullNode[] } } | null };
+      type Page = { repository: { pullRequests: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: (OpenPullNode | null)[] | null } | null } | null } | undefined;
       const ciGate = Boolean(q.ciMergeGroupCheck);
       const maxWithChecks = ciGate ? 20 : 50;
       const read = (gateEnabled = withGate) => Effect.tryPromise({
@@ -287,17 +322,22 @@ export function githubPort(
           },
         ),
       );
-      if (!page.repository) return yield* Effect.fail(new Error(`merge-queue: repository ${repo} not found`));
-      const { pageInfo, nodes } = page.repository.pullRequests;
+      // GraphQL can answer 200 with `{}` (no data, no errors) under load; guard before reading repository.
+      const pullRequests = page?.repository?.pullRequests;
+      if (!pullRequests) return yield* Effect.fail(new Error(`merge-queue: repository ${repo} not found`));
+      const pageInfo = pullRequests.pageInfo ?? { hasNextPage: false, endCursor: null };
+      const nodes = (pullRequests.nodes ?? []).filter((n): n is OpenPullNode => n !== null && typeof n === "object");
       return {
         pulls: nodes.map((n) => ({
           number: n.number, node_id: n.id, draft: n.isDraft, head: { sha: n.headRefOid, ref: n.headRefName }, base: { ref: n.baseRefName },
-          labels: (n.labels?.nodes ?? []).map((l) => ({ name: l.name })),
+          labels: (n.labels?.nodes ?? []).filter((l): l is { name: string } => l !== null && l !== undefined).map((l) => ({ name: l.name })),
           mergeable: n.mergeable === "MERGEABLE" ? true : n.mergeable === "CONFLICTING" ? false : null,
-          queued: !!n.mergeQueueEntry, removed: n.timelineItems.nodes.map((e) => ({ at: e.createdAt, reason: e.reason ?? null })), updated_at: n.updatedAt, gateRuns: gateRuns(n),
+          queued: !!n.mergeQueueEntry,
+          removed: (n.timelineItems?.nodes ?? []).filter((e): e is { createdAt: string; reason?: string | null } => e !== null && e !== undefined).map((e) => ({ at: e.createdAt, reason: e.reason ?? null })),
+          updated_at: n.updatedAt, gateRuns: gateRuns(n),
           ...(ciGate && withGate ? { ciMergeGroupRuns: ciMergeGroupRuns(n) } : {}),
-          ...(n.files && n.changedFiles !== undefined && n.files.nodes.length === n.changedFiles
-            ? { files: n.files.nodes.map((f) => ({ filename: f.path, status: f.changeType === "ADDED" ? "added" : f.changeType.toLowerCase() })) } : {}),
+          ...(n.files && n.changedFiles !== undefined && (n.files.nodes ?? []).filter((f) => f !== null && f !== undefined).length === n.changedFiles
+            ? { files: (n.files.nodes ?? []).filter((f): f is { path: string; changeType: string } => f !== null && f !== undefined).map((f) => ({ filename: f.path, status: f.changeType === "ADDED" ? "added" : f.changeType.toLowerCase() })) } : {}),
         })),
         next: pageInfo.hasNextPage && pageInfo.endCursor ? pageInfo.endCursor : undefined,
       };
@@ -312,29 +352,35 @@ export function githubPort(
     getQueueHistory: async (id) => {
       const query = `query($id: ID!) { node(id: $id) { ... on PullRequest {
         mergeQueueEntry { state }
-        timelineItems(last: 10, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        timelineItems(last: ${historyLimit}, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
           nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } }
         }
       } } }`;
-      type History = { mergeQueueEntry: { state: string } | null; timelineItems: { nodes: { createdAt: string; reason?: string | null }[] } };
-      const { node } = await gh.graphql<{ node: History | null }>(query, { id });
-      return node && { queued: !!node.mergeQueueEntry, removed: node.timelineItems.nodes.map((e) => ({ at: e.createdAt, reason: e.reason ?? null })) };
+      type History = { mergeQueueEntry: { state: string } | null; timelineItems: { nodes: ({ createdAt: string; reason?: string | null } | null)[] } | null };
+      const data = await gh.graphql<{ node: History | null } | undefined>(query, { id });
+      const node = data?.node;
+      return node ? {
+        queued: !!node.mergeQueueEntry,
+        removed: (node.timelineItems?.nodes ?? []).filter((e): e is { createdAt: string; reason?: string | null } => e !== null && e !== undefined).map((e) => ({ at: e.createdAt, reason: e.reason ?? null })),
+      } : null;
     },
     listQueueGroups: async (q) => {
-      type Page = { repository: { mergeQueue: { entries: { totalCount?: number; nodes: QueueGroupNode[] } } | null } | null };
+      type Page = { repository: { mergeQueue: { entries: { totalCount?: number; nodes: (QueueGroupNode | null)[] | null } } | null } | null } | undefined;
       const page = await gh.graphql<Page>(QUEUE_GROUPS_QUERY, { owner, name, base: q.base, gate: q.gateCheckName, first: q.first });
       const groups: QueueGroup[] & { totalCount?: number } = [];
-      const totalCount = page.repository?.mergeQueue?.entries.totalCount;
+      const entries = page?.repository?.mergeQueue?.entries;
+      const totalCount = entries?.totalCount;
       if (typeof totalCount === "number" && Number.isInteger(totalCount) && totalCount >= 0) groups.totalCount = totalCount;
-      for (const n of page.repository?.mergeQueue?.entries.nodes ?? []) {
-        if (!n.pullRequest || !n.headCommit || !n.baseCommit) continue;
+      for (const n of entries?.nodes ?? []) {
+        if (!n?.pullRequest || !n.headCommit || !n.baseCommit) continue;
         const suites = n.headCommit.checkSuites;
+        const suiteNodes = (suites?.nodes ?? []).filter((s): s is NonNullable<typeof s> => s !== null && s !== undefined);
         // More suites than one page, or unreadable runs: unknown, never "missing".
-        const readable = !!suites && !suites.pageInfo.hasNextPage && suites.nodes.every((s) => !!s.checkRuns);
-        const gate = readable ? suites.nodes.some((s) => s.app?.slug === q.gateAppSlug && s.checkRuns!.totalCount > 0) : undefined;
+        const readable = !!suites && !suites.pageInfo.hasNextPage && suiteNodes.length === (suites.nodes?.length ?? 0) && suiteNodes.every((s) => !!s.checkRuns);
+        const gate = readable ? suiteNodes.some((s) => s.app?.slug === q.gateAppSlug && (s.checkRuns?.totalCount ?? 0) > 0) : undefined;
         // The commit's own date is the pull request's, not the group's. The first check suite on the group commit
         // appears when GitHub asks for checks, which is when hygiene was asked too. No suite yet: too new to judge.
-        const first = (suites?.nodes ?? []).map((s) => s.createdAt).sort()[0];
+        const first = suiteNodes.map((s) => s.createdAt).filter((x): x is string => typeof x === "string").sort()[0];
         if (!first) continue;
         groups.push({ number: n.pullRequest.number, head_sha: n.headCommit.oid, base_sha: n.baseCommit.oid, created_at: first, gate });
       }
@@ -349,7 +395,14 @@ export function githubPort(
         : Effect.fail(new Error("merge-queue: enqueuePullRequest returned no queue entry"))),
       Effect.catchIf(
         (e): e is GitHubError => e instanceof GitHubError && e.status === 200 && e.graphqlType === "UNPROCESSABLE",
-        () => Effect.succeed("unprocessable" as const),
+        (e) => Effect.sync(() => {
+          warn("merge-queue.enqueue-unprocessable-detail", {
+            pullRequestId: i.pullRequestId,
+            head_sha: i.expectedHeadOid,
+            detail: e.detail?.slice(0, 300),
+          });
+          return "unprocessable" as const;
+        }),
       ),
     )),
     mergePullRequest: (i) => runHttpClient(mergePullRequestEffect({
@@ -414,7 +467,6 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     cycle: 0,
     get: () => nextScanCursor,
     set: (cursor: string | undefined) => {
-      if (nextScanCursor !== undefined && cursor === undefined) scanCursor.cycle++;
       nextScanCursor = cursor;
     },
     ...(cursorBucket && cursorStore ? {
@@ -479,7 +531,11 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     if (text !== undefined) cachedPolicy = { at: now, globs };
     return { baseMissing: false as const, globs };
   });
-  const run = Effect.fnUntraced(function* (event: MergeQueueEvent, gh: GitHubClient): Effect.fn.Return<MergeQueueResult, unknown> {
+  const run = Effect.fnUntraced(function* (
+    event: MergeQueueEvent,
+    gh: GitHubClient,
+    onRateLimited: (err: { waitMs: number; exhaustedResource?: string }) => void,
+  ): Effect.fn.Return<MergeQueueResult, unknown> {
     const loaded = yield* loadPlatformGlobs(gh);
     if (loaded.baseMissing) {
       return { enqueued: [], skipped: {}, calls: gh.used, truncated: false, base_missing: true } satisfies MergeQueueResult;
@@ -487,13 +543,14 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     const policy = { paths: { platform: loaded.globs } } as unknown as Policy;
     const queue = new MergeQueue({
       config,
-      github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d), ports.sleep),
+      github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d), ports.sleep, config.maxQueueRemovals),
       isPlatformPath: (p) => isPlatformPath(p, policy),
       log: (m, d) => log.info(m, d),
       sleep: ports.sleep,
       requestGroupGate,
       requestPrGate,
       scanCursor,
+      onRateLimited,
     });
     return yield* queue.runEffect(event ?? {});
   });
@@ -513,20 +570,27 @@ export function makeMergeQueueHandlerEffect(env: Record<string, string | undefin
     }
     // The policy read and slack for retries; the handler enforces maxApiCalls itself.
     const gh = new GitHubClient({ tokens, repo: e.CONTENT_REPO, baseUrl: e.GITHUB_API_BASE, fetch: ports.fetch, sleep: ports.sleep, budget: config.maxApiCalls + 10 });
-    const r = yield* run(event, gh).pipe(
+    let caughtCoreWaitMs: number | undefined;
+    const noteCoreExhaustion = (failedAt: number, waitMs: number) => {
+      coreResetAt = failedAt + Math.min(waitMs, MAX_CORE_DEFER_MS);
+      log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
+    };
+    const r = yield* run(event, gh, (err) => {
+      if (err.exhaustedResource === "core" && Number.isFinite(err.waitMs)) caughtCoreWaitMs = err.waitMs;
+    }).pipe(
       Effect.tapError((error) => {
         if (error instanceof RateLimitedError && error.exhaustedResource === "core" && Number.isFinite(error.waitMs)) {
           return Clock.currentTimeMillis.pipe(
-            Effect.tap((failedAt) => Effect.sync(() => {
-              coreResetAt = failedAt + Math.min(error.waitMs, MAX_CORE_DEFER_MS);
-              log.warn("merge-queue.core-exhausted", { reset_at_ms: coreResetAt, github_calls: gh.used });
-            })),
+            Effect.tap((failedAt) => Effect.sync(() => noteCoreExhaustion(failedAt, error.waitMs))),
             Effect.asVoid,
           );
         }
         return Effect.void;
       }),
     );
+    if (caughtCoreWaitMs !== undefined) {
+      noteCoreExhaustion(yield* Clock.currentTimeMillis, caughtCoreWaitMs);
+    }
     log.info("merge-queue.done", { enqueued: r.enqueued, ...(r.merged?.length ? { merged: r.merged } : {}), skipped: r.skipped, calls: r.calls, truncated: r.truncated, github_calls: gh.used });
     return r;
   });

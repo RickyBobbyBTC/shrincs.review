@@ -4,7 +4,7 @@ import { CachedSecretStore } from "../lib/aws/secrets.ts";
 import { makeLogger, readEnv } from "../lib/env.ts";
 import { GitHubClient, assertOrgRepo } from "../lib/github.ts";
 import { StaticTokenSource } from "../lib/broker-client.ts";
-import type { MirrorFeedbackQueueMessage } from "../mirror-webhook/core.ts";
+import { DEFAULT_MIRROR_BOT_LOGINS, extractTrustedFindingIds, type MirrorFeedbackQueueMessage } from "../mirror-webhook/core.ts";
 import { translateMirrorFeedback } from "./core.ts";
 
 export const REQUIRED_ENV = [
@@ -16,10 +16,34 @@ export const REQUIRED_ENV = [
   "AWS_REGION",
 ] as const;
 
-export const OPTIONAL_ENV = ["POST_ACK_COMMENTS"] as const;
+export const OPTIONAL_ENV = ["POST_ACK_COMMENTS", "BOT_LOGINS"] as const;
+
+export function parseBotLogins(raw: string | undefined): Set<string> {
+  const configured = raw
+    ? raw
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    : [];
+  return new Set(configured.length > 0 ? configured : DEFAULT_MIRROR_BOT_LOGINS);
+}
+
+function assertPositiveGithubNumber(n: number): number {
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(`mirror-feedback-translator: invalid githubNumber ${String(n)}`);
+  }
+  return n;
+}
 
 interface SqsEvent {
   Records?: Array<{ messageId: string; body: string }>;
+}
+
+interface MirrorItem {
+  body?: string | null;
+  user?: { login?: string } | null;
+  head?: { repo?: { full_name?: string } | null } | null;
+  pull_request?: unknown;
 }
 
 const secrets = new CachedSecretStore();
@@ -41,6 +65,7 @@ export async function handler(event: SqsEvent) {
     Object.entries(rawMap).map(([k, v]) => [k.toLowerCase(), v]),
   );
   const postAckComments = cfg.POST_ACK_COMMENTS === "true";
+  const botLogins = parseBotLogins(cfg.BOT_LOGINS);
 
   const batchItemFailures: Array<{ itemIdentifier: string }> = [];
   for (const rec of event.Records ?? []) {
@@ -57,6 +82,26 @@ export async function handler(event: SqsEvent) {
         },
         {
           fetch,
+          lookupFindingIds: async (mirrorRepo, githubNumber) => {
+            try {
+              const num = assertPositiveGithubNumber(githubNumber);
+              const tok = await mintRepoToken(cfg.BROKER_FUNCTION_NAME, mirrorRepo);
+              const gh = new GitHubClient({ tokens: new StaticTokenSource(tok), repo: mirrorRepo, budget: 4, maxWaitMs: 5_000 });
+              // The webhook also sends no finding when it did not trust the thread: apply the same author check here.
+              const item = `/repos/${mirrorRepo}/issues/${num}`;
+              const issue = (await gh.request<MirrorItem>("GET", item)).data;
+              const isPull = Boolean(issue?.pull_request);
+              const source = isPull
+                ? (await gh.request<MirrorItem>("GET", `/repos/${mirrorRepo}/pulls/${num}`)).data
+                : issue;
+              return extractTrustedFindingIds(source, mirrorRepo, {
+                botLogins,
+                pullHeadRequired: isPull,
+              });
+            } catch {
+              return [];
+            }
+          },
           lookupRepoPermission: async (mirrorRepo, login) => {
             try {
               const tok = await mintRepoToken(cfg.BROKER_FUNCTION_NAME, mirrorRepo);
@@ -71,9 +116,10 @@ export async function handler(event: SqsEvent) {
             }
           },
           postMirrorComment: async (mirrorRepo, githubNumber, body) => {
+            const num = assertPositiveGithubNumber(githubNumber);
             const tok = await mintRepoToken(cfg.BROKER_FUNCTION_NAME, mirrorRepo);
             const gh = new GitHubClient({ tokens: new StaticTokenSource(tok), repo: mirrorRepo, budget: 4, maxWaitMs: 5_000 });
-            await gh.request("POST", `/repos/${mirrorRepo}/issues/${githubNumber}/comments`, { body });
+            await gh.request("POST", `/repos/${mirrorRepo}/issues/${num}/comments`, { body: { body } });
           },
         },
       );
