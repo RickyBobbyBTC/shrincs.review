@@ -1,9 +1,9 @@
 // `shrincs-gate` core for the `hygiene` handler (01 §5.9, REQ-212, 541, 563, 564, 576, 577, 581, 711, 721, 742, 754,
 // 755, 1211, 1218; 03 §2.3 D–E). Pure decision logic: GitHub and Task API access are injected by the handler.
 // The check-run output carries only structured fields generated here (REQ-577) — never free text from the PR.
-import { checkPr, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
+import { checkPr, parseTrailers, withRenameSources, type CommitInput, type PrFile, type PrForm } from "../../../checker/src/pr.ts";
 import { parseFrontMatter } from "../../../checker/src/frontmatter.ts";
-import { SEQ_ID } from "../../../checker/src/ids.ts";
+import { EXP_ID, SEQ_ID } from "../../../checker/src/ids.ts";
 import { checkFindingMissionScope } from "../../../checker/src/finding-scope.ts";
 import { checkFollowUpCap, checkFollowUpCreated } from "../../../checker/src/follow-ups.ts";
 import { BUG_CREDITS_PATH, checkBugCreditChanges } from "../../../checker/src/governance.ts";
@@ -33,6 +33,8 @@ export interface LeaseVerification {
    * API): the reservation check is skipped then.
    */
   reserved_ids?: string[];
+  /** Targets of the leased task (issue #51238); empty or undefined when the task has no targets or on an older API. */
+  task_targets?: string[];
 }
 
 export interface Approval {
@@ -62,7 +64,15 @@ export interface GateInput {
   /** For an `a/<FND>` amendment: what the finding already has on the base branch (absent: not checked). */
   amendmentBase?: { reviews: number; decisions: number; withdrawn: boolean };
   form?: PrForm;
-  author: { tier: Tier; open_prs: number; maintainer: boolean; open_prs_limit?: number; unverified?: boolean };
+  author: {
+    tier: Tier;
+    open_prs: number;
+    /** 1-based FIFO rank of this PR among the author's open PRs (oldest first), when known. */
+    open_pr_rank?: number;
+    maintainer: boolean;
+    open_prs_limit?: number;
+    unverified?: boolean;
+  };
   lease: LeaseVerification;
   /**
    * IDs reserved to the PR author (`GET /internal/ids/held`), used to enforce sequential-ID reservations on
@@ -82,6 +92,38 @@ export interface GateInput {
   queueHeadChanged?: boolean;
   /** Gate clock (ISO 8601), for the follow-up `created` bound (ADR 0016); defaults to the current time. */
   now?: string;
+}
+
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/**
+ * ADR 0035 amendment (issue #43896): after reviews, an author may correct only the finding's `pins` (and the
+ * `updated` date), keeping the body, `review_round` and every other metadata field unchanged, so the existing
+ * counted reviews stay valid and the automatic review re-runs against the corrected pins.
+ */
+export function isPinsOnlyAmendment(baseText: string, headText: string): boolean {
+  let base: ReturnType<typeof parseFrontMatter>;
+  let head: ReturnType<typeof parseFrontMatter>;
+  try {
+    base = parseFrontMatter(baseText);
+    head = parseFrontMatter(headText);
+  } catch {
+    return false;
+  }
+  if (base.body !== head.body) return false;
+  const relevant = (data: Record<string, unknown>) => {
+    const { pins: _pins, updated: _updated, ...rest } = data;
+    return { ...rest, review_round: rest.review_round ?? 1 };
+  };
+  return canonicalJson(relevant(base.data)) === canonicalJson(relevant(head.data));
 }
 
 export interface GateDecision {
@@ -143,7 +185,7 @@ export const GUARDRAIL_PR_NUMBER_MIN = 24600;
 export const AUTHOR_CHECK_PR_NUMBER_MIN = 31500;
 /** Most authors a new record may list. Existing records list at most 3. */
 export const MAX_RECORD_AUTHORS = 5;
-const RECORD_CREATED_SLACK_MS = 3 * 86_400_000;
+const RECORD_CREATED_SLACK_MS = 2 * 86_400_000;
 /** UTC+14 is the furthest time zone ahead of UTC: a date-only `created` from there is at most this far ahead. */
 const RECORD_CREATED_FUTURE_MS = 14 * 3_600_000;
 /** A date-only withdrawal `created` (midnight UTC) of today stays within this; yesterday's never does. */
@@ -166,14 +208,17 @@ function supersedesTargets(data: Record<string, unknown>): string {
   return JSON.stringify(targets.sort());
 }
 
-const FOREIGN_FROZEN_FIELDS = ["kind", "follow_ups", "stratum", "promoted_to_finding", "subject", "task", "lease"] as const;
+const FOREIGN_FROZEN_FIELDS = [
+  "kind", "follow_ups", "stratum", "promoted_to_finding", "points_basis", "subject", "task", "lease",
+  "statement_ref", "assumptions", "kernel_type_hash", "system", "model_scope", "origin", "agent",
+] as const;
 
 const LEASE_FREE_KINDS = new Set(["withdrawal", "amendment", "proposal", "maintainer", "orchestrator"]);
 
 /** Rule of a new record whose sequential ID is not reserved to the PR's lease or author (issue 1166). */
 export const ID_NOT_RESERVED = "gate.id-not-reserved";
 /** Prefixes of the sequential IDs the Task API hands out per lease or person (`POST /ids/reserve`, lease issue). */
-const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST"]);
+const RESERVED_PREFIXES = new Set(["FND", "REV", "GRV", "LEAD", "TASK", "PRF", "TVS", "ADP", "QST", "EXP"]);
 
 /**
  * New records (added or renamed files) whose front-matter `id` is a sequential ID of a reserved prefix that is not in
@@ -192,8 +237,18 @@ export function unreservedRecordIds(files: PrFile[], contents: Record<string, st
     } catch {
       continue; // not a record (evidence, notes); the validator reports broken records
     }
-    if (typeof id !== "string" || !SEQ_ID.test(id) || !RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) continue;
-    if (!reserved.has(id)) out.push({ path: f.path, id });
+    if (typeof id !== "string") continue;
+    let reservedKey: string;
+    if (EXP_ID.test(id)) {
+      // The API reserves an explainer's `EXP-<nnn>` prefix; the record ID adds `-<slug>`.
+      reservedKey = id.split("-").slice(0, 2).join("-");
+    } else if (SEQ_ID.test(id) && RESERVED_PREFIXES.has(id.split("-")[0] ?? "")) {
+      reservedKey = id;
+    } else {
+      continue;
+    }
+    if (!RESERVED_PREFIXES.has(reservedKey.split("-")[0] ?? "")) continue;
+    if (!reserved.has(reservedKey)) out.push({ path: f.path, id });
   }
   return out;
 }
@@ -245,6 +300,7 @@ function inspectGuardrails(
 
 function checkRecordOwnershipAndImmutability(
   input: GateInput,
+  policy: Policy,
   kind: string | undefined,
   findingId: string | undefined,
   isRecordPr: boolean,
@@ -264,6 +320,21 @@ function checkRecordOwnershipAndImmutability(
         level: "error",
       });
     }
+  }
+
+  // 1b. Modifying an existing proof source file requires a maintainer or independent approval.
+  const independentApprovals = input.approvals.filter((a) => a.user_id !== authorId && !a.involved);
+  const peerTiers = policy.tiers.launch_open_tiers === true ? LAUNCH_APPROVER_TIERS : APPROVER_TIERS;
+  const proofEditApproved = independentApprovals.some((a) => a.maintainer)
+    || independentApprovals.filter((a) => peerTiers.has(a.tier)).length >= 2;
+  for (const f of input.files) {
+    if (f.status !== "modified" || !/^proofs\/(?:lean\/review|rocq)\//.test(f.path) || proofEditApproved) continue;
+    out.push({
+      path: f.path,
+      rule: "gate.foreign-proof-edit",
+      message: "modifying an existing proof source file requires a maintainer or independent approval",
+      level: "error",
+    });
   }
 
   // 2. Newly added records on future PRs must carry `authors[0] === pr.author_id` and a fresh `created` date.
@@ -302,7 +373,7 @@ function checkRecordOwnershipAndImmutability(
           out.push({
             path,
             rule: "gate.created-stale",
-            message: "new record created date must be within 3 days of submission",
+            message: "new record created date must be within 2 days of submission",
             level: "error",
           });
         } else if (createdMs > nowMs + RECORD_CREATED_FUTURE_MS) {
@@ -338,13 +409,22 @@ function checkRecordOwnershipAndImmutability(
       }
     }
     const setsTrusted = Boolean(head.scope_author_maintainer) && !(base && base.scope_author_maintainer);
-    const setsBasis = typeof head.points_basis === "number" && head.points_basis !== base?.points_basis;
+    const setsBasis = (typeof head.points_basis === "number" || typeof base?.points_basis === "number")
+      && head.points_basis !== base?.points_basis;
     const rewritesMaintainerTask = Boolean(base?.scope_author_maintainer) && f.status === "modified";
     if (setsTrusted || setsBasis || rewritesMaintainerTask) {
       out.push({
         path: f.path,
         rule: "gate.maintainer-task-fields",
         message: "only a maintainer may set scope_author_maintainer or a fixed points_basis, or edit a maintainer-scoped task",
+        level: "error",
+      });
+    }
+    if (head.scope_author_maintainer === true && base?.scope_author_maintainer !== true) {
+      out.push({
+        path: f.path,
+        rule: "gate.maintainer-flag-only",
+        message: "only a maintainer may set scope_author_maintainer: true",
         level: "error",
       });
     }
@@ -394,16 +474,45 @@ function checkRecordOwnershipAndImmutability(
               level: "error",
             });
           } else if (kind === "amendment" && input.amendmentBase && (input.amendmentBase.reviews > 0 || input.amendmentBase.decisions > 0 || input.amendmentBase.withdrawn)) {
-            // ADR-1002: one amendment, before review. Afterwards it could cut the claimed severity under a refutation
-            // (shrinking the penalty) or raise review_round to set every counted review aside.
-            out.push({
-              path: fndPath,
-              rule: "gate.amendment-after-review",
-              message: "a finding can only be amended before it has reviews, decisions or a withdrawal",
-              level: "error",
-            });
+            // ADR-1002: before review one amendment is allowed. After reviews only a pins-only correction is allowed
+            // (ADR 0035 amendment, issue #43896): it keeps review_round and every other field/body unchanged, so the
+            // counted reviews stay valid and the automatic review re-runs against the corrected pins. Otherwise an
+            // amendment could cut the claimed severity under a refutation or raise review_round to set reviews aside.
+            const base = input.amendmentBase;
+            const headText = input.contents[fndPath];
+            const pinsOnly = base.reviews > 0 && base.decisions === 0 && !base.withdrawn && headText !== undefined
+              && isPinsOnlyAmendment(baseText, headText)
+              && input.files.every((file) => file.path === fndPath);
+            if (!pinsOnly) {
+              out.push({
+                path: fndPath,
+                rule: "gate.amendment-after-review",
+                message: base.reviews > 0 && base.decisions === 0 && !base.withdrawn
+                  ? "after reviews, an amendment may only change the finding's pins and updated date, keeping the body and review_round unchanged"
+                  : "a finding can only be amended before it has reviews, decisions or a withdrawal",
+                level: "error",
+              });
+            }
+          } else if (kind === "amendment" && Number(baseData.review_round ?? 1) >= 2) {
+            // Protocol 6.2 / ADR-1002: a finding may be amended once (review_round 1 -> 2), except for a pins-only
+            // correction (ADR 0035 / #43896) keeping the body and review_round unchanged.
+            const headText = input.contents[fndPath];
+            const pinsOnly = (!input.amendmentBase || (input.amendmentBase.decisions === 0 && !input.amendmentBase.withdrawn))
+              && headText !== undefined
+              && isPinsOnlyAmendment(baseText, headText)
+              && input.files.every((file) => file.path === fndPath);
+            if (!pinsOnly) {
+              out.push({
+                path: fndPath,
+                rule: "gate.amendment-already-amended",
+                message: "a finding may only be amended once (review_round is already >= 2)",
+                level: "error",
+              });
+            }
           } else if (kind === "amendment" && input.contents[fndPath] !== undefined) {
             const headData = parseFrontMatter(input.contents[fndPath]!, fndPath).data;
+            const baseRound = Number(baseData.review_round ?? 1);
+            const headRound = Number(headData.review_round ?? 1);
             if (
               headData.id !== baseData.id ||
               String(headData.created ?? "") !== String(baseData.created ?? "") ||
@@ -411,12 +520,14 @@ function checkRecordOwnershipAndImmutability(
               JSON.stringify(headData.co_finder_shares ?? null) !== JSON.stringify(baseData.co_finder_shares ?? null) ||
               // `task` and `lease` tie the finding to the work it answers (follow-up credit, answered tasks).
               String(headData.task ?? "") !== String(baseData.task ?? "") ||
-              String(headData.lease ?? "") !== String(baseData.lease ?? "")
+              String(headData.lease ?? "") !== String(baseData.lease ?? "") ||
+              !Number.isFinite(headRound) ||
+              (Number.isFinite(baseRound) && headRound < baseRound)
             ) {
               out.push({
                 path: fndPath,
                 rule: "gate.immutable-metadata",
-                message: "amendments may not alter finding id, created date, authors, co_finder_shares, task or lease",
+                message: "amendments may not alter finding id, created date, authors, co_finder_shares, task, lease or lower review_round",
                 level: "error",
               });
             }
@@ -432,7 +543,17 @@ function checkRecordOwnershipAndImmutability(
       if (f.path.startsWith("people/") || (kind === "amendment" && findingId && f.path === `findings/${findingId}/finding.md`)) continue;
       const baseText = input.baseContents[f.path];
       const headText = input.contents[f.path];
-      if (baseText === undefined || headText === undefined) continue;
+      if (baseText === undefined) {
+        // SEC-08: Fail closed rather than silently skipping ownership/immutability checks when base text could not be read.
+        out.push({
+          path: f.path,
+          rule: "gate.base-unreadable",
+          message: `could not read base-branch copy of ${f.path} to verify record ownership and immutability`,
+          level: "error",
+        });
+        continue;
+      }
+      if (headText === undefined) continue;
       try {
         const baseData = parseFrontMatter(baseText, f.path).data;
         const headData = parseFrontMatter(headText, f.path).data;
@@ -452,6 +573,20 @@ function checkRecordOwnershipAndImmutability(
             message: "modified records may not alter id, created date, or authors",
             level: "error",
           });
+        }
+        // Graveyard records keep their task/lease binding (and a task-referencing subject) fixed on modification.
+        if (/^graveyard\/[^/]+\.md$/.test(f.path)) {
+          const frozen = ["task", "lease"];
+          if (/^TASK-/.test(String(baseData.subject ?? "")) || /^TASK-/.test(String(headData.subject ?? ""))) frozen.push("subject");
+          const changed = frozen.filter((k) => JSON.stringify(headData[k] ?? null) !== JSON.stringify(baseData[k] ?? null));
+          if (changed.length > 0) {
+            out.push({
+              path: f.path,
+              rule: "gate.immutable-metadata",
+              message: `modified graveyard records may not alter ${changed.join(", ")}`,
+              level: "error",
+            });
+          }
         }
         // Deprecating a record reverses its authors' points; only one of its authors (or a maintainer) may do it.
         if (headData.deprecated && !baseData.deprecated && !baseAuthors.includes(authorId)) {
@@ -510,14 +645,55 @@ function reasonFor(rule: string): ReasonCode {
 
 /**
  * ADR 0047 (no backdating): when the PR changes governance/bug-credits.yaml, compare it with the base branch's copy.
- * A new file is compared with an empty list; a modified file whose base text was not read is not checked here.
+ * A new file is compared with an empty list; a modified file whose base text was not read fails closed (SEC-08).
  */
 function bugCreditChanges(input: GateInput): Issue[] {
   const f = input.files.find((x) => x.path === BUG_CREDITS_PATH);
   if (!f || f.status === "removed") return [];
   const base = f.status === "added" ? "" : input.bugCreditsBase;
-  if (base === undefined) return [];
+  if (base === undefined) {
+    return [{
+      path: BUG_CREDITS_PATH,
+      rule: "bug-credit.base-unreadable",
+      message: `could not read base-branch copy of ${BUG_CREDITS_PATH} to verify bug-credit changes`,
+      level: "error",
+    }];
+  }
   return checkBugCreditChanges(base, input.contents[BUG_CREDITS_PATH], input.now ?? new Date().toISOString());
+}
+
+/**
+ * Protected merged-record directories that `m/*` / platform PRs must not delete accidentally (issue #109040).
+ * Non-platform record PRs already refuse all deletions via `checkPaths` (`paths.deletion`); maintainer PRs bypass
+ * `checkPaths`, so this guard catches accidental record deletions unless the PR explicitly opts in.
+ */
+export const MAINTAINER_RECORD_DELETION_RULE = "paths.maintainer-record-deletion";
+const PROTECTED_RECORD_PREFIXES = ["findings/", "graveyard/", "proofs/", "reviews/"] as const;
+const ALLOW_RECORD_DELETION_BODY_RE = /^\s*(?:-\s*)?allow[-_]record[-_]deletion\s*:\s*(?:true|yes)\s*$/im;
+
+function hasRecordDeletionOptIn(body: string, commits: CommitInput[]): boolean {
+  if (ALLOW_RECORD_DELETION_BODY_RE.test(body)) return true;
+  for (const c of commits) {
+    const vals = parseTrailers(c.message)?.get("allow-record-deletion");
+    if (vals?.some((v) => /^(?:true|yes)$/i.test(v.trim()))) return true;
+  }
+  return false;
+}
+
+function checkMaintainerRecordDeletions(input: GateInput): Issue[] {
+  if (hasRecordDeletionOptIn(input.pr.body, input.commits)) return [];
+  const out: Issue[] = [];
+  for (const f of withRenameSources(input.files)) {
+    if (f.status !== "removed") continue;
+    if (!PROTECTED_RECORD_PREFIXES.some((p) => f.path.startsWith(p))) continue;
+    out.push({
+      path: f.path,
+      rule: MAINTAINER_RECORD_DELETION_RULE,
+      message: "maintainer/platform PRs may not delete protected record files without explicit allow-record-deletion opt-in",
+      level: "error",
+    });
+  }
+  return out;
 }
 
 const SAFE_PATH_RE = /[^A-Za-z0-9._/ -]/g;
@@ -540,7 +716,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const r = checkPr(
     {
       branch: input.pr.branch, title: input.pr.title, body: input.pr.body, commits: input.commits, files: input.files,
-      form: input.form, taskKind: input.lease.task_kind, taskSubject: input.lease.task_subject, taskKindUnverified: input.lease.status === "unreachable",
+      form: input.form, taskKind: input.lease.task_kind, taskSubject: input.lease.task_subject, taskTargets: input.lease.task_targets, taskKindUnverified: input.lease.status === "unreachable",
       filesIncomplete: input.filesIncomplete, contents: input.contents,
     },
     policy,
@@ -550,13 +726,25 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     ...r.issues,
     ...checkFollowUpCap(input.contents, policy),
     ...checkFollowUpCreated(input.contents, input.files, input.now ?? new Date().toISOString()),
-    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch }),
+    ...checkFindingMissionScope(input.contents, input.files, policy, { branch: r.branch, baseContents: input.baseContents, taskSubject: input.lease.task_subject }),
     ...bugCreditChanges(input),
     ...input.treeIssues,
   ].filter((i) => i.level === "error");
   for (const e of errors) reasons.add(reasonFor(e.rule));
 
   const kind = r.branch?.kind;
+  if (kind === "maintainer" || (r.platform && kind === undefined)) {
+    const deletedRecords = checkMaintainerRecordDeletions(input);
+    if (deletedRecords.length > 0) {
+      for (const e of deletedRecords) {
+        errors.push(e);
+        reasons.add(reasonFor(e.rule));
+      }
+      notes.push(
+        `paths: this maintainer/platform pull request deletes ${deletedRecords.length} protected record file(s) under findings/, graveyard/, proofs/, or reviews/. Record files are normally never deleted (deprecate or supersede instead). Restore the deleted file(s), or if deletion is intentional, add \`allow-record-deletion: true\` on its own line in the PR body or as a commit trailer.`,
+      );
+    }
+  }
   // GitHub PR head branches cannot be renamed in place: a non-platform PR on an unparseable branch (e.g. `g/GRV-*` or
   // `patch-1`) can never pass `pr.branch`, so close it immediately with structured branch guidance.
   if (input.event === "pull_request" && kind === undefined && !r.platform) {
@@ -580,7 +768,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     && input.pr.author_id > 0 && String(input.pr.author_id) === input.orchestratorBotUserId;
   const isRecordPr = !r.platform && kind !== "maintainer";
 
-  for (const e of checkRecordOwnershipAndImmutability(input, kind, r.branch?.finding, isRecordPr)) {
+  for (const e of checkRecordOwnershipAndImmutability(input, policy, kind, r.branch?.finding, isRecordPr)) {
     errors.push(e);
     reasons.add(reasonFor(e.rule));
   }
@@ -608,10 +796,18 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   // Enforcing the cap on merge groups would block the very merges that bring the author back under the limit.
   // Owner decision 2026-12-12: over the cap the gate fails, but the PR is never closed for it. It stays open with
   // a label and passes when it is evaluated again with the author back under the cap.
-  if (input.event === "pull_request" && isRecordPr && !input.author.maintainer && input.author.tier !== "T0" && input.author.open_prs > limit) {
+  // FIFO anti-deadlock: if an author exceeds `limit` (e.g. a burst or a merge-train pause), their oldest `limit`
+  // open PRs (`1 <= open_pr_rank <= limit`) remain admissible so the merge train can drain them back under the cap;
+  // only PRs ranked beyond `limit` (or without a known rank in `[1, limit]`) wait on `limit-open-prs`.
+  const withinFifoCap = input.author.open_pr_rank !== undefined
+    && Number.isInteger(input.author.open_pr_rank)
+    && input.author.open_pr_rank >= 1
+    && input.author.open_pr_rank <= limit;
+  if (input.event === "pull_request" && isRecordPr && !input.author.maintainer && input.author.tier !== "T0" && input.author.open_prs > limit && !withinFifoCap) {
     reasons.add("limit-open-prs");
     add.add(OPEN_PR_LIMIT_LABEL);
-    notes.push(`limit-open-prs: the author has ${input.author.open_prs} open pull requests and the limit is ${limit}. This pull request stays open. It is checked again when one of the author's pull requests is merged or closed, and on any push or edit.`);
+    const rankNote = input.author.open_pr_rank !== undefined ? ` (this PR is #${input.author.open_pr_rank} oldest)` : "";
+    notes.push(`limit-open-prs: the author has ${input.author.open_prs} open pull requests${rankNote} and the limit is ${limit}. This pull request stays open. It is checked again when one of the author's pull requests is merged or closed, and on any push or edit.`);
   } else if (input.event === "pull_request") remove.add(OPEN_PR_LIMIT_LABEL);
 
   // Lease (REQ-564: an unreachable API marks the PR, never closes it). Graph curation is leased work like every
@@ -689,12 +885,11 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const treeFlags = input.treeIssues.filter((i) => i.level !== "error");
   for (const f of treeFlags) notes.push(`flag: ${f.rule} ${cleanPath(f.path)}`);
 
-  // When lease verification was unreachable and the task kind is unknown, path rules could not be checked:
-  // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
-  // while `waitsOnOthers` still keeps it off the author's failing-PR attention list.
-  const pathsUnchecked = needsLease && input.lease.status === "unreachable" && !input.lease.task_kind;
-  const failing = [...reasons].filter((x) => x !== "lease-unverified" && x !== "author-unverified");
-  const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
+  // SEC-08: Fail closed on any reason, including `lease-unverified` and `author-unverified`, so a PR whose lease,
+  // author tier, open-PR cap, or ID reservations could not be verified never receives a green `shrincs-gate`.
+  // `waitsOnOthers(reasons)` remains true for these waits, keeping the PR open, unclosed, off the author's
+  // failing-PR attention list, and exempt from sweeper staleness.
+  const conclusion = reasons.size === 0 ? "success" : "failure";
 
   // Say a verification hold clears by itself only when nothing else is wrong: beside a failure the author must fix
   // (or a close), "you do not need to push again" would contradict the fix.
@@ -707,10 +902,11 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   // (GitHub forbids non-collaborators from reopening PRs closed by a bot; issues #36055, #36599, #36715, #36726).
   // Only unfixable-in-place failures (`naming`/invalid branch, `tier-t0`, `no-lease` set above) auto-close.
 
-  // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, valid lease owning the ID, lint clean.
+  // submission-gate for findings (REQ-1211, 03 §2.3 A): T1+, verified author/lease owning the ID, lint clean.
   let intake: GateDecision["intake"] = null;
   const fid = r.branch?.finding;
   if (input.event === "pull_request" && kind === "finding" && fid && close === null && errors.length === 0
+      && !reasons.has("author-unverified") && !reasons.has("lease-unverified")
       && (input.lease.status === "active" || input.lease.status === "grace") && input.lease.owns_finding_id === true) {
     intake = { finding_id: fid, pr: input.pr.number, head_sha: input.pr.head_sha, author_id: input.pr.author_id };
   }
@@ -814,6 +1010,37 @@ export function formatGateCloseComment(opts: {
       `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
     );
   }
+  return lines.join("\n");
+}
+
+/**
+ * Structured, untrusted-text-free feedback comment posted when a PR is held while waiting on others
+ * (transient verification outage or required approvals). Never echoes raw PR text (REQ-577).
+ */
+export function formatGateHoldComment(opts: {
+  number: number;
+  headSha: string;
+  decision: GateDecision;
+}): string {
+  const { number, headSha, decision } = opts;
+  const reasons = decision.reasons.filter((r) => r !== "ok");
+  const lines: string[] = [
+    "### Automated check hold (`shrincs-gate`)",
+    "",
+    `Pull request #${number} (commit \`${headSha.slice(0, 12)}\`) is currently held on \`shrincs-gate\` with reason(s): \`${reasons.join(", ")}\`.`,
+  ];
+  const details: string[] = decision.notes.slice(0, 10).map((n) => n.replace(/@/g, ""));
+  if (reasons.includes("approval-required") && !details.some((n) => n.startsWith("approval-required:"))) {
+    details.push("approval-required: this pull request requires independent peer or maintainer approval before merging. It stays open and `shrincs-gate` re-runs automatically when approvals are submitted.");
+  }
+  if (reasons.includes("platform-approval-required") && !details.some((n) => n.startsWith("platform-approval-required:"))) {
+    details.push("platform-approval-required: this pull request touches a maintainer-gated path and waits for maintainer approval. It stays open and `shrincs-gate` re-runs automatically when approved.");
+  }
+  if (details.length > 0) {
+    lines.push("", "**Details:**");
+    for (const d of details) lines.push(`- ${d}`);
+  }
+  lines.push("", "No push or replacement pull request is needed while this hold is active.");
   return lines.join("\n");
 }
 

@@ -7,6 +7,12 @@ variable "alert_email" {
   type        = string
 }
 
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert email (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder is disrupted."
+  type        = string
+  default     = null
+}
+
 variable "lambda_function_names" {
   description = "Functions that get an Errors alarm."
   type        = list(string)
@@ -14,6 +20,18 @@ variable "lambda_function_names" {
 
 variable "webhook_function_name" {
   type = string
+}
+
+variable "mirror_webhook_function_name" {
+  description = "Optional mirror-webhook Lambda function name; when set, gets a 2-of-3 throttle alarm and bad-signature metric alarm."
+  type        = string
+  default     = null
+}
+
+variable "mirror_webhook_log_group_name" {
+  description = "Optional mirror-webhook CloudWatch log group name; defaults to /aws/lambda/<mirror_webhook_function_name>."
+  type        = string
+  default     = null
 }
 
 variable "orchestrator_function_name" {
@@ -30,6 +48,12 @@ variable "runner_alarms_enabled" {
 variable "sqs_queue_names" {
   description = "Queues that get an age-of-oldest-message alarm."
   type        = list(string)
+}
+
+variable "sqs_dlq_names" {
+  description = "Dead-letter queues that alarm immediately on any visible message."
+  type        = list(string)
+  default     = []
 }
 
 variable "health_check_ids" {
@@ -96,4 +120,16 @@ variable "site_deployer_function_name" {
 variable "api_log_group_name" {
   description = "API host log group (modules/web-host log_group_name); API worker and shutdown ALERT filters read it."
   type        = string
+}
+
+variable "hygiene_function_name" {
+  description = "Optional hygiene Lambda function name; when set, alarms on sustained average invocation duration over 120 s."
+  type        = string
+  default     = null
+}
+
+variable "backups_bucket_name" {
+  description = "Optional S3 backups bucket name; when set, alerts on CloudTrail S3 data events (DeleteObject, DeleteObjects, PutObjectRetention, PutObjectLegalHold) targeting the bucket."
+  type        = string
+  default     = null
 }

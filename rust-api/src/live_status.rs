@@ -1,9 +1,9 @@
-//! Public live operational telemetry and stuck-work triage detector (GET /api/v1/status/live). Mirrors api/src/live-status.ts.
+//! Public live operational telemetry and stuck-work triage detector (GET /api/v1/status/live).
 //! Memoized for 2 seconds so rapid browser polling (every 3-5 s across tabs) stays cheap, while remaining strictly public
 //! (never reads sessions, operator_audit, implementer_reservations, report notes, or raw errors).
 use crate::{
     autoreview::{DEFAULT_MAX_IN_FLIGHT, limits, runtime}, bugreport::BUGS_PER_DAY, checker::{derive::derive_all, follow_ups::follow_up_leads, model::{RecordFile, RepoContent}}, context::Ctx,
-    controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
+    controls::{mode, pauses}, db::{Args, FromRow}, internal::queue_snapshot, js, latch::OneMaker, leases::{LeaseRow, effective_last_heartbeat_at, stuck_state}, questions::queue_policy, release::release_version, snapshot::protocol_info,
     task_catalog::Loose, tasks::{all_merged_slots, all_slot_counts, derive_ctx, live_state}, util::{DAY, HOUR, MIN, Ms, Res, iso}, window::{task_window, window_status},
 };
 use parking_lot::Mutex;
@@ -399,6 +399,10 @@ fn stale_leases(ctx: &Ctx, now: Ms) -> Res<(Vec<Value>, i64)> {
 // ---- the whole status --------------------------------------------------------------------------------------------------------
 
 pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
+    build_live_status(ctx, ctx.app.write_overload_since().is_some())
+}
+
+fn build_live_status(ctx: &Ctx, overloaded: bool) -> Res<Value> {
     let now = ctx.now();
     let now_iso = iso(now);
     let (day, month) = (&now_iso[..10], &now_iso[..7]);
@@ -529,9 +533,10 @@ pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
     // waited past the stall window. Open failing PRs and aging intake are contributor/workflow queues with no gate or
     // merge-queue heartbeat in this database, so they do not imply a platform component is down.
     let trouble = failed_jobs + stalled_jobs > 0 || oldest_queued.is_some_and(|age| age >= STALLED_QUEUE / MIN);
+    let (api, leasing) = crate::snapshot::service_states(&m, overloaded);
     let components = json!([
-        { "name": "task-api", "state": match m.as_str() { "normal" => "ok", "paused" => "paused", _ => "degraded" } },
-        { "name": "leasing", "state": match m.as_str() { "paused" => "paused", "degraded-no-leases" => "degraded", _ => "ok" } },
+        { "name": "task-api", "state": api },
+        { "name": "leasing", "state": leasing },
         { "name": "content-sync", "state": if sync_failed { "degraded" } else { "ok" } },
         { "name": "auto-review", "state": if auto_review.is_none() { "paused" } else if trouble { "degraded" } else { "ok" } },
     ]);
@@ -564,7 +569,7 @@ pub fn live_status_object(ctx: &Ctx) -> Res<Value> {
             "buckets_5m": throughput.buckets_json(),
             "budgets": {
                 "auto_review": { "enabled": auto_review.is_some(), "day_usd": day_usd, "day_cap_usd": caps["perDayUsd"], "month_usd": month_usd, "month_cap_usd": caps["perMonthUsd"] },
-                "bug_reports_today": { "day": day, "new_issues": of(&bugs, "filed"), "new_issue_cap": BUGS_PER_DAY, "plus_ones": of(&bugs, "plus-one"), "manual_fallbacks": of(&bugs, "manual") },
+                "bug_reports_today": { "day": day, "new_issues": of(&bugs, "filed"), "new_issue_cap": BUGS_PER_DAY, "plus_ones": of(&bugs, "plus-one"), "manual_fallbacks": of(&bugs, "manual") + of(&bugs, "manual-local") },
             },
         },
         "queues": {
@@ -619,15 +624,32 @@ fn recent_events(ctx: &Ctx) -> Res<Vec<Value>> {
     }).collect())
 }
 
-struct Memoized(Mutex<Option<(Ms, Arc<[u8]>)>>);
+struct CachedStatus {
+    at: Ms,
+    overload_since: Option<Ms>,
+    body: Arc<[u8]>,
+}
 
-/// The JSON of GET /api/v1/status/live, memoized for 2 s, and made again when the clock moves backwards (in tests).
+#[derive(Default)]
+struct Memoized {
+    cached: Mutex<Option<CachedStatus>>,
+    maker: OneMaker,
+}
+
+/// The JSON of GET /api/v1/status/live, memoized for 2 s with single-flight coalescing so concurrent polls share
+/// one build without holding reader connections, and made again when the clock moves backwards (in tests).
 pub fn live_status_bytes(ctx: &Ctx) -> Res<Arc<[u8]>> {
-    let (now, memo) = (ctx.now(), ctx.app.state.get(|| Memoized(Mutex::new(None))));
-    if let Some((_, body)) = memo.0.lock().as_ref().filter(|(at, _)| (0..TTL).contains(&(now - at))) {
-        return Ok(body.clone());
-    }
-    let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&live_status_object(ctx)?)).into();
-    *memo.0.lock() = Some((now, body.clone()));
-    Ok(body)
+    let memo = ctx.app.state.get(Memoized::default);
+    let kept = || {
+        let now = ctx.now();
+        let overload_since = ctx.app.write_overload_since();
+        memo.cached.lock().as_ref().filter(|s| s.overload_since == overload_since && (0..TTL).contains(&(now - s.at))).map(|s| s.body.clone())
+    };
+    memo.maker.get(ctx, "live status", kept, || {
+        let now = ctx.now();
+        let overload_since = ctx.app.write_overload_since();
+        let body: Arc<[u8]> = js::Utf8::into_utf8(js::stringify(&build_live_status(ctx, overload_since.is_some())?)).into();
+        *memo.cached.lock() = Some(CachedStatus { at: now, overload_since, body: body.clone() });
+        Ok(body)
+    })
 }

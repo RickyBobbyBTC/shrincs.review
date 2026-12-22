@@ -162,6 +162,79 @@ describe("first-boot.sh", () => {
     const order = log.split("\n").map((l) => l.split(" ")[0]);
     expect(order.indexOf("install-release")).toBeGreaterThan(order.indexOf("ensure-packages"));
   });
+
+  it("runs daemon-reexec and restarts SSM on first boot even when unit drop-in already configures Environment (#64814)", async () => {
+    const calls = join(tmp, "first-boot-proxy-calls.log");
+    const procRoot = join(tmp, "proc-first-boot");
+    mkdirSync(join(procRoot, "4321"), { recursive: true });
+    // Live SSM process lacks HTTPS_PROXY even though `systemctl show -p Environment` reflects the reloaded drop-in.
+    writeFileSync(join(procRoot, "4321/environ"), "PATH=/usr/sbin:/usr/bin\0LANG=C.UTF-8\0");
+    const rec = (n: string) => `echo "${n} $*" >> ${calls}; exit 0`;
+    const sbin = stubDir("sbin-proxy-1", {
+      "shrincs-check-no-ssh": rec("check-no-ssh"),
+      "shrincs-ensure-packages": rec("ensure-packages"),
+      "shrincs-install-release": rec("install-release"),
+    });
+    const bin = stubDir("bin-systemctl-first-boot", {
+      systemctl: [
+        `echo "systemctl $*" >> ${calls}`,
+        `case "$*" in`,
+        `  "show -p Environment "*) echo "Environment=HTTPS_PROXY=http://10.42.0.10:3128" ;;`,
+        `  "show -p DefaultEnvironment --value") echo "" ;;`,
+        `  "show -p MainPID --value "*) echo "4321" ;;`,
+        `esac`,
+        `exit 0`,
+      ].join("\n"),
+    });
+    const conf = join(tmp, "boot-proxy-1.conf");
+    writeFileSync(conf, "proxy=http://10.42.0.10:3128\n");
+    const r = await run("bash", [join(boot, "first-boot.sh"), "0.1.0", "a".repeat(64)], {
+      PATH: `${bin}:${process.env.PATH}`,
+      SHRINCS_BOOT_CONF: conf,
+      SHRINCS_SBIN: sbin,
+      SHRINCS_PROC_ROOT: procRoot,
+    });
+    expect(r.code, r.out).toBe(0);
+    const log = readFileSync(calls, "utf8");
+    expect(log).toContain("systemctl daemon-reexec");
+    expect(log).toContain("systemctl restart snap.amazon-ssm-agent.amazon-ssm-agent.service");
+  });
+
+  it("skips daemon-reexec and SSM restart on SSM Run Command re-run when PID 1 and live SSM process already have HTTPS_PROXY (#64814)", async () => {
+    const calls = join(tmp, "rerun-proxy-calls.log");
+    const procRoot = join(tmp, "proc-rerun");
+    mkdirSync(join(procRoot, "4322"), { recursive: true });
+    writeFileSync(join(procRoot, "4322/environ"), "PATH=/usr/sbin:/usr/bin\0HTTPS_PROXY=http://10.42.0.10:3128\0");
+    const rec = (n: string) => `echo "${n} $*" >> ${calls}; exit 0`;
+    const sbin = stubDir("sbin-proxy-2", {
+      "shrincs-check-no-ssh": rec("check-no-ssh"),
+      "shrincs-ensure-packages": rec("ensure-packages"),
+      "shrincs-install-release": rec("install-release"),
+    });
+    const bin = stubDir("bin-systemctl-rerun", {
+      systemctl: [
+        `echo "systemctl $*" >> ${calls}`,
+        `case "$*" in`,
+        `  "show -p DefaultEnvironment --value") echo "HTTPS_PROXY=http://10.42.0.10:3128" ;;`,
+        `  "show -p MainPID --value "*) echo "4322" ;;`,
+        `esac`,
+        `exit 0`,
+      ].join("\n"),
+    });
+    const conf = join(tmp, "boot-proxy-2.conf");
+    writeFileSync(conf, "proxy=http://10.42.0.10:3128\n");
+    const r = await run("bash", [join(boot, "first-boot.sh"), "0.1.0", "a".repeat(64)], {
+      PATH: `${bin}:${process.env.PATH}`,
+      SHRINCS_BOOT_CONF: conf,
+      SHRINCS_SBIN: sbin,
+      SHRINCS_PROC_ROOT: procRoot,
+    });
+    expect(r.code, r.out).toBe(0);
+    const log = readFileSync(calls, "utf8");
+    expect(log).not.toContain("systemctl daemon-reexec");
+    expect(log).not.toContain("systemctl restart snap.amazon-ssm-agent.amazon-ssm-agent.service");
+    expect(r.out).toContain("ssm agent already has the proxy environment; not restarting it");
+  });
 });
 
 describe("check-no-ssh.sh", () => {
@@ -214,5 +287,46 @@ describe("cloud-init and install.sh wiring", () => {
     expect(api).toBeGreaterThan(timers);
     expect(install).toMatch(/systemctl restart shrincs-api\.service \|\| log /);
     expect(install).not.toMatch(/systemctl restart litestream\.service shrincs-api\.service/);
+  });
+});
+
+describe("install.sh symlink handling", () => {
+  const installSrc = readFileSync(join(repoRoot, "infra/host/install.sh"), "utf8");
+
+  it("rejects symlinked data paths before install -d or chown and creates subdirs unprivileged", () => {
+    const dataCheck = installSrc.indexOf('if [ -L "$DATA_DIR" ]; then die "$DATA_DIR must not be a symlink"; fi');
+    const dataInstall = installSrc.indexOf('install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR"');
+    const subInstall = installSrc.indexOf('runuser -u "$SVC_USER" -g "$SVC_USER" -- mkdir -p -m 0750 "$d"');
+    expect(dataCheck).toBeGreaterThan(0);
+    expect(dataInstall).toBeGreaterThan(dataCheck);
+    expect(subInstall).toBeGreaterThan(dataInstall);
+    const preData = installSrc.slice(dataCheck, dataInstall);
+    expect(preData).toContain('[ -e "$DATA_DIR" ] && [ ! -d "$DATA_DIR" ]');
+    const preSub = installSrc.slice(dataInstall, subInstall);
+    expect(preSub).toContain('for d in "$DATA_DIR/export" "$DATA_DIR/tmp"; do');
+    expect(preSub).toContain('if [ -L "$d" ]; then die "$d must not be a symlink"; fi');
+    expect(preSub).toContain('[ -e "$d" ] && [ ! -d "$d" ]');
+    expect(installSrc).not.toContain(
+      'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$DATA_DIR" "$DATA_DIR/export" "$DATA_DIR/tmp"',
+    );
+    expect(installSrc).not.toContain(
+      'install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$d"',
+    );
+  });
+
+  it("rejects a symlinked DB_PATH before restore or chown, and chowns without following links", () => {
+    const dbCheck = 'if [ -L "${CFG[DB_PATH]}" ]; then die "${CFG[DB_PATH]} must not be a symlink"; fi';
+    const beforeRestore = installSrc.indexOf(
+      'if [ ! -e "${CFG[DB_PATH]}" ] && [ "${SHRINCS_SKIP_RESTORE:-0}" != 1 ]; then',
+    );
+    const restore = installSrc.indexOf('"$DEST/bin/litestream" restore');
+    const chown = installSrc.indexOf('chown -h "$SVC_USER":"$SVC_USER" "${CFG[DB_PATH]}"');
+    expect(beforeRestore).toBeGreaterThan(0);
+    expect(installSrc.indexOf(dbCheck)).toBeGreaterThan(0);
+    expect(installSrc.indexOf(dbCheck)).toBeLessThan(beforeRestore);
+    expect(restore).toBeGreaterThan(beforeRestore);
+    expect(chown).toBeGreaterThan(restore);
+    expect(installSrc.slice(restore, chown)).toContain(dbCheck);
+    expect(installSrc).not.toMatch(/chown "\$SVC_USER":"\$SVC_USER" "\$\{CFG\[DB_PATH\]\}"/);
   });
 });

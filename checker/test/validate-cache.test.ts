@@ -1,8 +1,8 @@
 // Cross-worktree SQLite cache + bounded async loader (validate-cache.ts):
 // verifies L1 stat hits, cross-worktree L2 hits, invalidation on file/policy/pin/symlink changes,
 // strict adapter errors, malformed finding child skipping, corrupt DB fail-open, and CI/env toggles.
-import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -68,6 +68,194 @@ describe("validate-cache", () => {
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "off" })).toBeUndefined();
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE: "0" })).toBeUndefined();
     expect(resolveCacheDir(root, { SHRINCS_VALIDATE_CACHE_DIR: "/tmp/custom-cache" })).toBe("/tmp/custom-cache");
+  });
+
+  it("merges Bun worker checks in serial order, skipping children of failed findings across batches", () => {
+    const { root, write } = makeCheckout();
+    // The three nodes/pins and these tasks put the broken parent at the end of a 512-file chunk.
+    mkdirSync(join(root, "tasks"));
+    for (let i = 0; i < 508; i++) {
+      const id = `TASK-${String(i).padStart(6, "0")}`;
+      const text = i === 4 ? "---\nid: a\nid: b\n---\n" : i === 380 ? "broken" : `---\nid: ${id}\ntype: task\n---\n`;
+      writeFileSync(join(root, `tasks/${id}.md`), text);
+    }
+    const badPins = [{ pin: "PIN-R0-missing" }];
+    write("graph/concepts/CON-a.md", conRec("a", { pins: badPins }).data, "<!-- hidden -->\n");
+    writeFileSync(join(root, "findings/FND-000001/finding.md"), "not front matter");
+    writeFileSync(join(root, "findings/FND-000001/reviews/REV-000001.md"), "broken child");
+    write("findings/FND-000001/reviews/REV-000002.md", { pins: badPins });
+    write("findings/FND-000002/finding.md", findingData("FND-000002"), "Finding.\n");
+    writeFileSync(join(root, "findings/FND-000002/withdrawal.md"), "---\nunterminated");
+    mkdirSync(join(root, "findings/FND-000003/finding.md"), { recursive: true }); // read error
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard", { pins: badPins }));
+
+    const script = `
+      import assert from "node:assert/strict";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { recordsWithKinds, validateContent } from "./checker/src/validate.ts";
+      const root = process.argv.at(-1);
+      const policy = loadPolicy(root);
+      async function check(env) {
+        const issues = [], phases = [];
+        const result = await loadValidatedRepoAsync(root, policy, issues, { env, onProgress: p => phases.push(p) });
+        const { repo, prechecked, pinIssuesByPath } = result;
+        const checks = recordsWithKinds(repo).map(([, rec]) => prechecked.get(rec));
+        const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
+        return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
+      }
+      const serial = await check({ CI: "true" });
+      const parallel = await check({ CI: "true", SHRINCS_VALIDATE_WORKERS: "3" });
+      assert.ok(!serial.phases.some(p => p.includes("workers")));
+      assert.ok(parallel.phases.some(p => p.includes("3 workers")));
+      assert.deepEqual(parallel.output, serial.output);
+      assert.equal(parallel.output.pins.length, 2);
+      assert.equal(parallel.output.issues.length, 5);
+
+      const batches = { CI: "true", SHRINCS_VALIDATE_WORKERS: "3", SHRINCS_VALIDATE_BATCH_DIR: root + "/batches" };
+      const cold = await check(batches);
+      const warm = await check(batches);
+      assert.deepEqual(cold.output, serial.output);
+      assert.deepEqual(warm.output, serial.output);
+      assert.ok(warm.phases.some(p => /batch cache: [1-9]/.test(p)));
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(root + "/tasks/TASK-000200.md", "broken");
+      const changed = await check(batches);
+      assert.deepEqual(changed.output, (await check({ CI: "true" })).output);
+      assert.equal(changed.output.issues.length, 6);
+
+      const phases = [];
+      const onProgress = p => phases.push(p);
+      await loadValidatedRepoAsync(root, policy, [], { env: { SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_WORKERS: "5" }, onProgress });
+      const cached = await loadValidatedRepoAsync(root, policy, [], {
+        env: { SHRINCS_VALIDATE_CACHE_DIR: root + "/cache", SHRINCS_VALIDATE_WORKERS: "4" }, onProgress,
+      });
+      assert.ok(cached.cacheStats?.misses > 0);
+      assert.ok(!phases.some(p => p.includes("workers")));
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root], { cwd: ROOT, encoding: "utf8", timeout: 30_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("uses blob IDs only for clean batches and checks edited and newly committed records", () => {
+    const { root, write } = makeCheckout();
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const batches = mkdtempSync(join(tmpdir(), "vcache-batches-"));
+    dirs.push(batches);
+    const commit = () => {
+      git("add", ".");
+      git("commit", "-qm", "records");
+    };
+    const validate = () => JSON.parse(execFileSync("bun", ["-e", `
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      const root = process.argv.at(-1), issues = [];
+      const {repo} = await loadValidatedRepoAsync(root, loadPolicy(root), issues);
+      console.log(JSON.stringify([repo.tasks.length, repo.graveyard.length, issues.map(i => i.path)]));
+    `, root], { cwd: ROOT, encoding: "utf8", env: {
+      ...process.env, CI: "true", SHRINCS_VALIDATE_CACHE: "off", SHRINCS_VALIDATE_COMMIT: git("rev-parse", "HEAD"),
+      SHRINCS_VALIDATE_WORKERS: "2", SHRINCS_VALIDATE_BATCH_DIR: batches,
+    } }));
+    for (let i = 1; i <= 512; i++) {
+      const id = "TASK-" + String(i).padStart(6, "0");
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard"));
+    commit();
+    expect(validate()).toEqual([512, 1, []]);
+    expect(validate()).toEqual([512, 1, []]);
+    writeFileSync(join(root, "tasks/TASK-000001.md"), "broken");
+    expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
+    commit();
+    expect(validate()).toEqual([511, 1, ["tasks/TASK-000001.md"]]);
+  });
+
+  it("caches all regular record dirs by Git blob, deserializes across workers identically to serial, and bypasses dirty trees", () => {
+    const { root, write } = makeCheckout();
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", "-c", "commit.gpgsign=false", ...args], { cwd: root, encoding: "utf8" }).trim();
+    git("init", "-q");
+    const batches = mkdtempSync(join(tmpdir(), "vcache-expanded-"));
+    dirs.push(batches);
+    // Populate >512 records spanning tasks + non-task/graveyard record kinds so worker mode activates across multiple batches.
+    for (let i = 1; i <= 515; i++) {
+      const id = "TASK-" + String(i).padStart(6, "0");
+      write(`tasks/${id}.md`, common(id, "task"));
+    }
+    write("graveyard/GRV-000001.md", common("GRV-000001", "graveyard"));
+    write("reviews/REV-000010.md", common("REV-000010", "review"));
+    write("decisions/DEC-000010.md", common("DEC-000010", "decision"));
+    write("leads/LEAD-000010.md", common("LEAD-000010", "lead"));
+    write("explainer/modules/EXP-intro.md", common("EXP-intro", "explainer"));
+    write("proofs/registry/PRF-000010.md", common("PRF-000010", "proof"));
+    write("crosstest/vectors/TVS-000010.md", common("TVS-000010", "vector-set"));
+    write("web/digests/DIG-core.md", common("DIG-core", "web-digest"));
+    git("add", ".");
+    git("commit", "-qm", "all record kinds");
+    const head = git("rev-parse", "HEAD");
+
+    const script = `
+      import assert from "node:assert/strict";
+      import { readdirSync, writeFileSync } from "node:fs";
+      import { join } from "node:path";
+      import { loadPolicy } from "./checker/src/policy.ts";
+      import { loadValidatedRepoAsync } from "./checker/src/validate-cache.ts";
+      import { recordsWithKinds, validateContent } from "./checker/src/validate.ts";
+      const [root, batches, head] = process.argv.slice(-3);
+      const policy = loadPolicy(root);
+      async function check(env) {
+        const issues = [], phases = [];
+        const result = await loadValidatedRepoAsync(root, policy, issues, { env, onProgress: p => phases.push(p) });
+        const { repo, prechecked, pinIssuesByPath } = result;
+        const checks = recordsWithKinds(repo).map(([, rec]) => prechecked.get(rec));
+        const validation = validateContent(repo, policy, { prechecked, pinIssuesByPath });
+        return { phases, output: { repo, checks, pins: [...pinIssuesByPath], issues, validation } };
+      }
+      const serial = await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" });
+      const workerEnv = {
+        CI: "true",
+        SHRINCS_VALIDATE_CACHE: "off",
+        SHRINCS_VALIDATE_WORKERS: "4",
+        SHRINCS_VALIDATE_BATCH_DIR: batches,
+        SHRINCS_VALIDATE_COMMIT: head,
+      };
+      // Cold run populates git-<sha> batches for tasks AND non-task/graveyard record directories.
+      const cold = await check(workerEnv);
+      assert.deepEqual(cold.output, serial.output);
+      const contextDir = join(batches, readdirSync(batches)[0]);
+      const gitBatchFiles = readdirSync(contextDir).filter(f => f.startsWith("git-"));
+      // 515 tasks (5 batches) + graveyard + findings + reviews + decisions + leads + graph + explainer + proofs + crosstest + web = 15 git- batches.
+      assert.ok(gitBatchFiles.length >= 15, "expected git- batch caches for all 11 record dirs, got " + gitBatchFiles.length);
+
+      // Warm run deserializes git-<sha> batches in parallel across 4 workers and matches serial identically.
+      const warm = await check(workerEnv);
+      assert.deepEqual(warm.output, serial.output);
+      const hitLine = warm.phases.find(p => p.includes("validation batch cache:"));
+      assert.ok(hitLine, "expected batch cache summary phase");
+      const m = /validation batch cache: (\\d+)\\/(\\d+)/.exec(hitLine);
+      assert.ok(m && Number(m[1]) >= 520, "expected >= 520 cached records across all dirs, got " + hitLine);
+
+      // Dirty tracked edit in a non-task/graveyard directory (graph/) must bypass blob cache and report immediately.
+      writeFileSync(join(root, "graph/concepts/CON-a.md"), "not front matter");
+      const dirtyTracked = await check(workerEnv);
+      assert.deepEqual(dirtyTracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.ok(dirtyTracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
+
+      // Restore tracked edit so ONLY an untracked broken record in reviews/ is dirty; dirty-tree guard must bypass blob cache.
+      const { execFileSync } = await import("node:child_process");
+      execFileSync("git", ["checkout", "--", "graph/concepts/CON-a.md"], { cwd: root });
+      writeFileSync(join(root, "reviews/REV-999999.md"), "broken untracked");
+      const dirtyUntracked = await check(workerEnv);
+      assert.deepEqual(dirtyUntracked.output, (await check({ CI: "true", SHRINCS_VALIDATE_CACHE: "off" })).output);
+      assert.ok(dirtyUntracked.output.issues.some(i => i.path === "reviews/REV-999999.md"));
+      assert.ok(!dirtyUntracked.output.issues.some(i => i.path === "graph/concepts/CON-a.md"));
+    `;
+    const result = spawnSync("bun", ["--smol", "-e", script, root, batches, head], { cwd: ROOT, encoding: "utf8", timeout: 30_000 });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    // Sanity check that batch files exist on disk from the subprocess.
+    expect(readdirSync(batches).length).toBe(1);
   });
 
   it("matches uncached validation identically across cold, warm L1, and cross-worktree L2 runs", async () => {
@@ -277,5 +465,139 @@ describe("validate-cache", () => {
     expect(out.stats?.misses).toBeGreaterThan(0);
     expect(out.written).toHaveLength(1);
     expect(out.used).toEqual(out.written);
+  });
+
+  it("populates FindingBundle.evidence identically to loadRepo and validates evidence_path & witness.json", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-ev-"));
+    const outsideDir = mkdtempSync(join(tmpdir(), "vcache-outside-"));
+    dirs.push(cacheDir, outsideDir);
+    const { root, write } = makeCheckout();
+
+    const evDir = join(root, "findings/FND-000001/evidence");
+    mkdirSync(join(evDir, "sub"), { recursive: true });
+    writeFileSync(join(evDir, "repro.py"), "print('ok')\n");
+    writeFileSync(join(evDir, "sub/trace.txt"), "trace\n");
+    // Contained symlink inside evidence/ should be included; escaping symlink should be ignored (matches loadRepo).
+    const internalTarget = join(root, "tmp-contained-evidence.txt");
+    writeFileSync(internalTarget, "contained\n");
+    symlinkSync(internalTarget, join(evDir, "a-link.txt"));
+    const externalTarget = join(outsideDir, "secret.txt");
+    writeFileSync(externalTarget, "outside\n");
+    symlinkSync(externalTarget, join(evDir, "escape.txt"));
+
+    const validWitness = JSON.stringify({
+      schema: "shrincs-witness/1",
+      kind: "python",
+      entry: "repro.py",
+      pins: [pinRec().data.id],
+      expected_exit: 0,
+      timeout_sec: 10,
+    });
+    writeFileSync(join(evDir, "witness.json"), validWitness);
+
+    // Finding with valid evidence_receipts[].evidence_path pointing into findings/FND-000001/evidence/
+    write(
+      "findings/FND-000001/finding.md",
+      findingData("FND-000001", {
+        evidence_receipts: [
+          {
+            method: "runner",
+            claim: "Reproducer script demonstrates issue",
+            pin_index: 0,
+            result: "supports",
+            limitations: "Single boundary vector",
+            evidence_path: "findings/FND-000001/evidence/repro.py",
+          },
+          {
+            method: "runner",
+            claim: "Trace output confirms state transition",
+            pin_index: 0,
+            result: "supports",
+            limitations: "Local run",
+            evidence_path: "findings/FND-000001/evidence/sub/trace.txt",
+          },
+        ],
+      }),
+      "Finding body.\n",
+    );
+
+    const refRepo = loadRepo(root);
+    const expectedEvidence = refRepo.findings[0]!.evidence;
+    expect(expectedEvidence).toEqual([
+      "findings/FND-000001/evidence/a-link.txt",
+      "findings/FND-000001/evidence/repro.py",
+      "findings/FND-000001/evidence/sub/trace.txt",
+      "findings/FND-000001/evidence/witness.json",
+    ]);
+
+    const policy = loadPolicy(root);
+    const expectedIssues = runReference(root);
+    expect(expectedIssues.filter((i) => i.rule === "receipt.missing-file" || i.rule.startsWith("witness."))).toEqual([]);
+
+    // Cold run + warm L1 run must both match loadRepo().findings[0].evidence and issues identically.
+    for (let pass = 0; pass < 2; pass++) {
+      const issues: Issue[] = [];
+      const res = await loadValidatedRepoAsync(root, policy, issues, { env: { SHRINCS_VALIDATE_CACHE_DIR: cacheDir } });
+      issues.push(...validateContent(res.repo, policy, { prechecked: res.prechecked, pinIssuesByPath: res.pinIssuesByPath }));
+      expect(res.repo.findings[0]!.evidence).toEqual(expectedEvidence);
+      expect(issues).toEqual(expectedIssues);
+    }
+
+    // Invalid witness.json must NOT be silently bypassed on cached/async runs.
+    writeFileSync(join(evDir, "witness.json"), JSON.stringify({
+      schema: "shrincs-witness/1",
+      kind: "python",
+      entry: "missing.py",
+      pins: [pinRec().data.id],
+      expected_exit: 0,
+      timeout_sec: 10,
+    }));
+    const refBadWitness = runReference(root);
+    expect(refBadWitness.map((i) => i.rule)).toContain("witness.entry-missing");
+    const cachedBadWitness = await runCached(root, cacheDir);
+    expect(cachedBadWitness.issues).toEqual(refBadWitness);
+
+    // Removing a referenced evidence file on a warm cache run must immediately report receipt.missing-file.
+    rmSync(join(evDir, "sub/trace.txt"));
+    const refMissing = runReference(root);
+    expect(refMissing.map((i) => i.rule)).toContain("receipt.missing-file");
+    const cachedMissing = await runCached(root, cacheDir);
+    expect(cachedMissing.issues).toEqual(refMissing);
+  });
+
+  it("SEC-12: populates finding evidence so validateContent checks witness.json and evidence_receipts identically to loadRepo", async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "vcache-sec12-"));
+    dirs.push(cacheDir);
+    const { root, write } = makeCheckout();
+
+    // 1. Malformed witness.json + valid evidence_receipts[].evidence_path on finding & review
+    mkdirSync(join(root, "findings/FND-000001/evidence"), { recursive: true });
+    writeFileSync(join(root, "findings/FND-000001/evidence/witness.json"), "{not valid json");
+    writeFileSync(join(root, "findings/FND-000001/evidence/repro.txt"), "ok\n");
+    write("findings/FND-000001/finding.md", {
+      ...findingData("FND-000001"),
+      evidence_receipts: [{ method: "toy-poc", summary: "Repro.", evidence_path: "findings/FND-000001/evidence/repro.txt" }],
+    }, "Finding body.\n");
+    const rev = reviewRec("FND-000001", 2, "valid");
+    write(rev.path, {
+      ...rev.data,
+      evidence_receipts: [{ method: "toy-poc", summary: "Confirmed.", evidence_path: "findings/FND-000001/evidence/repro.txt" }],
+    }, "Review.\n");
+
+    const ref = runReference(root);
+    expect(ref.some((i) => i.path === "findings/FND-000001/evidence/witness.json")).toBe(true);
+    expect(ref.filter((i) => i.rule === "receipt.missing-file")).toEqual([]);
+
+    const cold = await runCached(root, cacheDir);
+    expect(cold.issues).toEqual(ref);
+    const warm = await runCached(root, cacheDir);
+    expect(warm.issues).toEqual(ref);
+
+    // 2. Missing evidence_receipts[].evidence_path is caught identically to loadRepo
+    rmSync(join(root, "findings/FND-000001/evidence/repro.txt"));
+    const refMissing = runReference(root);
+    expect(refMissing.filter((i) => i.rule === "receipt.missing-file")).toHaveLength(2);
+    const warmMissing = await runCached(root, cacheDir);
+    expect(warmMissing.issues).toEqual(refMissing);
   });
 });

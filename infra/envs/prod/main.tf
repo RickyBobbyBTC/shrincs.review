@@ -96,12 +96,14 @@ check "lambda_zips_present" {
 }
 
 module "network" {
-  source                = "../../modules/network"
-  name_prefix           = var.name_prefix
-  region                = var.region
-  runner_bucket_names   = [local.buckets.staging, local.buckets.results]
-  main_vpc_bucket_names = [local.buckets.site, local.buckets.artifacts, local.buckets.backups, local.buckets.staging]
-  api_subnet_az         = var.api_subnet_az
+  source                     = "../../modules/network"
+  name_prefix                = var.name_prefix
+  region                     = var.region
+  runner_bucket_names        = [local.buckets.staging, local.buckets.results]
+  runner_staging_bucket_name = local.buckets.staging
+  runner_results_bucket_name = local.buckets.results
+  main_vpc_bucket_names      = [local.buckets.site, local.buckets.artifacts, local.buckets.backups, local.buckets.staging]
+  api_subnet_az              = var.api_subnet_az
 }
 
 module "egress_proxy" {
@@ -123,41 +125,45 @@ module "egress_proxy" {
 }
 
 module "web_host" {
-  source                        = "../../modules/web-host"
-  name_prefix                   = var.name_prefix
-  region                        = var.region
-  bucket_names                  = { site = local.buckets.site, artifacts = local.buckets.artifacts, backups = local.buckets.backups }
-  vpc_id                        = module.network.main_vpc_id
-  subnet_id                     = module.network.api_subnet_id
-  vpc_resolver_cidr             = module.network.main_vpc_resolver_cidr
-  proxy_url                     = module.egress_proxy.proxy_url
-  proxy_cidr                    = "${module.egress_proxy.private_ip}/32"
-  vpc_origin_service_sg_id      = var.vpc_origin_service_sg_id
-  ami_id                        = local.ubuntu_ami
-  api_port                      = var.api_port
-  api_release_version           = var.api_release_version
-  api_release_sha256            = var.api_release_sha256
-  api_apt_packages              = var.api_apt_packages
-  boot_dependencies             = [module.egress_proxy.instance_id, module.network.main_s3_endpoint_id, module.network.api_route_table_association_id]
-  github_login_client_id        = var.github_login_client_id
-  internal_hmac_secret_arn      = module.github_app_broker.internal_hmac_secret_arn
-  content_repo                  = var.content_repo
-  platform_repo                 = var.platform_repo
-  zone_id                       = data.aws_route53_zone.this.zone_id
-  site_hostnames                = var.site_hostnames
-  site_aliases                  = local.site_aliases
-  redirect_hostnames            = local.redirect_hostnames
-  artifacts_hostname            = var.artifacts_hostname
-  enable_prelaunch_brokers      = var.enable_prelaunch_brokers
-  broker_webhost_function_name  = local.brokers["webhost"]
-  broker_reporter_function_name = local.brokers["reporter"]
-  enable_deployer_broker        = var.enable_deployer_broker
-  broker_deployer_function_name = var.enable_prelaunch_brokers || var.enable_deployer_broker ? local.brokers["deployer"] : "none" # none: anonymous reads of the public repo
-  lambda_dist_dir               = var.lambda_dist_dir
-  attestation_signer_workflow   = "${var.platform_repo}/${var.site_attestation_workflow}"
-  site_workflow_path            = var.site_attestation_workflow
-  min_site_sha                  = var.min_site_sha
-  enable_waf                    = var.enable_waf
+  source                          = "../../modules/web-host"
+  name_prefix                     = var.name_prefix
+  region                          = var.region
+  bucket_names                    = { site = local.buckets.site, artifacts = local.buckets.artifacts, backups = local.buckets.backups }
+  vpc_id                          = module.network.main_vpc_id
+  subnet_id                       = module.network.api_subnet_id
+  vpc_resolver_cidr               = module.network.main_vpc_resolver_cidr
+  proxy_url                       = module.egress_proxy.proxy_url
+  proxy_cidr                      = "${module.egress_proxy.private_ip}/32"
+  vpc_origin_service_sg_id        = var.vpc_origin_service_sg_id
+  ami_id                          = local.ubuntu_ami
+  api_port                        = var.api_port
+  api_release_version             = var.api_release_version
+  api_release_sha256              = var.api_release_sha256
+  api_apt_packages                = var.api_apt_packages
+  boot_dependencies               = [module.egress_proxy.instance_id, module.network.main_s3_endpoint_id, module.network.api_route_table_association_id]
+  github_login_client_id          = var.github_login_client_id
+  internal_hmac_secret_arn        = module.github_app_broker.internal_hmac_secret_arn
+  internal_hmac_llm_secret_arn    = module.github_app_broker.internal_hmac_llm_secret_arn
+  internal_hmac_mirror_secret_arn = module.github_app_broker.internal_hmac_mirror_secret_arn
+  enable_tiered_internal_hmac     = var.enable_tiered_internal_hmac
+  content_repo                    = var.content_repo
+  platform_repo                   = var.platform_repo
+  zone_id                         = data.aws_route53_zone.this.zone_id
+  site_hostnames                  = var.site_hostnames
+  site_aliases                    = local.site_aliases
+  redirect_hostnames              = local.redirect_hostnames
+  artifacts_hostname              = var.artifacts_hostname
+  enable_prelaunch_brokers        = var.enable_prelaunch_brokers
+  broker_webhost_function_name    = local.brokers["webhost"]
+  broker_reporter_function_name   = local.brokers["reporter"]
+  enable_deployer_broker          = var.enable_deployer_broker
+  broker_deployer_function_name   = var.enable_prelaunch_brokers || var.enable_deployer_broker ? local.brokers["deployer"] : "none" # none: anonymous reads of the public repo
+  lambda_dist_dir                 = var.lambda_dist_dir
+  attestation_signer_workflow     = "${var.platform_repo}/${var.site_attestation_workflow}"
+  site_workflow_path              = var.site_attestation_workflow
+  min_site_sha                    = var.min_site_sha
+  enable_waf                      = var.enable_waf
+  enable_artifacts_waf            = var.enable_artifacts_waf
 }
 
 module "github_app_broker" {
@@ -201,7 +207,6 @@ module "github_app_broker" {
     orchestrator = one(module.orchestrator[*].role_arn)
     webhost      = module.web_host.role_arn
     reporter     = module.web_host.role_arn
-    pulls        = module.web_host.role_arn
     deployer     = module.web_host.deployer_role_arn
     train        = one(module.merge_train[*].role_arn)
   }
@@ -252,8 +257,9 @@ module "orchestrator" {
   providers_enabled        = var.orchestrator_providers
   session_secret_arn       = var.orchestrator_session_secret_arn
   research_council_enabled = var.research_council_enabled
-  internal_hmac_secret_arn = module.github_app_broker.internal_hmac_secret_arn
+  internal_hmac_secret_arn = var.enable_tiered_internal_hmac ? module.github_app_broker.internal_hmac_llm_secret_arn : module.github_app_broker.internal_hmac_secret_arn
   monthly_cap_usd          = var.llm_monthly_cap_usd
+  schedule_enabled         = var.orchestrator_schedule_enabled
 }
 
 # ADR 5098: the record-PR merge train host. Private, no ingress, egress through the proxy's train source; GitHub tokens
@@ -276,7 +282,7 @@ module "merge_train" {
   release_sha256        = var.merge_train_release_sha256
   boot_dependencies     = [module.egress_proxy.instance_id, module.network.main_s3_endpoint_id, module.network.main_dynamodb_endpoint_id, module.network.train_route_table_association_id]
   broker_function_name  = local.brokers["train"]
-  hygiene_function_name = "${var.name_prefix}-hygiene" # deterministic name of module.github_app_broker's hygiene
+  hygiene_function_name = "${var.name_prefix}-train-verdict" # isolated read-only verdict Lambda (TRAIN_VERDICT_ONLY=true)
   content_repo          = var.content_repo
   platform_repo         = var.platform_repo
   task_api_base         = local.task_api
@@ -291,7 +297,7 @@ module "auto_reviewer" {
   name_prefix              = var.name_prefix
   region                   = var.region
   task_api_base            = local.task_api
-  internal_hmac_secret_arn = module.github_app_broker.internal_hmac_secret_arn
+  internal_hmac_secret_arn = var.enable_tiered_internal_hmac ? module.github_app_broker.internal_hmac_llm_secret_arn : module.github_app_broker.internal_hmac_secret_arn
   lambda_dist_dir          = var.lambda_dist_dir
   api_host_role_name       = module.web_host.role_name
   api_log_group_name       = module.web_host.log_group_name
@@ -316,25 +322,40 @@ module "dns" {
 }
 
 module "observability" {
-  source      = "../../modules/observability"
-  name_prefix = var.name_prefix
-  alert_email = var.alert_email
+  source                = "../../modules/observability"
+  name_prefix           = var.name_prefix
+  alert_email           = var.alert_email
+  secondary_alert_email = var.secondary_alert_email
   lambda_function_names = concat(
     module.github_app_broker.all_function_names,
     [module.web_host.deployer_function_name],
     flatten(module.runner_fleet[*].all_function_names),
     module.orchestrator[*].function_name,
+    flatten(module.mirror_bridge[*].all_function_names),
   )
-  webhook_function_name       = module.github_app_broker.function_names["webhook-ingest"]
-  site_deployer_function_name = module.web_host.deployer_function_name
-  api_log_group_name          = module.web_host.log_group_name
-  orchestrator_function_name  = one(module.orchestrator[*].function_name)
-  runner_alarms_enabled       = var.enable_runner_fleet
-  sqs_queue_names             = flatten(module.runner_fleet[*].queue_names)
-  health_check_ids            = module.dns.health_check_ids
-  artifacts_distribution_id   = module.web_host.artifacts_distribution_id
-  site_distribution_id        = module.web_host.distribution_id
-  llm_monthly_cap_usd         = var.llm_monthly_cap_usd
+  webhook_function_name         = module.github_app_broker.function_names["webhook-ingest"]
+  mirror_webhook_function_name  = one(module.mirror_bridge[*].webhook_function_name)
+  mirror_webhook_log_group_name = one(module.mirror_bridge[*].webhook_log_group_name)
+  site_deployer_function_name   = module.web_host.deployer_function_name
+  hygiene_function_name         = module.github_app_broker.function_names["hygiene"]
+  api_log_group_name            = module.web_host.log_group_name
+  orchestrator_function_name    = one(module.orchestrator[*].function_name)
+  runner_alarms_enabled         = var.enable_runner_fleet
+  sqs_queue_names = concat(
+    flatten(module.runner_fleet[*].queue_names),
+    flatten(module.merge_train[*].queue_names),
+    flatten(module.orchestrator[*].queue_names),
+    flatten(module.mirror_bridge[*].queue_names),
+  )
+  sqs_dlq_names = concat(
+    flatten(module.orchestrator[*].dlq_names),
+    flatten(module.mirror_bridge[*].dlq_names),
+  )
+  health_check_ids          = module.dns.health_check_ids
+  artifacts_distribution_id = module.web_host.artifacts_distribution_id
+  site_distribution_id      = module.web_host.distribution_id
+  llm_monthly_cap_usd       = var.llm_monthly_cap_usd
+  backups_bucket_name       = local.buckets.backups
 }
 
 module "github" {
@@ -343,6 +364,11 @@ module "github" {
   content_repo        = var.content_repo
   bot_app_id          = var.bot_app_id
   orchestrator_app_id = var.orchestrator_app_id
+  merge_train_bypass_app_ids = var.github_main_bypass_app_ids != null ? var.github_main_bypass_app_ids : (
+    var.enable_merge_train && var.merge_train_mode == "live"
+    ? [tonumber(var.merge_train_app == "queue" ? var.queue_app_id : var.train_app_id)]
+    : []
+  )
 
   # Keep the native check even for targeted ruleset applies. A follow-up must
   # match a reviewed canary SHA-256 to both hygiene.zip and the already-running
@@ -363,7 +389,7 @@ module "mirror_bridge" {
   lambda_dist_dir          = var.lambda_dist_dir
   task_api_base            = local.task_api
   site_origin              = local.task_api
-  internal_hmac_secret_arn = module.github_app_broker.internal_hmac_secret_arn
+  internal_hmac_secret_arn = var.enable_tiered_internal_hmac ? module.github_app_broker.internal_hmac_mirror_secret_arn : module.github_app_broker.internal_hmac_secret_arn
   allowed_mirror_repos     = var.mirror_allowed_repos
   mirror_key_map           = var.mirror_key_map
 }

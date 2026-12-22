@@ -1,4 +1,4 @@
-//! Sessions and project tokens (REQ-521, REQ-522; 01 §6.1; 03 §2.3 A). Mirrors api/src/auth.ts.
+//! Sessions and project tokens (REQ-521, REQ-522; 01 §6.1; 03 §2.3 A).
 //! Only SHA-256 hashes of tokens are stored. GitHub tokens are used once and discarded.
 //!
 //! Not here: cancellation. TypeScript stops an outbound call when the client disconnects or the server drains; these
@@ -21,7 +21,7 @@ crate::row! {
         pub person: i64,
         /// "contributor" | "maintainer" | "orchestrator"
         pub role: String,
-        /// "device" | "browser" | "run"
+        /// "device" | "browser" | "run" | "patron-bot"
         pub channel: String,
         pub access_hash: String,
         pub access_expires: String,
@@ -46,6 +46,7 @@ pub struct Auth {
 
 pub const ACCESS_TTL: Ms = 24 * HOUR;
 pub const REFRESH_TTL: Ms = 30 * DAY;
+pub const PATRON_BOT_CHANNEL: &str = "patron-bot";
 
 #[derive(Clone)]
 pub struct IssuedTokens {
@@ -82,13 +83,25 @@ pub struct SessionOptions {
 
 pub fn create_session(ctx: &Ctx, person: i64, role: &str, channel: &str, opts: SessionOptions) -> Res<IssuedTokens> {
     let now = ctx.now();
+    let access_token = format!("shr_at_{}", ctx.random_token(32));
+    // Device and patron-bot sessions mint/store a rotatable refresh token. Browser sessions discard the unused draw slot
+    // so replay traces keep their recorded csrf_token/session_id headers intact without ever constructing or persisting a refresh token.
+    let has_refresh = matches!(channel, "device" | PATRON_BOT_CHANNEL);
+    let refresh_token = if has_refresh {
+        Some(format!("shr_rt_{}", ctx.random_token(32)))
+    } else {
+        if channel == "browser" {
+            let _ = ctx.random_token(32);
+        }
+        None
+    };
     let t = IssuedTokens {
-        access_token: format!("shr_at_{}", ctx.random_token(32)),
-        refresh_token: (channel != "run").then(|| format!("shr_rt_{}", ctx.random_token(32))),
+        access_token,
+        refresh_token,
         csrf_token: (channel == "browser").then(|| ctx.random_token(24)),
         session_id: format!("ses_{}", ctx.random_token(12)),
         access_expires_at: iso(now + opts.ttl.unwrap_or(ACCESS_TTL)),
-        refresh_expires_at: (channel != "run").then(|| iso(now + REFRESH_TTL)),
+        refresh_expires_at: has_refresh.then(|| iso(now + REFRESH_TTL)),
     };
     ctx.db.run(
         "INSERT INTO sessions (id, person, role, channel, access_hash, access_expires, refresh_hash, refresh_expires, csrf_hash, run_id, created_at, authenticated_at)
@@ -128,13 +141,12 @@ pub fn authenticate(ctx: &Ctx, authorization: Option<&str>, cookies: Option<&str
     Ok(Some(Auth { person: s.person, session: s, via_cookie }))
 }
 
-/// Maintainer token checks (01 §6.1): role, roster, ≤15 min fresh browser sign-in.
+/// Maintainer token checks (01 §6.1): role, browser channel, roster, ≤15 min fresh browser sign-in.
 pub fn check_maintainer_fresh(ctx: &Ctx, a: &Auth) -> Res {
-    if a.session.role != "maintainer" || !is_maintainer(ctx, a.person) {
+    if a.session.role != "maintainer" || a.session.channel != "browser" || !is_maintainer(ctx, a.person) {
         return fail(Category::NotEligible, "maintainer-role-required");
     }
-    // An unreadable date is NaN in TypeScript: never too old.
-    if js::parse_date(&a.session.authenticated_at).is_some_and(|at| ctx.now() - at > ctx.config.maintainer_fresh_minutes * MIN) {
+    if js::parse_date(&a.session.authenticated_at).is_none_or(|at| ctx.now() - at > ctx.config.maintainer_fresh_minutes * MIN) {
         return fail(Category::Unauthenticated, "maintainer-sign-in-stale");
     }
     Ok(())
@@ -243,6 +255,54 @@ pub fn device_start(ctx: &Ctx, request_id: &str) -> Res<Value> {
     Ok(json!({ "user_code": d.user_code, "verification_uri": d.verification_uri, "poll_token": poll, "interval": d.interval, "expires_in": d.expires_in }))
 }
 
+/// Ephemeral in-memory cache of exchanged single-use GitHub device OAuth tokens (`poll_hash -> token`) kept only while
+/// `sign_in` completes (#102007). Never persisted to SQLite/Litestream; cleared immediately on `sign_in` completion or
+/// permanent auth rejection so a transient viewer/DB timeout never strands a consumed `device_code`.
+#[derive(Default)]
+struct PendingExchanges {
+    entries: HashMap<String, PendingExchange>,
+    order: BTreeMap<u64, String>,
+    writes: u64,
+}
+struct PendingExchange {
+    token: String,
+    expires_at: Ms,
+    write: u64,
+}
+const MAX_PENDING_EXCHANGES: usize = 1_000;
+
+impl PendingExchanges {
+    fn get(&mut self, poll_hash: &str, now: Ms) -> Option<String> {
+        let expired = self.entries.get(poll_hash).is_some_and(|e| e.expires_at <= now);
+        if expired {
+            self.delete(poll_hash);
+            return None;
+        }
+        self.entries.get(poll_hash).map(|e| e.token.clone())
+    }
+    fn set(&mut self, poll_hash: String, token: String, expires_at: Ms, now: Ms) {
+        self.delete(&poll_hash);
+        self.writes += 1;
+        self.order.insert(self.writes, poll_hash.clone());
+        self.entries.insert(poll_hash, PendingExchange { token, expires_at, write: self.writes });
+        while let Some(oldest) = self.order.values().next().cloned() {
+            if self.entries[&oldest].expires_at > now && self.entries.len() <= MAX_PENDING_EXCHANGES {
+                break;
+            }
+            self.delete(&oldest);
+        }
+    }
+    fn delete(&mut self, poll_hash: &str) {
+        if let Some(e) = self.entries.remove(poll_hash) {
+            self.order.remove(&e.write);
+        }
+    }
+}
+
+fn pending_exchanges(ctx: &Ctx) -> std::sync::Arc<Mutex<PendingExchanges>> {
+    ctx.app.state.get(Mutex::<PendingExchanges>::default)
+}
+
 /// Polls that wait for GitHub now, by poll hash.
 #[derive(Default)]
 struct ActivePolls(Mutex<HashSet<String>>);
@@ -294,29 +354,52 @@ fn poll(ctx: &Ctx, poll_hash: &str, request_id: &str) -> Res<Object> {
         return invalid("poll-token-already-exchanged");
     }
     let finish = || ctx.db.run("UPDATE device_flows SET done = 1, device_code = '' WHERE poll_hash = ?", [poll_hash]);
+    let pending = pending_exchanges(ctx);
+    let now = ctx.now();
     if flow.expires_at <= ctx.now_iso() {
+        pending.lock().delete(poll_hash);
         finish()?;
         return Ok(object(json!({ "status": "expired" })));
     }
-    let token = match github::poll_device_flow(ctx, &flow.device_code)? {
-        DeviceFlowPoll::Pending => return Ok(object(json!({ "status": "pending", "interval": flow.interval }))),
-        DeviceFlowPoll::SlowDown { interval } => {
-            ctx.db.run("UPDATE device_flows SET interval = ? WHERE poll_hash = ?", params![interval, poll_hash])?;
-            return Ok(object(json!({ "status": "pending", "interval": interval })));
-        }
-        DeviceFlowPoll::Denied => {
-            finish()?;
-            return Ok(object(json!({ "status": "denied" })));
-        }
-        DeviceFlowPoll::Expired => {
-            finish()?;
-            return Ok(object(json!({ "status": "expired" })));
-        }
-        DeviceFlowPoll::Ok { token } => token,
+    let cached_token = pending.lock().get(poll_hash, now);
+    let token = match cached_token {
+        Some(cached) => cached,
+        None => match github::poll_device_flow(ctx, &flow.device_code)? {
+            DeviceFlowPoll::Pending => return Ok(object(json!({ "status": "pending", "interval": flow.interval }))),
+            DeviceFlowPoll::SlowDown { interval } => {
+                ctx.db.run("UPDATE device_flows SET interval = ? WHERE poll_hash = ?", params![interval, poll_hash])?;
+                return Ok(object(json!({ "status": "pending", "interval": interval })));
+            }
+            DeviceFlowPoll::Denied => {
+                finish()?;
+                return Ok(object(json!({ "status": "denied" })));
+            }
+            DeviceFlowPoll::Expired => {
+                finish()?;
+                return Ok(object(json!({ "status": "expired" })));
+            }
+            DeviceFlowPoll::Ok { token } => {
+                let exp = crate::js::parse_date(&flow.expires_at).unwrap_or(now + 15 * 60_000);
+                pending.lock().set(poll_hash.to_owned(), token.clone(), exp, now);
+                token
+            }
+        },
     };
-    let body = sign_in(ctx, &token, "device", request_id, Some(poll_hash))?;
-    replays.lock().set(key, ctx.now(), body.clone());
-    Ok(body)
+    match sign_in(ctx, &token, "device", request_id, Some(poll_hash)) {
+        Ok(body) => {
+            pending.lock().delete(poll_hash);
+            replays.lock().set(key, ctx.now(), body.clone());
+            Ok(body)
+        }
+        Err(err) => {
+            let permanent_auth = matches!(&err, Error::Api(e) if e.category == Category::Unauthenticated
+                || matches!(e.reason.as_deref(), Some("github-graphql-401" | "github-graphql-403" | "github-rest-user-401" | "github-rest-user-403")));
+            if permanent_auth {
+                pending.lock().delete(poll_hash);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Exchange a GitHub user token for a project session. The GitHub token goes out of scope here (discarded).
@@ -527,5 +610,101 @@ pub fn recheck_tier(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
         let mut out = object(json!({ "prior": t.prior, "changed": t.prior != t.tier, "inputs": t.inputs }));
         out.extend(standing(ctx, &require_person(ctx, person)?)?);
         Ok(out.into())
+    })
+}
+
+/// Valid GitHub account login or GitHub App bot login (`<slug>[bot]`).
+pub fn is_valid_github_account_login(login: &str) -> bool {
+    let base = login.strip_suffix("[bot]").unwrap_or(login);
+    (1..=39).contains(&base.len())
+        && !base.starts_with('-')
+        && !base.ends_with('-')
+        && base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Mint a `channel = "patron-bot"` contributor session for a GitHub App bot identity (`shrincs-api ctl patron-bot mint-session`, ADR 5101).
+/// GitHub Apps cannot complete OAuth Device Flow because GitHub GraphQL `viewer` fails on installation tokens.
+pub fn mint_patron_bot_session(ctx: &Ctx, id: i64, login: &str, reason: &str, request_id: &str) -> Res<Value> {
+    let login = js::trim(login);
+    let reason = js::trim(reason);
+    if id <= 0 {
+        return invalid("id must be a positive integer");
+    }
+    if !is_valid_github_account_login(login) {
+        return invalid("login must be a valid GitHub login (optional [bot] suffix)");
+    }
+    if reason.is_empty() {
+        return invalid("reason is required");
+    }
+    ctx.db.tx(|| {
+        let now = ctx.now();
+        let now_iso = iso(now);
+        let existing = person_row(ctx, id)?;
+        let created = existing.is_none();
+        if let Some(p) = &existing {
+            if p.suspended_reason.as_deref().is_some_and(|r| !r.is_empty()) {
+                return fail(Category::Unauthenticated, "account-suspended");
+            }
+            ctx.db.run("UPDATE people SET login = ?, updated_at = ? WHERE id = ?", params![login, now_iso, id])?;
+        } else {
+            ctx.db.run(
+                "INSERT INTO people (id, login, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                params![id, login, now_iso, now_iso],
+            )?;
+        }
+        let has_stored_entry = existing
+            .as_ref()
+            .is_some_and(|p| crate::util::parse_object(&p.tier_inputs).contains_key("account_age_days"));
+        let entry = (!has_stored_entry).then(|| {
+            entry_bar(
+                ctx,
+                &github::Viewer {
+                    database_id: id,
+                    login: login.to_owned(),
+                    created_at: existing.as_ref().map_or_else(|| now_iso.clone(), |p| p.created_at.clone()),
+                    contributions_by_month: Default::default(),
+                },
+                now,
+            )
+        });
+        let t = refresh_tier(ctx, id, entry, request_id)?;
+        let tokens = create_session(ctx, id, "contributor", PATRON_BOT_CHANNEL, SessionOptions::default())?;
+        if created || t.prior != t.tier {
+            let person_obj = format!("u{id}");
+            append_audit(ctx, AuditInput {
+                at: now_iso.clone(),
+                actor: "operator:ctl".into(),
+                op: "person.tier",
+                object: person_obj,
+                prior_state: (!created).then_some(t.prior),
+                new_state: Some(t.tier.clone()),
+                reason: Some("patron-bot-mint".into()),
+                request_id: request_id.into(),
+                data: json!({ "login": login, "inputs": t.inputs }),
+            })?;
+        }
+        append_audit(ctx, AuditInput {
+            at: now_iso,
+            actor: "operator:ctl".into(),
+            op: "auth.patron_bot.mint_session",
+            object: tokens.session_id.clone(),
+            new_state: Some(PATRON_BOT_CHANNEL.into()),
+            reason: Some(reason.to_owned()),
+            request_id: request_id.into(),
+            data: json!({ "person_id": id, "login": login }),
+            ..Default::default()
+        })?;
+        Ok(json!({
+            "status": "ok",
+            "channel": PATRON_BOT_CHANNEL,
+            "person": { "id": id, "login": login },
+            "tier": t.tier,
+            "session_id": tokens.session_id,
+            "access_token": tokens.access_token,
+            "refresh_token": tokens.refresh_token,
+            "expires_at": tokens.access_expires_at,
+            "access_expires_at": tokens.access_expires_at,
+            "refresh_expires_at": tokens.refresh_expires_at,
+        }))
     })
 }

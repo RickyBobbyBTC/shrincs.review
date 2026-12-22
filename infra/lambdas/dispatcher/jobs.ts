@@ -27,6 +27,61 @@ export function sourcesOf(to: JobState): JobState[] {
 
 export type Market = "spot" | "on-demand";
 
+/** VM role matching `shrincs:role` tags and launch-template roles in `infra/modules/runner-fleet`. */
+export type JobRole = "job" | "checker";
+
+export const CHECKER_JOB_TYPES = ["lean-check", "rocq-check"] as const;
+export type CheckerJobType = (typeof CHECKER_JOB_TYPES)[number];
+
+/** Proof build job types and the isolated ChkVM verification job type each must hand off to (T-12, T-18). */
+export const BUILD_TO_CHECKER: Readonly<Record<string, CheckerJobType>> = {
+  "lean-build": "lean-check",
+  "rocq-build": "rocq-check",
+};
+
+export const CHECKER_TO_BUILD: Readonly<Record<CheckerJobType, string>> = {
+  "lean-check": "lean-build",
+  "rocq-check": "rocq-build",
+};
+
+export const CHECKER_TIMEOUT_MIN = 90;
+
+export function isProofBuildJobType(jobType: string): boolean {
+  return Object.hasOwn(BUILD_TO_CHECKER, jobType);
+}
+
+export function isCheckerJobType(jobType: string): jobType is CheckerJobType {
+  return jobType === "lean-check" || jobType === "rocq-check";
+}
+
+export function checkerTypeForBuild(jobType: string): CheckerJobType | undefined {
+  return Object.hasOwn(BUILD_TO_CHECKER, jobType) ? BUILD_TO_CHECKER[jobType] : undefined;
+}
+
+export function jobTimeoutMinutes(jobType: string): number {
+  return JOB_TYPES[jobType]?.timeout_min ?? CHECKER_TIMEOUT_MIN;
+}
+
+/**
+ * SQS message sent by `result-collector` to `dispatcher` once a proof BuildVM (`lean-build` | `rocq-build`)
+ * passes, requesting isolated `ChkVM` verification (`lean-check` | `rocq-check`).
+ */
+export interface CheckerDispatchMessage {
+  kind: "checker-dispatch";
+  build_job_id: string;
+  checker_type: CheckerJobType;
+  pr: number;
+  head_sha: string;
+  base_sha?: string;
+  author_id?: number;
+  check_run_id?: number;
+  input_key?: string;
+  input_sha256?: string;
+  object_id?: string;
+  content_hash?: string;
+  deferrals?: number;
+}
+
 export interface JobTypeSpec {
   /** Touched (non-removed) paths that make a PR need this job. */
   globs: string[];
@@ -82,6 +137,8 @@ export interface JobRecord {
   pr: number;
   head_sha: string;
   job_type: string;
+  /** VM execution role: `"job"` for BuildVM/harness VMs, `"checker"` for isolated ChkVM verification. */
+  role?: JobRole;
   author_id: number;
   market: Market;
   /** 1 for the first run, 2 for the single on-demand re-run after a Spot interruption. */
@@ -119,12 +176,22 @@ export interface JobRecord {
   attestation_sent_at?: string;
   /** `evidence_dirs` written to job.json (CONTRACT §3); copied to the on-demand re-run. */
   evidence_dirs?: string[];
+  /** Optional scoped `crosstest/vectors/TVS-*` dirs written to job.json; copied to the on-demand re-run. */
+  tvs_dirs?: string[];
   /** Subject record ID (`FND-*` | `PRF-*` | `TVS-*` | `ADP-*`) attested by this job. */
   object_id?: string;
   /** Deterministic SHA-256 `hashRecord` content hash of the subject markdown record for attestation binding. */
   content_hash?: string;
   /** Optional validated `witness.json` metadata when present in the finding's evidence dir. */
   witness?: WitnessJobMeta;
+  /** Verified staging S3 key (`jobs/<vm>/input.tar.gz`) written when staging this job's input archive. */
+  input_key?: string;
+  /** Verified SHA-256 hex digest of the staged `input.tar.gz` archive. */
+  input_sha256?: string;
+  /** Set by result-collector once a `checker-dispatch` message was enqueued for a passing proof build. */
+  checker_dispatched_at?: string;
+  /** Checker job ID queued after a passing proof build (`lean-check-*` | `rocq-check-*`). */
+  checker_job_id?: string;
   /** Present only on phase 4 test rows (quarantine mode). */
   test?: TestSpec;
   /** DynamoDB TTL (epoch seconds). */
@@ -216,6 +283,10 @@ export const MAX_EVIDENCE_DIRS = 50;
 const EVIDENCE_RE = /^(findings\/FND-[0-9]{1,9}\/evidence)\/./;
 export const EVIDENCE_DIR_RE = /^findings\/FND-[0-9]{1,9}\/evidence$/;
 
+export const MAX_TVS_DIRS = 50;
+const TVS_TOUCHED_RE = /^(crosstest\/vectors\/TVS-[0-9]{1,9})(?:\/.|\.md$)/;
+export const TVS_DIR_RE = /^crosstest\/vectors\/TVS-[0-9]{1,9}$/;
+
 /**
  * Sorted, unique `findings/FND-<digits>/evidence` dirs of the touched paths (CONTRACT §3). Never truncated: the
  * caller refuses more than MAX_EVIDENCE_DIRS (`too-many-evidence-dirs`) rather than run a subset.
@@ -229,9 +300,24 @@ export function evidenceDirs(paths: readonly string[]): string[] {
   return [...s].sort();
 }
 
+/**
+ * Sorted, unique `crosstest/vectors/TVS-<digits>` dirs of touched paths. Empty when a crosstest PR touches only
+ * adapters or model code (in which case the runner scans all repo `TVS-*` dirs). Never truncated: the caller
+ * refuses more than MAX_TVS_DIRS (`too-many-tvs-dirs`) rather than run a subset.
+ */
+export function tvsDirs(paths: readonly string[]): string[] {
+  const s = new Set<string>();
+  for (const p of paths) {
+    const m = TVS_TOUCHED_RE.exec(p);
+    if (m && !p.split("/").includes("..")) s.add(m[1]!);
+  }
+  return [...s].sort();
+}
+
 const FINDING_ID_RE = /^findings\/(FND-[0-9]{1,9})\//;
-const TVS_ID_RE = /^crosstest\/vectors\/(TVS-[0-9]{1,9})(?:\/|\.md$)/;
-const ADP_ID_RE = /^crosstest\/adapters\/(ADP-[0-9]{1,9})\//;
+const ANY_FINDING_DIR_RE = /^findings\/(FND-[^/]+)\//;
+const TVS_ID_RE = /^crosstest\/vectors\/(TVS-[0-9]{1,9})\/vectors(?:-[A-Za-z0-9_.-]+)?\.jsonl$/;
+const ANY_CROSSTEST_SUBJECT_RE = /^crosstest\/(?:vectors\/(TVS-[^/]+?)(?:\.md|\/)|adapters\/(ADP-[^/]+)\/)/;
 const PRF_ID_RE = /^proofs\/registry\/(PRF-[0-9]{1,9})\.md$/;
 
 /** Canonical repo path for a subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`). */
@@ -243,30 +329,50 @@ export function recordPathForObject(objectId: string): string | undefined {
   return undefined;
 }
 
-/** Infer the primary subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`) from touched PR paths. */
+/**
+ * Infer the single unambiguous subject record ID (`FND-*` | `TVS-*` | `PRF-*`) from touched PR paths.
+ * Returns `undefined` when multiple distinct subjects are touched or (for `harness-untrusted`) when evidence and
+ * touched `findings/FND-*` paths do not all belong to the same single finding (SEC-06). Evidence jobs bind only to a
+ * finding whose evidence directory was touched; crosstest binds only to a `TVS-*` vector set with a non-removed
+ * `vectors.jsonl` (it never executes `ADP-*` adapters).
+ */
 export function inferObjectId(jobType: string, paths: readonly string[]): string | undefined {
   const sorted = [...paths].sort();
   if (jobType === "harness-untrusted") {
+    const dirs = evidenceDirs(sorted);
+    if (dirs.length !== 1) return undefined;
+    const evMatch = FINDING_ID_RE.exec(dirs[0]!);
+    if (!evMatch) return undefined;
+    const id = evMatch[1]!;
     for (const p of sorted) {
-      const m = FINDING_ID_RE.exec(p);
-      if (m) return m[1];
+      const m = ANY_FINDING_DIR_RE.exec(p);
+      if (m && m[1] !== id) return undefined;
     }
-    return undefined;
+    return id;
   }
   if (jobType === "crosstest") {
+    const ids = new Set<string>();
     for (const p of sorted) {
-      const m = TVS_ID_RE.exec(p) ?? ADP_ID_RE.exec(p);
-      if (m) return m[1];
+      const m = TVS_ID_RE.exec(p);
+      if (m) ids.add(m[1]!);
     }
-    return undefined;
+    if (ids.size !== 1) return undefined;
+    const id = [...ids][0]!;
+    for (const p of sorted) {
+      const m = ANY_CROSSTEST_SUBJECT_RE.exec(p);
+      const subject = m?.[1] ?? m?.[2];
+      if (subject && subject !== id) return undefined;
+    }
+    return id;
   }
-  if (jobType === "lean-build" || jobType === "rocq-build") {
-    // Only attest an explicit proof record (`PRF-*`): never fall back to an unrelated finding in the same PR.
+  if (jobType === "lean-build" || jobType === "rocq-build" || jobType === "lean-check" || jobType === "rocq-check") {
+    // Only attest a single explicit proof record (`PRF-*`): never fall back to an unrelated finding in the same PR.
+    const ids = new Set<string>();
     for (const p of sorted) {
       const m = PRF_ID_RE.exec(p);
-      if (m) return m[1];
+      if (m) ids.add(m[1]!);
     }
-    return undefined;
+    return ids.size === 1 ? [...ids][0] : undefined;
   }
   return undefined;
 }
@@ -288,7 +394,7 @@ export function jobHoursUsed(jobs: JobRecord[], day: string): number {
   let h = 0;
   for (const j of jobs) {
     if (j.day !== day || !j.started_at) continue;
-    if (j.state === "RUNNING") h += (JOB_TYPES[j.job_type]?.timeout_min ?? 90) / 60 + (j.test?.hold_seconds ?? 0) / 3600;
+    if (j.state === "RUNNING") h += jobTimeoutMinutes(j.job_type) / 60 + (j.test?.hold_seconds ?? 0) / 3600;
     else if (j.finished_at) h += (Math.max(0, Date.parse(j.finished_at) - Date.parse(j.started_at)) / 1000 + (j.test?.hold_seconds ?? 0)) / 3600;
   }
   return h;
@@ -306,7 +412,7 @@ export function vmMayBeAlive(j: JobRecord, now: Date): boolean {
   let end: number;
   if (j.finished_at) end = Date.parse(j.finished_at);
   else if (j.deadline_at) end = Date.parse(j.deadline_at);
-  else if (j.started_at) end = Date.parse(j.started_at) + ((JOB_TYPES[j.job_type]?.timeout_min ?? 90) + BOOT_GRACE_MIN) * 60_000;
+  else if (j.started_at) end = Date.parse(j.started_at) + (jobTimeoutMinutes(j.job_type) + BOOT_GRACE_MIN) * 60_000;
   else return true; // had an instance, no time recorded: count it (fail closed on the cap)
   if (Number.isNaN(end)) return true;
   return now.getTime() < end + tail;

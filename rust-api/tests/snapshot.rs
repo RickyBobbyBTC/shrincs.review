@@ -2,7 +2,7 @@
 mod common;
 use common::{Env, NOW, Temp};
 use shrincs_api::{
-    checker::{loader, policy::Policy}, context::App, db::{Db, Shared, open_db, open_reader}, js::{self, Utf8}, snapshot::build_snapshot, snapshot_build::{Beside, Kept, build}, tasks::import_repo, util::Res,
+    checker::{loader, policy::Policy}, context::App, db::{Db, Shared, open_db, open_reader}, js::{self, Utf8}, snapshot::{build_site_snapshot, build_snapshot}, snapshot_build::{Beside, Kept, build}, tasks::import_repo, util::Res,
 };
 use std::{io::Read, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
@@ -24,6 +24,7 @@ struct Setup {
     _tmp: Temp,
     writer: Shared,
     reader: Shared,
+    reference: Shared,
     beside: Beside,
 }
 impl Setup {
@@ -37,7 +38,7 @@ impl Setup {
         let repo = env.app.content.read().repo.clone();
         import_repo(&env.app.ctx(Db::hold(&writer)), "startup", "system:import", repo, true).unwrap();
         let reader = || open_reader(&file).unwrap();
-        Setup { reader: reader(), beside: Beside((0..3).map(|_| reader()).collect()), env, _tmp: tmp, writer }
+        Setup { reader: reader(), reference: reader(), beside: Beside((0..3).map(|_| reader()).collect()), env, _tmp: tmp, writer }
     }
     fn db(&self) -> Db {
         Db::hold(&self.writer)
@@ -45,23 +46,41 @@ impl Setup {
     fn now(&self) -> i64 {
         self.env.clock.load(Ordering::SeqCst)
     }
-    /// The text, which the compressed form gives too.
-    fn build(&self, app: &Arc<App>, beside: &Beside, kept: &mut Kept) -> Res<Vec<u8>> {
-        let body = build(app, &|| Db::hold_reader(&self.reader), beside, kept, self.now(), &|| {})?.body;
-        let mut text = vec![];
-        flate2::read::GzDecoder::new(&*body.gzip).read_to_end(&mut text).unwrap();
-        assert!(*body.raw() == *text, "the compressed text is another one");
-        Ok(text)
+    /// The full and site texts, which the compressed forms give too.
+    fn build(&self, app: &Arc<App>, beside: &Beside, kept: &mut Kept) -> Res<(Vec<u8>, Vec<u8>)> {
+        let built = build(app, &|| Db::hold_reader(&self.reader), beside, kept, self.now(), &|| {})?;
+        let verify = |body: &shrincs_api::snapshot_build::Body| {
+            let mut text = vec![];
+            flate2::read::GzDecoder::new(&*body.gzip).read_to_end(&mut text).unwrap();
+            assert!(*body.raw() == *text, "the compressed text is another one");
+            text
+        };
+        Ok((verify(&built.body), verify(&built.site)))
     }
     /// Compares the next build with one from nothing on one thread, and with the JSON value.
     fn check(&self, kept: &mut Kept, what: &str) {
         let app = &self.env.app;
-        let next = self.build(app, &self.beside, kept).unwrap();
-        let ctx = app.ctx(Db::hold_reader(&self.reader)).deferring_throughput_audit(self.now());
-        let value = js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8();
-        drop(ctx);
+        // No mutations until check returns. Use an independent reader for the reference
+        // while the incremental and from-scratch builders run in their usual order.
+        let ((next, next_site), (fresh, fresh_site), (value, site_value)) = std::thread::scope(|scope| {
+            let reference = &self.reference;
+            let now = self.now();
+            let expected = scope.spawn(move || {
+                let ctx = app.ctx(Db::hold_reader(reference)).deferring_throughput_audit(now);
+                let full = js::stringify(&build_snapshot(&ctx, 500, false).unwrap()).into_utf8();
+                let site = js::stringify(&build_site_snapshot(&ctx, 500, false).unwrap()).into_utf8();
+                (full, site)
+            });
+            let next = self.build(app, &self.beside, kept).unwrap();
+            let fresh = self.build(app, &Beside(vec![]), &mut Kept::default()).unwrap();
+            (next, fresh, expected.join().unwrap())
+        });
         same(&next, &value, what);
-        same(&self.build(app, &Beside(vec![]), &mut Kept::default()).unwrap(), &value, &format!("{what}, from nothing"));
+        same(&fresh, &value, &format!("{what}, from nothing"));
+        same(&next_site, &site_value, &format!("{what} (site)"));
+        same(&fresh_site, &site_value, &format!("{what} (site), from nothing"));
+        let parsed_site: serde_json::Value = serde_json::from_slice(&next_site).unwrap();
+        assert!(parsed_site.get("follow_ups").is_none());
     }
 }
 /// Each build draws its own boundaries for the envelopes.
@@ -140,8 +159,9 @@ fn post_on(db: &Db, reverses: Option<i64>) {
     let seq = db.count("SELECT MAX(seq) FROM ledger", []).unwrap() + 1;
     let i = seq as usize;
     let event = if reverses.is_some() { ["points-reversal", "reconcile-adjust"][i % 2] } else { ["task-done", "finding-refuted", "review"][i % 3] };
-    db.run("INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, 'p1', ?, ?, ?)",
-        shrincs_api::db::params![seq, 1000 + seq % 60, seq * 25 - 100, event, TEXTS[i % 7], js::iso(NOW + seq), (i % 4 > 0).then_some(AGENTS[i % 6]), reverses]).unwrap();
+    let reason = reverses.filter(|_| i.is_multiple_of(3)).map(|_| format!("Outcome changed from refuted to accepted (review round 1; reviews REV-{seq:06})"));
+    db.run("INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, 'p1', ?, ?, ?, ?)",
+        shrincs_api::db::params![seq, 1000 + seq % 60, seq * 25 - 100, event, TEXTS[i % 7], js::iso(NOW + seq), (!i.is_multiple_of(4)).then_some(AGENTS[i % 6]), reverses, reason]).unwrap();
 }
 
 /// Random changes between builds, each build compared with one from nothing.
@@ -209,7 +229,13 @@ fn every_change_is_seen() {
 fn runs_and_focus_labs() {
     let s = Setup::new();
     fill(&s);
-    let v: serde_json::Value = serde_json::from_slice(&s.build(&s.env.app, &s.beside, &mut Kept::default()).unwrap()).unwrap();
+    let (full, site) = s.build(&s.env.app, &s.beside, &mut Kept::default()).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&full).unwrap();
+    let sv: serde_json::Value = serde_json::from_slice(&site).unwrap();
+    assert_eq!(sv["execution_attestations"].as_array().unwrap().len(), 300);
+    assert!(sv["execution_attestations"][0].get("log_excerpt").is_none());
+    assert!(sv.get("follow_ups").is_none());
+    assert!(site.len() < full.len());
     assert_eq!(v["execution_attestations"].as_array().unwrap().len(), 300);
     let effects: std::collections::HashSet<&str> = v["designations"].as_array().unwrap().iter().filter(|d| d["object"].as_str().unwrap().starts_with("TVS-")).map(|d| d["effect"].as_str().unwrap()).collect();
     assert!(effects.len() > 1, "{effects:?}");
@@ -233,7 +259,7 @@ fn another_ledger() {
     more(4000);
     s.check(&mut kept, "the later entry is there");
     for (what, sql) in [
-        ("an entry is gone", "DELETE FROM ledger WHERE seq = 77"), ("one is put in", "INSERT INTO ledger SELECT 77, person, centipoints, 'late', subject, policy_version, at, agent, reverses FROM ledger WHERE seq = 78"),
+        ("an entry is gone", "DELETE FROM ledger WHERE seq = 77"), ("one is put in", "INSERT INTO ledger SELECT 77, person, centipoints, 'late', subject, policy_version, at, agent, reverses, reversal_reason FROM ledger WHERE seq = 78"),
         ("a shorter one", "DELETE FROM ledger WHERE seq > 5000"), ("none", "DELETE FROM ledger"),
     ] {
         s.db().batch(&format!("DROP TRIGGER IF EXISTS ledger_no_delete; {sql}")).unwrap();
@@ -271,7 +297,7 @@ fn one_state_for_all_threads() {
         for round in 0.. {
             if round >= 60 && seen.len() > 30 { break }
             if round == 2000 { done.store(true, Ordering::SeqCst); panic!("only {} states", seen.len()) }
-            let text = s.build(&s.env.app, &s.beside, &mut kept).unwrap();
+            let (text, _site) = s.build(&s.env.app, &s.beside, &mut kept).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
             let find = |section: &str, key: &str, id: serde_json::Value, field: &str| v[section].as_array().unwrap().iter().find(|x| x[key] == id).unwrap_or_else(|| panic!("{id}"))[field].as_str().unwrap_or("").to_owned();
             let all = [

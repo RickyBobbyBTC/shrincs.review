@@ -230,7 +230,7 @@ describe("Day-1 seed task pack", () => {
 });
 
 describe("protocol", () => {
-  const VERSION = "0.3.10";
+  const VERSION = "0.3.11";
   const pubLine = readFileSync(join(root, "protocol/shrincs-protocol.pub"), "utf8").trim().split("\n")[1]!;
   const versionsDir = join(root, "protocol/versions");
   it("SHA256SUMS matches and the versioned copy is identical", () => {
@@ -335,7 +335,7 @@ describe("protocol", () => {
       expect(text, kind).toContain("90 minutes");
       expect(text, kind).toContain("`no-progress`");
       expect(text, kind).toContain("File platform issues liberally:");
-      expect(text, kind).toContain("- protocol_version: 0.3.10");
+      expect(text, kind).toContain(`- protocol_version: ${VERSION}`);
     }
     const proto = readFileSync(join(root, "protocol/protocol.txt"), "utf8");
     for (const s of [
@@ -345,10 +345,30 @@ describe("protocol", () => {
       "gh issue create --repo shrincsnet/shrincs.review",
       "template=bug.yml",
       "template=feature.yml",
+      "nvlpubs.nist.gov",
     ]) {
       expect(proto, s).toContain(s);
     }
+    const part13 = proto.slice(proto.indexOf("PART 13."));
+    for (const s of [
+      "GET    /leases/<id>",
+      "GET    /misalignments",
+      "POST   /misalignments/<id>/verify",
+      "POST   /leases/<id>/sourcing-done",
+      "draft_question",
+      "ask_question",
+    ]) {
+      expect(part13, `Part 13: ${s}`).toContain(s);
+    }
     const draft = readFileSync(join(root, "docs/drafts/protocol-0.3.4-no-progress.md"), "utf8");
     for (const text of ["Heartbeats alone are not progress", "linked submission", "150 minutes", "90 minutes", "40 counted notes", "Progress notes are exempt"]) expect(draft).toContain(text);
+  });
+});
+
+describe("campaign task seeder (scripts/campaigns/seed.ts, #69655)", () => {
+  it("keeps generated task body descriptive without imperative AGENTS.md execution directives", () => {
+    const src = readFileSync(join(root, "scripts/campaigns/seed.ts"), "utf8");
+    expect(src).not.toMatch(/must follow `AGENTS\.md`/i);
+    expect(src).toContain("Scope and sandbox rules come from the agent protocol and task template");
   });
 });

@@ -7,7 +7,7 @@ import { campaignById, validateCampaigns } from "./campaigns.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
 import { checkPlainWriting, checkPlainWritingAll } from "./plain-writing.ts";
 import { checkImplementerContext, type ImplementerContextIndex } from "./implementer-context.ts";
-import { validateFollowUps } from "./follow-ups.ts";
+import { type DeferDuplicates, type DuplicateHits, type DuplicateSearch, validateFollowUps } from "./follow-ups.ts";
 import { activeException, validateGovernance } from "./governance.ts";
 import { validateThroughput } from "./throughput.ts";
 import { indexRepo } from "./graph.ts";
@@ -286,6 +286,7 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("subject");
       copy("kind");
       copy("reason_code");
+      copy("evidence_receipts");
       copy("targets");
       copy("pins");
       copy("lease");
@@ -314,6 +315,12 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("created");
       copy("lease");
       copy("task");
+      break;
+    case "coverage":
+      copy("pins");
+      copy("targets");
+      copy("created");
+      copy("lease");
       break;
     default:
       copy("pins");
@@ -395,6 +402,10 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
 }
 
 export interface ValidateOptions {
+  /** Strict prior-work checks: all paths by default (gate), changed paths for presubmit, empty for a snapshot. */
+  citationSubmissionPaths?: ReadonlySet<string>;
+  /** Server/submission UTC date (`YYYY-MM-DD`) so newly submitted records cannot backdate `created` past prior work (#55940). */
+  submissionDate?: string;
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
@@ -406,11 +417,33 @@ export interface ValidateOptions {
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>;
   /** Pin-citation issues already computed during streaming load (keyed by repo-relative path). */
   pinIssuesByPath?: ReadonlyMap<string, Issue[]>;
+  /** Optional phase callback for long local CLI runs (written to stderr by the caller, never stdout). */
+  onProgress?: (phase: string) => void;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
 export function validateContent(repo: RepoContent, policy: Policy, opts: ValidateOptions = {}): Issue[] {
+  return runChecks(repo, policy, opts);
+}
+
+/** Overlap both duplicate searches with the knowledge web. Join before returning any verdict. */
+export async function validateContentInParallel(
+  repo: RepoContent, policy: Policy, opts: ValidateOptions,
+  search: (input: DuplicateSearch) => Promise<[DuplicateHits, DuplicateHits]>,
+): Promise<Issue[]> {
+  let pending: Promise<Issue[]> | undefined;
+  let position = 0;
+  const issues = runChecks(repo, policy, opts, (input, offset, combine) => {
+    position = offset;
+    pending = search(input).then(([work, earlier]) => combine(work, earlier));
+  });
+  if (!pending) return issues;
+  return issues.slice(0, position).concat(await pending, issues.slice(position));
+}
+
+function runChecks(repo: RepoContent, policy: Policy, opts: ValidateOptions, defer?: DeferDuplicates): Issue[] {
   const issues: Issue[] = [];
+  const report = (phase: string) => opts.onProgress?.(phase);
   const cache = opts.cache;
   const quotes = policy.quotes as unknown as QuotesPolicy;
   // With a cache, the pin list keeps its identity while every pin record does, so it can key the quote lint.
@@ -419,6 +452,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   const contentKey = cache ? JSON.stringify(policy.contentLint ?? null) : "";
   const quotesKey = cache ? JSON.stringify(quotes ?? null) : "";
   const allRecords = recordsWithKinds(repo);
+  report(`checking ${allRecords.length} record(s) for schema, content and quotes`);
   for (const [kind, rec] of allRecords) {
     const done = opts.prechecked?.get(rec);
     if (done) {
@@ -436,6 +470,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     issues.push(...lintRecordContent(rec, policy.contentLint));
     issues.push(...lintQuotes(rec.body, rec.path, pins, quotes));
   }
+  report("checking agent guardrail disclosure");
   for (const [kind, rec] of allRecords) {
     if (kind === "person" || kind === "withdrawal") continue;
     const d = rec.data as { id?: unknown; created?: unknown; agent?: unknown } | undefined;
@@ -448,6 +483,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       issues.push(err(rec.path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
   }
+  report("checking tasks, decisions and findings");
   const campaignsById = campaignById(repo.campaigns);
   for (const t of repo.tasks) {
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
@@ -530,11 +566,13 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPlainWritingAll(repo));
   }
+  report("checking governance, campaigns, points and throughput policy");
   issues.push(...validateGovernance(repo.governance));
   issues.push(...validateCampaigns(repo.campaigns, repo.pins));
   issues.push(...validatePointsPolicy(policy));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
+  report(`indexing repository graph (${allRecords.length} records, ${repo.nodes.length} nodes)`);
   const index = indexRepo(repo);
   issues.push(...index.issues);
   if (opts.pinIssuesByPath) {
@@ -546,43 +584,39 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPinCitations(repo, index));
   }
+  report("checking links, cycles, required links, follow-ups and implementer context");
   {
     const { issues: linkIssues, links } = checkLinks(index, policy);
     issues.push(...linkIssues);
     issues.push(...checkCycles(links, policy, index));
     issues.push(...checkRequiredLinks(index, links));
   }
-  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers));
+  const followUpStart = issues.length;
+  issues.push(...validateFollowUps(repo, policy, index, opts.cache, opts.tiers,
+    defer && ((input, offset, combine) => defer(input, followUpStart + offset, combine))));
   issues.push(...checkImplementerContext(repo, opts.implementerContext));
   const designation = opts.designations ? (id: string) => opts.designations!.get(id) : undefined;
-  let streamOpts: {
-    shaByPath?: Map<string, string>;
-    webBodyByPath?: Map<string, string>;
-    designation?: (id: string) => Designation | undefined;
-  } | undefined;
-  if (opts.prechecked) {
-    const shaByPath = new Map<string, string>();
-    const webBodyByPath = new Map<string, string>();
-    for (const [, rec] of allRecords) {
-      const done = opts.prechecked.get(rec);
-      if (done?.sha256) shaByPath.set(rec.path, done.sha256);
-      if (done?.webBody !== undefined) webBodyByPath.set(rec.path, done.webBody);
-    }
-    streamOpts = { shaByPath, webBodyByPath, designation };
-  } else if (designation) {
-    streamOpts = { designation };
-  }
-  issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
-  issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
+  report(`checking knowledge web (${repo.nodes.length} nodes)`);
+  issues.push(...validateKnowledgeWeb(repo, policy, { prechecked: opts.prechecked, designation }));
+  report("checking prior-work citations");
+  issues.push(...checkPriorWorkCitations(repo, opts.prechecked, opts.citationSubmissionPaths, opts.submissionDate));
   return issues;
 }
 
 interface PriorAnchorEntry {
   id: string;
+  prefix: string;
   kind: "finding" | "graveyard" | "coverage";
   date: string;
   seq: number;
   lease: string | null;
+  leaseSeq: number | undefined;
+}
+
+function citationLeaseSequence(lease: string | null): number | undefined {
+  if (!lease || !/^LSE-\d{6,}$/.test(lease)) return undefined;
+  const seq = Number(lease.slice(4));
+  return Number.isSafeInteger(seq) ? seq : undefined;
 }
 
 export function prefixOfRecordId(id: string): string {
@@ -618,28 +652,62 @@ function allAnchorsForIndex(data: Record<string, unknown>): string[] {
 export function checkPriorWorkCitations(
   repo: RepoContent,
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>,
+  submissionPaths?: ReadonlySet<string>,
+  submissionDate?: string,
 ): Issue[] {
+  const effectiveSubmissionDay = submissionDate && /^\d{4}-\d{2}-\d{2}/.test(submissionDate) ? submissionDate.slice(0, 10) : undefined;
+  const effectiveCreatedFor = (path: string, created: unknown): unknown => {
+    if (!effectiveSubmissionDay) return created;
+    if (submissionPaths !== undefined && !submissionPaths.has(path)) return created;
+    const raw = typeof created === "string" ? created.slice(0, 10) : "";
+    return !raw || effectiveSubmissionDay > raw ? effectiveSubmissionDay : created;
+  };
   const candidates: { kind: "finding" | "graveyard"; rec: RecordFile<unknown> }[] = [];
   for (const b of repo.findings) {
     if (b.withdrawal) continue;
     const d = b.finding.data as unknown as Record<string, unknown>;
     const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
-    if (requiresPriorWorkCitation(ag, d.created)) candidates.push({ kind: "finding", rec: b.finding });
+    if (requiresPriorWorkCitation(ag, effectiveCreatedFor(b.finding.path, d.created))) candidates.push({ kind: "finding", rec: b.finding });
   }
   for (const g of repo.graveyard) {
     const d = g.data as unknown as Record<string, unknown>;
     const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as { protocol_version?: unknown }) : undefined;
-    if (requiresPriorWorkCitation(ag, d.created)) candidates.push({ kind: "graveyard", rec: g });
+    if (requiresPriorWorkCitation(ag, effectiveCreatedFor(g.path, d.created))) candidates.push({ kind: "graveyard", rec: g });
   }
   if (candidates.length === 0) return [];
 
   const byAnchor = new Map<string, PriorAnchorEntry[]>();
+  // Sentinel meaning an ID appeared under more than one lease on this anchor (cannot be excluded by a single lease).
+  const MULTI_LEASE = Symbol("multi-lease");
+  const acceptableByAnchor = new Map<string, Map<string, string | null | typeof MULTI_LEASE>>();
+  const getAcceptable = (anchor: string): Map<string, string | null | typeof MULTI_LEASE> | undefined => {
+    let acc = acceptableByAnchor.get(anchor);
+    if (acc) return acc;
+    const entries = byAnchor.get(anchor);
+    if (!entries) return undefined;
+    acc = new Map();
+    for (const e of entries) {
+      const prev = acc.get(e.id);
+      if (prev === undefined) acc.set(e.id, e.lease);
+      else if (prev !== e.lease) acc.set(e.id, MULTI_LEASE);
+    }
+    acceptableByAnchor.set(anchor, acc);
+    return acc;
+  };
   const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"]) => {
     const id = typeof data.id === "string" ? data.id : "";
     if (!id) return;
     const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
     const lease = typeof data.lease === "string" && data.lease ? data.lease : null;
-    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease };
+    const entry: PriorAnchorEntry = {
+      id,
+      prefix: prefixOfRecordId(id),
+      kind,
+      date,
+      seq: seqOfRecordId(id),
+      lease,
+      leaseSeq: citationLeaseSequence(lease),
+    };
     for (const a of allAnchorsForIndex(data)) {
       let arr = byAnchor.get(a);
       if (!arr) {
@@ -665,54 +733,75 @@ export function checkPriorWorkCitations(
     const recPrefix = prefixOfRecordId(id);
     const recSeq = seqOfRecordId(id);
     const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
+    const leaseSeq = citationLeaseSequence(recLease);
+    const snapshot = submissionPaths !== undefined && !submissionPaths.has(rec.path);
+    const effectiveDate = !snapshot && effectiveSubmissionDay && (!recDate || effectiveSubmissionDay > recDate)
+      ? effectiveSubmissionDay
+      : recDate;
 
-    const priorOlderDayIds = new Set<string>();
-    const priorSameDayIds = new Set<string>();
-    const priorAcceptableIds = new Set<string>();
-    let firstOlderAnchor: string | null = null;
-    let firstSameDayAnchor: string | null = null;
-    for (const a of anchors) {
-      for (const e of byAnchor.get(a) ?? []) {
-        if (e.id === id) continue;
-        if (recLease && e.lease === recLease) continue;
-        const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
-        const sameDay = Boolean(e.date && recDate && e.date === recDate);
-        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
-        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
-        const isSameDayCrossPrefix = sameDay && !samePrefix;
-        // Any indexed record on the anchor can satisfy the citation, including one whose local `created` date is later
-        // than this record's; dates and sequence numbers only decide which records trigger the requirement.
-        priorAcceptableIds.add(e.id);
-        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
-        if (e.kind === "finding" || e.kind === "graveyard") {
-          if (isOlderDay) {
-            priorOlderDayIds.add(e.id);
-            firstOlderAnchor ??= a;
-          } else if (isSameDayEarlierSeq) {
-            priorSameDayIds.add(e.id);
-            firstSameDayAnchor ??= a;
+    // Fast path: if the record already cites any non-self, non-same-lease indexed record on any of its anchors,
+    // no error or flag can be emitted — skip scanning the anchor lists completely.
+    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
+    let citedAny = false;
+    if (mentioned.length > 0) {
+      outerCite: for (const m of mentioned) {
+        if (m === id) continue;
+        for (const a of anchors) {
+          const acc = getAcceptable(a);
+          if (!acc) continue;
+          const entryLease = acc.get(m);
+          if (entryLease !== undefined && (entryLease === MULTI_LEASE || !recLease || entryLease !== recLease)) {
+            citedAny = true;
+            break outerCite;
           }
         }
       }
     }
-    if (priorOlderDayIds.size === 0 && priorSameDayIds.size === 0) continue;
+    if (citedAny) continue;
 
-    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
-    const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
-    if (!citedAny) {
-      const strictOlder = priorOlderDayIds.size > 0;
-      const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
-      const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
-      const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
-      const issueFn = strictOlder ? err : flag;
-      issues.push(
-        issueFn(
-          rec.path,
-          "prior-work.citation-required",
-          `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
-        ),
-      );
+    const priorOlderDayIds: string[] = [];
+    const ambiguousPriorIds: string[] = [];
+    let firstOlderAnchor: string | null = null;
+    let firstAmbiguousAnchor: string | null = null;
+    outerScan: for (const a of anchors) {
+      for (const e of byAnchor.get(a) ?? []) {
+        if (e.id === id) continue;
+        if (recLease && e.lease === recLease) continue;
+        if (e.kind !== "finding" && e.kind !== "graveyard") continue;
+        const isOlderDay = Boolean(e.date && effectiveDate && e.date < effectiveDate);
+        // A later lease can arrive with yesterday's local date. In a combined train tree that
+        // must not retroactively block an earlier lease. The PR gate checks changed paths
+        // in submission mode, where an older date still counts regardless of lease order.
+        const reversed = snapshot && leaseSeq !== undefined && e.leaseSeq !== undefined && e.leaseSeq > leaseSeq;
+        if (isOlderDay && !reversed) {
+          if (!priorOlderDayIds.includes(e.id)) {
+            priorOlderDayIds.push(e.id);
+            firstOlderAnchor ??= a;
+            if (priorOlderDayIds.length >= 5) break outerScan;
+          }
+        } else if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length < 5) {
+          const isSameDayEarlierSeq = Boolean(e.date && effectiveDate && e.date === effectiveDate) && e.prefix === recPrefix && e.seq < recSeq;
+          if ((isOlderDay || isSameDayEarlierSeq) && !ambiguousPriorIds.includes(e.id)) {
+            ambiguousPriorIds.push(e.id);
+            firstAmbiguousAnchor ??= a;
+          }
+        }
+      }
     }
+    if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length === 0) continue;
+
+    const strictOlder = priorOlderDayIds.length > 0;
+    const examples = strictOlder ? priorOlderDayIds : ambiguousPriorIds;
+    const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
+    const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
+    const issueFn = strictOlder ? err : flag;
+    issues.push(
+      issueFn(
+        rec.path,
+        "prior-work.citation-required",
+        `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+      ),
+    );
   }
   return issues;
 }
@@ -752,6 +841,6 @@ export function validateRepo(root: string, opts: ValidateOptions = {}): { repo: 
   const issues: Issue[] = [];
   const policy = loadPolicy(root);
   const repo = loadRepo(root, issues);
-  issues.push(...validateContent(repo, policy, opts));
+  issues.push(...validateContent(repo, policy, { citationSubmissionPaths: new Set(), ...opts }));
   return { repo, issues };
 }

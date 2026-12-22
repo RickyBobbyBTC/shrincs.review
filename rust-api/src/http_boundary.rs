@@ -1,4 +1,4 @@
-//! Requests and replies, without a server: the replay and axum both use these. Mirrors api/src/http-boundary.ts.
+//! Requests and replies, without a server: the replay and axum both use these.
 use crate::{js, mutation_boundary::Claim, util::{ApiError, Category, Error, Object, Res, invalid}};
 use serde_json::{Value, json};
 use std::{cell::RefCell, sync::LazyLock};
@@ -201,6 +201,7 @@ thread_local! {
 }
 pub struct Trying;
 impl Trying {
+    #[allow(clippy::new_without_default)] // It sets a mark: no plain value.
     pub fn new() -> Trying {
         TRYING.set(true);
         Trying
@@ -254,7 +255,7 @@ pub fn is_lease_detail_path(path: &str) -> bool {
 pub fn response_headers(c: &TaskRequest, reply: Reply) -> Reply {
     let path = c.path.as_str();
     let private = ["/api/v1/auth", "/auth", "/internal", "/api/v1/missions/graveyard"].iter().any(|p| path.starts_with(p))
-        || (path == "/api/v1/leases" && c.query("include_grace") == Some("1"))
+        || (path == "/api/v1/leases" && (c.query("include_grace") == Some("1") || c.query("mine") == Some("1")))
         || (c.raw.method == "GET" && is_lease_detail_path(path));
     let mut r = reply.header("x-request-id", c.request_id.as_str()).header("x-content-type-options", "nosniff");
     if private || path.starts_with("/api/v1/me") || path.starts_with("/api/v1/admin") {
@@ -322,7 +323,7 @@ pub fn request_path(path: &str) -> String {
 mod tests {
     use super::*;
 
-    /// api/test/http-diagnostics.test.ts: the kind and code of a failure with the request, never its text.
+    /// The kind and code of a failure with the request, never its text.
     #[test]
     fn failures_in_the_log() {
         let c = TaskRequest { raw: RawRequest { method: "POST".into(), path: "/x/private".into(), query: "private".into(), headers: vec![], body: b"private".into() }, path: "/x/private".into(), query: vec![], request_id: "req_1".into(), params: vec![], charged: false, again: false, claim: None };

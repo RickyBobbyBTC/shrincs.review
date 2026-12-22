@@ -1,6 +1,7 @@
 # 5099 — The Rust Task API beside the TypeScript API on the API host
 
 Status: PROPOSED
+Amended by: ADR 5100 (the TypeScript server and the switch are gone)
 Date: 2026-12-16
 Spec references: 03 §2.3 A (API host), §2.3 G (backups); ADRs 0002, 0031, 5010, 5013, 5070
 
@@ -67,5 +68,6 @@ Read by neither server, only by `hostctl`, `install.sh` or Litestream: `PLATFORM
 | `HOST` | 127.0.0.1 by default, not 0.0.0.0 | The unit sets 0.0.0.0 |
 | `READ_WORKERS` | `0` affects only the building of snapshots, not MCP searches | Not set |
 | `MAX_CONNECTIONS` | Only in Rust: 800 open connections, more wait | Not set |
+| `SQLITE_WAL_AUTOCHECKPOINT` | Only in Rust: pages of WAL at which SQLite checkpoints by itself. `0` leaves it to Litestream alone, and the WAL then grows while Litestream is down | Not set: 1000 |
 | `FIXED_NOW` | Only in Rust: stops the clock | `start.sh` removes it |
 | `NODE_EXTRA_CA_CERTS` | Ignored. Rust trusts the certificates of the system (`/etc/ssl/certs`), Bun its own list | Not set. The host needs `ca-certificates` |

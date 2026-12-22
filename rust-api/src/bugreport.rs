@@ -1,7 +1,7 @@
 //! Platform bug reports: POST /api/v1/reports/bug and the MCP `report_bug` tool share this code path. Validate and cap, redact,
 //! format Markdown, look for an open duplicate, then file (or +1) through the issue filer, or return Markdown and a prefilled form
 //! URL when no filer with `issues: write` is configured. Filing only ever targets `config.content_repo` (F4).
-//! Mirrors api/src/bugreport.ts. Everything that leaves the process goes through issuefiler.rs.
+//! Everything that leaves the process goes through issuefiler.rs.
 use crate::{
     audit::{AuditInput, append_audit}, checker::governance::active_trusted_reporter, context::Ctx, issuefiler::{self, FILING_BUDGET, FilingFailure, Issue}, js, release::release_version,
     snapshot::protocol_info, util::{ApiError, Category, DAY, Error, Ms, Object, Res, fail, invalid, utc_day},
@@ -18,6 +18,8 @@ pub const BUG_FREQUENCIES: [&str; 4] = ["always", "sometimes", "once", "unknown"
 /// `BUG_LIMITS`.
 pub const BUGS_PER_PERSON_PER_DAY: i64 = 25;
 pub const BUGS_PER_DAY: i64 = 500;
+/// Bounded global daily ceiling for `manual-local` fallback receipts so pre-dispatch failures cannot flood SQLite/audit.
+pub const BUGS_MANUAL_LOCAL_PER_DAY: i64 = 2_000;
 pub const PLUS_ONE_PER_PERSON_PER_DAY: i64 = 25;
 const TRUSTED_REPORTER_LABEL: &str = "trusted-reporter";
 
@@ -249,60 +251,21 @@ struct ServerFacts {
 // Never notify anyone or create cross-repo backlinks outside shrincsnet from a filed GitHub issue (protocol F4, F5).
 const EXTERNAL_GH_URL: &str = r"\b(https?:\/\/(?:www\.)?github\.com\/(?!shrincsnet\/)[^/\s]+\/[^/\s]+\/(?:issues|pull|pulls|discussions|commit|commits)(?:\/[^\s<>)\]`]*)?)";
 
-fn neutralize_external_urls_in_segment(seg: &str, after_code: bool) -> String {
-    // If the non-code segment itself contains an unmatched backtick (e.g. escaped \` or mismatched ``),
-    // wrapping in `...` could pair with it in GFM; break the host with a zero-width space instead.
-    if seg.contains('`') {
-        return replace(seg, EXTERNAL_GH_URL, "i", |m| {
-            let url = &seg[m.range()];
+/// Neutralizes external GitHub URLs across the whole field. When the field contains no backtick anywhere,
+/// inline-code wrapping cannot pair across lines; when any backtick appears anywhere in the field, break
+/// the host with a zero-width space unconditionally so CommonMark pairing cannot leave an active link.
+fn neutralize_external_urls(s: &str) -> String {
+    if js::regex(r"github\.com", "i").unwrap().find(s).is_none() {
+        return s.to_owned();
+    }
+    if s.contains('`') {
+        return replace(s, EXTERNAL_GH_URL, "i", |m| {
+            let url = &s[m.range()];
             let at = js::regex(r"github\.com\/", "i").unwrap().find(url).expect("host").start() + "github.".len();
             format!("{}\u{200b}{}", &url[..at], &url[at..])
         });
     }
-    replace(seg, EXTERNAL_GH_URL, "i", |m| format!("{}`{}`", if m.start() == 0 && after_code { " " } else { "" }, &seg[m.range()]))
-}
-
-/// CommonMark 6.1 single-line code-span scanner: leaves valid code spans verbatim and neutralizes external GitHub URLs everywhere else.
-fn neutralize_external_urls_line(line: &str) -> String {
-    if js::regex(r"github\.com", "i").unwrap().find(line).is_none() {
-        return line.to_owned();
-    }
-    let b = line.as_bytes();
-    let run_from = |i: usize| b[i..].iter().take_while(|c| **c == b'`').count();
-    let (mut out, mut segment, mut after_code, mut i) = (String::new(), 0, false, 0);
-    while i < b.len() {
-        if b[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        // An odd number of backslashes before it escapes the first backtick.
-        if b[..i].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 1 {
-            i += 1;
-            continue;
-        }
-        let run = run_from(i);
-        // The closing run of exactly that length on the same line.
-        let mut j = i + run;
-        let mut close = None;
-        while j < b.len() {
-            match run_from(j) {
-                0 => j += 1,
-                n if n == run => { close = Some(j); break }
-                n => j += n,
-            }
-        }
-        let Some(close) = close else { i += run; continue };
-        if i > segment {
-            out += &neutralize_external_urls_in_segment(&line[segment..i], after_code);
-        }
-        out += &line[i..close + run];
-        (segment, after_code) = (close + run, true);
-        i = segment;
-    }
-    if segment < b.len() {
-        out += &neutralize_external_urls_in_segment(&line[segment..], after_code);
-    }
-    out
+    replace(s, EXTERNAL_GH_URL, "i", |m| format!("`{}`", &s[m.range()]))
 }
 
 /// Breaks mentions and references to issues of other repositories with a zero-width space.
@@ -311,7 +274,7 @@ fn neutralize_references(s: &str) -> String {
     replace(&s, r"\b(?!shrincsnet\/)([A-Za-z0-9][\w.-]*\/[\w.-]+)#(\d+)\b", "i", |m| format!("{}#\u{200b}{}", &s[m.group(1).unwrap()], &s[m.group(2).unwrap()]))
 }
 fn text(s: &str) -> String {
-    neutralize_references(s).split('\n').map(neutralize_external_urls_line).collect::<Vec<_>>().join("\n")
+    neutralize_external_urls(&neutralize_references(s))
 }
 fn neutralize_title(s: &str) -> String {
     let s = neutralize_references(s);
@@ -653,11 +616,27 @@ struct Filing<'a> {
     new_issue: Option<NewIssue>,
 }
 
+/// What happened to the +1 comment on a matched open issue.
+enum PlusOne {
+    /// Posted, with the URL of the comment.
+    Posted(String),
+    /// Not posted: the daily limit or an earlier +1 on this issue.
+    Skipped,
+    /// Not posted or reserved: the matched issue already belongs to this reporter.
+    OwnIssue,
+}
+
 /// What GitHub has after a successful filing.
 struct Filed {
     issue: Issue,
-    /// None for a new issue. Otherwise the URL of the +1 comment, or None when it was not allowed.
-    plus_one: Option<Option<String>>,
+    /// None for a new issue. Otherwise what happened to the +1 comment.
+    plus_one: Option<PlusOne>,
+}
+
+/// Whether an open issue's final attribution marker names this reporter (ADR 0047). The marker must be the
+/// last non-empty line, so text a reporter typed above it cannot claim another person's issue.
+fn belongs_to_reporter(issue: &Issue, person: i64) -> bool {
+    issue.body.as_deref().and_then(issuefiler::marker_reporter) == Some(person)
 }
 
 impl Filing<'_> {
@@ -665,31 +644,67 @@ impl Filing<'_> {
         text_of(&self.clean, "component").unwrap_or("")
     }
 
+    /// Settles the report and its audit entry inside an active transaction. `more`: more data for the entry.
+    fn record_in_tx(&self, outcome: &str, issue: Option<&str>, more: Value) -> Res {
+        let ctx = self.ctx;
+        let now = ctx.now_iso();
+        let changed = ctx.db.run("UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", params![outcome, issue, now, self.id])?;
+        if changed == 0 {
+            return Err(Error::Internal("Bug report reservation missing".into()));
+        }
+        let mut data = json!({ "kind": kind_of(&self.clean), "component": self.component(), "severity": self.clean.get("severity"), "issue": issue, "redacted": self.removed.len() });
+        data.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+        append_audit(ctx, AuditInput {
+            at: now, actor: format!("u{}", self.person), op: match outcome { "manual" | "manual-local" => "report.bug.manual", "filed" => "report.bug.filed", _ => "report.bug.plus-one" },
+            object: self.id.clone(), new_state: Some(outcome.into()), request_id: self.request_id.into(),
+            data, ..Default::default()
+        })?;
+        Ok(())
+    }
+
     /// Settles the report and its audit entry together. `more`: more data for the entry.
     fn record(&self, outcome: &str, issue: Option<&str>, more: Value) -> Res {
-        let ctx = self.ctx;
-        ctx.db.tx(|| {
-            let now = ctx.now_iso();
-            let changed = ctx.db.run("UPDATE bug_reports SET outcome = ?, issue_url = ?, at = ? WHERE id = ? AND outcome = 'pending'", params![outcome, issue, now, self.id])?;
-            if changed == 0 {
-                return Err(Error::Internal("Bug report reservation missing".into()));
-            }
-            let mut data = json!({ "kind": kind_of(&self.clean), "component": self.component(), "severity": self.clean.get("severity"), "issue": issue, "redacted": self.removed.len() });
-            data.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
-            append_audit(ctx, AuditInput {
-                at: now, actor: format!("u{}", self.person), op: match outcome { "manual" => "report.bug.manual", "filed" => "report.bug.filed", _ => "report.bug.plus-one" },
-                object: self.id.clone(), new_state: Some(outcome.into()), request_id: self.request_id.into(),
-                data, ..Default::default()
-            })?;
-            Ok(())
-        })
+        self.ctx.db.tx(|| self.record_in_tx(outcome, issue, more.clone()))
     }
 
     /// Records the report as not filed, and answers with what the caller needs to retry or file it by hand.
     /// `check_url`: open-issue search to run before retrying or filing by hand, so no duplicate issue is opened.
     /// `retryable`: the failure happened before any GitHub write was dispatched, so the report can be submitted again.
     fn manual(&self, reason: &str, operator_step: &str, check_url: &str, retryable: bool, uncertain: bool) -> Res<Value> {
-        self.record("manual", None, json!({ "outcome_uncertain": uncertain, "retryable": retryable }))?;
+        let outcome = if uncertain { "manual" } else { "manual-local" };
+        let more = json!({ "outcome_uncertain": uncertain, "retryable": retryable });
+        if !uncertain {
+            // Pre-dispatch manual receipts wrote nothing to GitHub: record them as `manual-local` so they never
+            // consume GitHub new-issue budgets (`BUGS_PER_DAY` / `BUGS_PER_PERSON_PER_DAY`), while atomically
+            // enforcing separate per-person and global daily ceilings against DB/audit flooding (#61796).
+            let limited_reason = self.ctx.db.tx(|| -> Res<Option<&'static str>> {
+                if !self.trusted {
+                    let local_mine = self.ctx.db.count(
+                        "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome = 'manual-local'",
+                        params![self.person, self.day],
+                    )?;
+                    if local_mine >= BUGS_PER_PERSON_PER_DAY {
+                        self.ctx.db.run("DELETE FROM bug_reports WHERE id = ? AND outcome = 'pending'", [&self.id])?;
+                        return Ok(Some("bug-reports-manual-per-person-per-day"));
+                    }
+                }
+                let local_all = self.ctx.db.count(
+                    "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome = 'manual-local'",
+                    params![self.day],
+                )?;
+                if local_all >= BUGS_MANUAL_LOCAL_PER_DAY {
+                    self.ctx.db.run("DELETE FROM bug_reports WHERE id = ? AND outcome = 'pending'", [&self.id])?;
+                    return Ok(Some("bug-reports-manual-global-per-day"));
+                }
+                self.record_in_tx(outcome, None, more.clone())?;
+                Ok(None)
+            })?;
+            if let Some(limit_reason) = limited_reason {
+                return Err(ApiError::new(Category::RateLimited, limit_reason).retry(seconds_until_utc_day_reset(self.ctx.now())).into());
+            }
+        } else {
+            self.record(outcome, None, more)?;
+        }
         let mut out = json!({
             "status": "manual", "report": self.id, "filed": false, "reason": reason, "operator_step": operator_step,
             "outcome_uncertain": uncertain, "retryable": retryable, "check_url": check_url,
@@ -726,12 +741,15 @@ impl Filing<'_> {
             let issue = answer!(issuefiler::create(ctx, &self.title, &self.body, &issue_labels(self.component(), kind, self.trusted), deadline));
             return Ok(Ok(Filed { issue, plus_one: None }));
         };
+        if belongs_to_reporter(&issue, self.person) {
+            return Ok(Ok(Filed { issue, plus_one: Some(PlusOne::OwnIssue) }));
+        }
         if !reserve_comment(ctx, &self.id, self.person, &self.day, &issue.url, self.trusted)? {
-            return Ok(Ok(Filed { issue, plus_one: Some(None) }));
+            return Ok(Ok(Filed { issue, plus_one: Some(PlusOne::Skipped) }));
         }
         self.write_dispatched = true;
         let comment = answer!(issuefiler::comment(ctx, issue.number, &self.reporter.plus_one_body(&self.id, &self.clean), deadline));
-        Ok(Ok(Filed { issue, plus_one: Some(Some(comment)) }))
+        Ok(Ok(Filed { issue, plus_one: Some(PlusOne::Posted(comment)) }))
     }
 }
 
@@ -754,18 +772,43 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     let mut f = Filing { ctx, person, request_id, id, day, clean, removed, title, body, reporter, trusted, write_dispatched: false, new_issue: None };
     let limited = |reason: &str| -> Res<Value> { Err(ApiError::new(Category::RateLimited, reason).retry(seconds_until_utc_day_reset(ctx.now())).into()) };
     let reserved = ctx.db.tx(|| {
-        let mine = || ctx.db.count("SELECT COUNT(*) AS mine FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual','pending')", params![person, f.day]);
-        if !trusted && mine()? >= BUGS_PER_PERSON_PER_DAY {
-            return Ok(false);
+        if !ctx.flags.issue_filer {
+            // When the issue filer is disabled/unconfigured, enforce only the separate local-manual caps
+            // (including in-flight 'pending' rows to prevent TOCTOU races) so pre-dispatch fallback receipts
+            // never touch the GitHub filing budget (#61796).
+            if !trusted {
+                let local_mine = ctx.db.count(
+                    "SELECT COUNT(*) AS n FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('manual-local', 'pending')",
+                    params![person, f.day],
+                )?;
+                if local_mine >= BUGS_PER_PERSON_PER_DAY {
+                    return Ok(Some("bug-reports-manual-per-person-per-day"));
+                }
+            }
+            let local_all = ctx.db.count(
+                "SELECT COUNT(*) AS n FROM bug_reports WHERE day = ? AND outcome IN ('manual-local', 'pending')",
+                params![f.day],
+            )?;
+            if local_all >= BUGS_MANUAL_LOCAL_PER_DAY {
+                return Ok(Some("bug-reports-manual-global-per-day"));
+            }
+        } else if !trusted {
+            let mine = ctx.db.count(
+                "SELECT COUNT(*) AS mine FROM bug_reports WHERE reporter = ? AND day = ? AND outcome IN ('filed','manual','pending')",
+                params![person, f.day],
+            )?;
+            if mine >= BUGS_PER_PERSON_PER_DAY {
+                return Ok(Some("bug-reports-per-person-per-day"));
+            }
         }
         ctx.db.run(
             "INSERT INTO bug_reports (id, reporter, day, component, severity, title, outcome, at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
             params![f.id, person, f.day, f.component(), text_of(&f.clean, "severity"), f.title, ctx.now_iso()],
         )?;
-        Ok(true)
+        Ok(None)
     })?;
-    if !reserved {
-        return limited("bug-reports-per-person-per-day");
+    if let Some(reason) = reserved {
+        return limited(reason);
     }
     let check = open_issues_search_url(&ctx.config.content_repo, &f.title);
     if !ctx.flags.issue_filer {
@@ -797,23 +840,137 @@ pub fn file_bug(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> Res<
     };
     // Retry only local settlement. Keep the reservation and return the known GitHub result on failure.
     let outcome = if plus_one.is_some() { "plus-one" } else { "filed" };
-    // Skipped +1s posted no comment, so leave issue_url NULL so they do not consume the daily +1 comment budget.
-    let skipped = matches!(plus_one, Some(None));
+    // Skipped +1s and own-issue matches posted no comment, so leave issue_url NULL so they do not consume the daily +1 comment budget.
+    let skipped = matches!(plus_one, Some(PlusOne::Skipped | PlusOne::OwnIssue));
     let more = if skipped { json!({ "duplicate_of": issue.url, "comment_skipped": true }) } else { json!({}) };
     let record = || f.record(outcome, Some(issue.url.as_str()).filter(|_| !skipped), more.clone());
     if record().or_else(|_| record()).is_err() {
         eprintln!("ALERT bug-report-record-failed: {} ({outcome}, issue {})", f.id, js::number_text(issue.number));
     }
     let number = js::num(issue.number);
-    let Some(comment) = plus_one else {
+    let Some(plus_one) = plus_one else {
         return Ok(json!({ "status": "filed", "report": f.id, "filed": true, "issue_url": issue.url, "issue_number": number, "title": f.title, "redacted": f.removed }));
     };
-    let skipped = match &comment {
-        Some(c) if !c.is_empty() => None,
-        _ if trusted => Some("rate-limited: one +1 per issue per day".to_owned()),
-        _ => Some(format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day")),
+    let (comment_url, skipped) = match plus_one {
+        PlusOne::Posted(url) => {
+            let skipped = if url.is_empty() {
+                Some(if trusted { "rate-limited: one +1 per issue per day".to_owned() } else { format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day") })
+            } else {
+                None
+            };
+            (Some(url), skipped)
+        }
+        PlusOne::Skipped => (
+            None,
+            Some(if trusted { "rate-limited: one +1 per issue per day".to_owned() } else { format!("rate-limited: one +1 per issue per day, at most {PLUS_ONE_PER_PERSON_PER_DAY} a day") }),
+        ),
+        PlusOne::OwnIssue => (None, Some("own issue: the matched issue belongs to this reporter; no self +1 was posted".to_owned())),
     };
     Ok(json!({
-        "status": "plus-one", "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment, "comment_skipped": skipped, "redacted": f.removed,
+        "status": "plus-one", "report": f.id, "filed": false, "duplicate_of": issue.url, "issue_number": number, "comment_url": comment_url, "comment_skipped": skipped, "redacted": f.removed,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bug(fields: Value) -> BugInput {
+        let mut b = json!({ "title": "A fault", "component": "api", "severity": "minor", "steps": "s", "expected": "e", "actual": "a" });
+        b.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        validate_bug(b.as_object().unwrap()).unwrap()
+    }
+    fn removed(list: &[Removed]) -> Vec<(&str, &str, usize)> {
+        let mut l: Vec<_> = list.iter().map(|r| (r.field.as_str(), r.kind, r.count)).collect();
+        l.sort_unstable();
+        l
+    }
+
+    /// Reports become public issues. None of the secrets here is real.
+    #[test]
+    fn secrets_are_removed() {
+        let (aws, hex) = (format!("AKIA{}0", "DUMMY".repeat(3)), "0123456789abcdef".repeat(4));
+        let jwt = ["eyJdummyheader00", "eyJdummypayload0", "dummysignature0"].join(".");
+        let github = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let (clean, gone) = redact(&bug(json!({
+            "steps": "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----", "expected": format!("the id was {hex}"), "actual": format!("{aws} then {aws} again"),
+            "environment": "me@example.com cookie=abcdef123456 Bearer abcdefghijklmnopqrstuvwxyz", "workaround": github, "error_body": format!(r#"{{"secrets":{{"pk":"dummy"}},"jwt":"{jwt}","aws":"{aws}"}}"#),
+        })));
+        let text = js::stringify(&clean.into());
+        for secret in [&aws, &hex, &jwt, &github, "MIIabc", "me@example.com", "abcdef123456", "abcdefghijklmnopqrstuvwxyz", "dummy"] {
+            assert!(!text.contains(secret), "{secret} is still in {text}");
+        }
+        let gone = removed(&gone);
+        for said in [("actual", "AWS access key", 2), ("error_body", "JWT", 1), ("error_body", "secrets object", 1), ("expected", "long hex secret", 1), ("workaround", "GitHub token", 1)] {
+            assert!(gone.contains(&said), "{said:?} is not in {gone:?}");
+        }
+    }
+
+    #[test]
+    fn a_seed_phrase_is_removed_and_prose_is_not() {
+        let words = "abandon ability able about above absent absorb abstract absurd abuse access accident";
+        let long = format!("{words} account accuse achieve acid acoustic acquire across act action actor actress actual");
+        let prose = "result came after the release and reversal was still true for the second check today here";
+        let (clean, gone) = redact(&bug(json!({ "steps": prose, "expected": "the api call returned error status after the lease check failed again", "environment": words, "workaround": long })));
+        assert_eq!((&clean["steps"], &clean["environment"], &clean["workaround"]), (&json!(prose), &json!("[removed: seed phrase]"), &json!("[removed: seed phrase]")));
+        assert_eq!(removed(&gone), [("environment", "seed phrase", 1), ("workaround", "seed phrase", 1)]);
+    }
+
+    /// An issue must not notify anybody, nor leave a link in a repository outside shrincsnet (protocol F4, F5).
+    #[test]
+    fn an_issue_reaches_nobody_outside() {
+        let b = bug(json!({
+            "title": "Check bitcoin/bips#2407 and @alice and https://github.com/bitcoin/bips/pull/2407", "steps": "@bob, bitcoin/bips#2407, `x`https://github.com/bitcoin/bips/pull/2407 and shrincsnet/shrincs.review#12",
+            "expected": "Escaped \\` https://github.com/bitcoin/bips/pull/2407 ` and mismatched ` https://github.com/bitcoin/bips/pull/2407 ``",
+        }));
+        let title = issue_title(&b);
+        assert!(title.contains("bitcoin/bips#\u{200b}2407") && title.contains("@\u{200b}alice") && !title.contains("https://github.com/bitcoin"), "{title}");
+        let recorded = r#"profile.update → {"languages":["@carol | x","https://github.com/bitcoin/bips/pull/2407"]}"#;
+        let facts = ServerFacts { reported_at: "2026-12-15T00:00:00Z".into(), protocol_version: "0.3.7".into(), protocol_sha256: "a".repeat(64), reporter: Some("bob".into()), requests: vec![("req-1".into(), recorded.into())] };
+        let body = format_body(&b, &facts, &[]);
+        for text in ["@\u{200b}bob", "@\u{200b}carol", "bitcoin/bips#\u{200b}2407", "`x`https://github.\u{200b}com/bitcoin/bips/pull/2407", "shrincsnet/shrincs.review#12", "https://github.\u{200b}com/bitcoin"] {
+            assert!(body.contains(text), "{text} is not in {body}");
+        }
+        assert!(!js::regex(r"(^|[^`])https://github\.com/bitcoin", "m").unwrap().is_match(&body), "{body}");
+    }
+
+    /// External GitHub URLs are neutralized across soft line breaks, including when neighboring lines have backticks.
+    #[test]
+    fn multiline_backticks_do_not_leave_external_urls_linkable() {
+        let b = bug(json!({
+            "steps": "`before\nhttps://github.com/bitcoin/bips/pull/2407\nafter`",
+            "expected": "`\n` https://github.com/bitcoin/bips/pull/2407 `\n`",
+            "actual": "https://github.com/bitcoin/bips/pull/2407",
+        }));
+        let facts = ServerFacts { reported_at: "2026-12-15T00:00:00Z".into(), protocol_version: "0.3.7".into(), protocol_sha256: "a".repeat(64), reporter: None, requests: vec![] };
+        let body = format_body(&b, &facts, &[]);
+        let neutral = "https://github.\u{200b}com/bitcoin/bips/pull/2407";
+        assert!(body.contains(&format!("`before\n{neutral}\nafter`")), "{body}");
+        assert!(body.contains(&format!("`\n` {neutral} `\n`")), "{body}");
+        assert!(body.contains("`https://github.com/bitcoin/bips/pull/2407`"), "{body}");
+    }
+
+    #[test]
+    fn own_issue_marker_must_be_well_formed_and_final() {
+        let issue = |body: Option<String>| Issue { number: 1.0, url: "u".into(), title: String::new(), labels: vec![], body };
+        let marker = "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug -->";
+        assert!(belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 501));
+        assert!(belongs_to_reporter(&issue(Some(format!("Details\n\n  {marker}  \n\n"))), 501));
+        assert!(belongs_to_reporter(&issue(Some("<!-- shrincs-report: v1 report=BUG-x reporter_id=5012 login=u5012 kind=feature -->".into())), 5012));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 502));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details\n\n{marker}"))), 5012));
+        assert!(!belongs_to_reporter(&issue(Some(format!("Details {marker}"))), 501));
+        assert!(!belongs_to_reporter(&issue(Some(format!("{marker}\nmore"))), 501));
+        assert!(!belongs_to_reporter(&issue(None), 501));
+        for bad in [
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user -->",
+            "<!-- shrincs-report: v1 report=example reporter_id=501 login=user kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=0 login=user kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login= kind=bug -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=other -->",
+            "<!-- shrincs-report: v1 report=BUG-example reporter_id=501 login=user kind=bug --> trailing",
+        ] {
+            assert!(!belongs_to_reporter(&issue(Some(bad.into())), 501), "{bad}");
+        }
+    }
 }

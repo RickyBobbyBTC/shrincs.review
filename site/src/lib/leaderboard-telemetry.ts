@@ -13,7 +13,15 @@ export const TRACKS = {
   findings: { label: "Findings", events: ["finding-accepted", "finding-refuted", "finding-duplicate-spam", "lead-produced-finding"] },
   reviews: {
     label: "Reviews and refutations",
-    events: ["review-matched", "review-mismatched", "object-review-matched", "object-review-mismatched", "refutation-correct", "failed-refutation-accepted"],
+    events: [
+      "review-matched",
+      "review-mismatched",
+      "object-review-matched",
+      "object-review-mismatched",
+      "refutation-correct",
+      "failed-refutation-accepted",
+      "misalignment-verify-matched",
+    ],
   },
   proofs: { label: "Proofs", events: ["proof-accepted", "proof-recheck-accepted"] },
   crosstest: { label: "Cross-testing", events: ["vectors-accepted", "adapter-accepted", "model-accepted"] },
@@ -39,9 +47,9 @@ export function rollingWindowSinceMs(nowMs: number, days: number | null): number
   return days === null ? -Infinity : nowMs - days * 86_400_000;
 }
 
-/** Whether a ledger timestamp falls inside the rolling window ending at nowMs. */
+/** Whether a ledger timestamp falls inside the inclusive rolling window [sinceMs, nowMs]. */
 export function isInRollingWindow(atMs: number, nowMs: number, days: number | null): boolean {
-  return atMs >= rollingWindowSinceMs(nowMs, days);
+  return atMs >= rollingWindowSinceMs(nowMs, days) && atMs <= nowMs;
 }
 
 /** Whether a ledger timestamp falls inside the fixed half-open prize week [startMs, endMs). */
@@ -85,6 +93,7 @@ const REVIEW_SPLIT_EVENTS = new Set([
   "refutation-correct",
   "failed-refutation-accepted",
   "graveyard-mission-check",
+  "misalignment-verify-matched",
 ]);
 const NULL_SPLIT_EVENTS = new Set([
   "null-result-accepted",
@@ -103,6 +112,55 @@ export function resolveRootEntry(
     cur = bySeq.get(cur.reverses);
   }
   return cur;
+}
+
+/**
+ * Canonical `(person, rootEvent, subject)` key for a ledger row, walking any `reverses` chain (and falling back to
+ * `note: "reversal-of:<event>"` if an adjustment row lacks a linked `reverses` target).
+ */
+export function ledgerAwardKey(
+  entry: SnapshotLedgerEntry,
+  bySeq: ReadonlyMap<number, SnapshotLedgerEntry>,
+): string {
+  const root = resolveRootEntry(entry.seq, bySeq) ?? entry;
+  const rootEvent =
+    isReversalEvent(root.event) && root.note?.startsWith("reversal-of:")
+      ? root.note.slice("reversal-of:".length)
+      : root.event;
+  return `${entry.person}|${rootEvent}|${root.subject}`;
+}
+
+/**
+ * Attribute each ledger row (`seq`) to the earliest posting timestamp (ms) among non-reversal entries sharing its
+ * `(person, root.event, subject)` award key (issue #50833). Reversals, `reconcile-adjust` take-backs, and fresh
+ * re-posts after a take-back therefore land in the window where the original work was first settled rather than the
+ * window when policy repricing or settlement re-ran.
+ */
+export function buildEffectiveAtBySeq(
+  entries: readonly SnapshotLedgerEntry[],
+  bySeq: ReadonlyMap<number, SnapshotLedgerEntry>,
+): Map<number, number> {
+  const firstAtByKey = new Map<string, number>();
+  for (const e of entries) {
+    if (isReversalEvent(e.event)) continue;
+    const at = Date.parse(e.at);
+    if (!Number.isFinite(at)) continue;
+    const key = `${e.person}|${e.event}|${e.subject}`;
+    const prev = firstAtByKey.get(key);
+    if (prev === undefined || at < prev) firstAtByKey.set(key, at);
+  }
+  const effectiveAt = new Map<number, number>();
+  for (const e of entries) {
+    const key = ledgerAwardKey(e, bySeq);
+    const firstAt = firstAtByKey.get(key);
+    if (firstAt !== undefined) {
+      effectiveAt.set(e.seq, firstAt);
+    } else {
+      const fallback = Date.parse(e.at);
+      if (Number.isFinite(fallback)) effectiveAt.set(e.seq, fallback);
+    }
+  }
+  return effectiveAt;
 }
 
 export function classifySplitBucket(
@@ -173,6 +231,7 @@ export function computeWorkSplit(
   entries: readonly SnapshotLedgerEntry[],
   bySeq: ReadonlyMap<number, SnapshotLedgerEntry>,
   sinceMs = -Infinity,
+  effectiveAtBySeq?: ReadonlyMap<number, number>,
 ): WorkSplit {
   let totalCp = 0;
   let findingsCp = 0;
@@ -180,7 +239,8 @@ export function computeWorkSplit(
   let nullsCp = 0;
   let otherCp = 0;
   for (const e of entries) {
-    if (Date.parse(e.at) < sinceMs) continue;
+    const at = effectiveAtBySeq?.get(e.seq) ?? Date.parse(e.at);
+    if (at < sinceMs) continue;
     totalCp += e.centipoints;
     const b = classifySplitBucket(e.seq, bySeq);
     if (b === "findings") findingsCp += e.centipoints;

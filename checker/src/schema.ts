@@ -144,14 +144,15 @@ const DERIVED_FIELDS: Partial<Record<RecordKind, string[]>> & { all: string[] } 
   proof: ["build_status", "statement_match"],
 };
 
-const RECEIPTS = opt(array(object({
+const receiptObject = (withPath: boolean) => object({
   claim: req(maxLen(300)),
   pin_index: req(int(0)),
   method: req(oneOf(EVIDENCE_METHODS)),
   result: req(oneOf(EVIDENCE_RESULTS)),
   limitations: req(maxLen(300)),
-  evidence_path: opt(SAFE_PIN_PATH),
-}, { closed: true }), { min: 1, max: 8 }));
+  ...(withPath ? { evidence_path: opt(SAFE_PIN_PATH) } : {}),
+}, { closed: true });
+const receipts = (withPath = true) => opt(array(receiptObject(withPath), { min: 1, max: 8 }));
 
 const MISALIGNMENT_ORIGIN = opt(object({
   misalignment_id: req(pattern(/^MIS-\d{6,}$/, "a MIS-NNNNNN misalignment ID")),
@@ -166,6 +167,16 @@ const MISALIGNMENT_ORIGIN = opt(object({
   false_claim: opt(maxLen(500)),
 }, { closed: true }));
 
+/** Optional Patron-funded compute attribution (ADR 5101). Excluded from contributor centipoints and weekly BTC prizes; never allowed on review or decision records. */
+const PATRON_FUNDING = opt(object({
+  provider: req(pattern(/^[a-z0-9][a-z0-9-]{1,31}$/, "a lowercase provider slug such as numes or maple")),
+  patrons: req(array(object({
+    patron_id: req(pattern(/^PAT-\d{6,}$/, "a PAT-NNNNNN patron ID")),
+    share_bps: req(int(1, 10000)),
+    handle: opt(maxLen(64)),
+  }, { closed: true }), { min: 1, max: 32 })),
+}, { closed: true }));
+
 const FINDING: Record<string, FieldSpec> = {
   ...common("finding", ids("FND")),
   baseline: req(BASELINE),
@@ -176,7 +187,7 @@ const FINDING: Record<string, FieldSpec> = {
   severity_argument: opt(str),
   assumptions: req(anyOf("a list of strings or a string", array(str), str)),
   evidence: req(str),
-  evidence_receipts: RECEIPTS,
+  evidence_receipts: receipts(),
   finder_confidence: req(prob),
   prior_art: req(str),
   task: req(anyOf("a TASK- ID or unsolicited-finding", ids("TASK"), literal("unsolicited-finding"))),
@@ -188,6 +199,7 @@ const FINDING: Record<string, FieldSpec> = {
   // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
   review_round: opt(int(1, 2)),
   misalignment_origin: MISALIGNMENT_ORIGIN,
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -205,7 +217,7 @@ const REVIEW: Record<string, FieldSpec> = {
   severity_assessment: opt(object({ level: req(SEVERITY), definition: req(SEVERITY) }, { closed: true })),
   reproduction: req(oneOf(REPRODUCTION)),
   reproduction_logs: opt(array(URL)),
-  evidence_receipts: RECEIPTS,
+  evidence_receipts: receipts(),
   reviewer_confidence: req(prob),
   human_confirmed: opt(bool),
   // ADR 0025: every implementer context entry on the subject, acknowledged (reviewers may disagree, not ignore).
@@ -291,6 +303,7 @@ const LEAD: Record<string, FieldSpec> = {
   state: req(oneOf(["proposed", "open", "investigating", "produced-findings", "null-result", "dropped"])),
   resulting_tasks: opt(array(ids("TASK"))),
   resulting_findings: opt(array(ids("FND"))),
+  patron_funding: PATRON_FUNDING,
 };
 
 const GRAVEYARD: Record<string, FieldSpec> = {
@@ -301,9 +314,11 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   what_was_tried: req(str),
   where_it_broke: req(str),
   reusable_parts: opt(str),
+  evidence_receipts: receipts(false),
   lease: opt(ids("LSE")),
   task: opt(ids("TASK")),
   promoted_to_finding: opt(ids("FND")),
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -360,6 +375,7 @@ const PROOF: Record<string, FieldSpec> = {
   model_scope: req(oneOf(["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
   origin: req(pattern(new RegExp(`^(?:original|upstream:PIN-(?:R\\d+|EXT)-${PIN_KEY_SRC})$`), "original or upstream:<PIN>")),
   assumptions: req(array(str)),
+  patron_funding: PATRON_FUNDING,
 };
 
 const VECTORS: Record<string, FieldSpec> = {
@@ -369,6 +385,7 @@ const VECTORS: Record<string, FieldSpec> = {
   generator: req(str),
   count: req(int(0)),
   data: opt(str),
+  patron_funding: PATRON_FUNDING,
 };
 
 const ADAPTER: Record<string, FieldSpec> = {
@@ -378,6 +395,7 @@ const ADAPTER: Record<string, FieldSpec> = {
   build_recipe: req(str),
   operations: req(array(str, { min: 1 })),
   baseline_license: req(str),
+  patron_funding: PATRON_FUNDING,
 };
 
 const QUESTION: Record<string, FieldSpec> = {
@@ -410,6 +428,7 @@ const COVERAGE: Record<string, FieldSpec> = {
   findings: opt(array(ids("FND"))),
   links: opt(array(LINK)),
   license: opt(literal("MIT")),
+  patron_funding: PATRON_FUNDING,
   ...FOLLOW_UPS,
 };
 
@@ -484,7 +503,7 @@ const SCHEMAS: Record<RecordKind, Record<string, FieldSpec>> = {
   "code-location": { ...common("code-location", pattern(/^COD-[a-z0-9-]+$/, "COD-<slug>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   implementation: { ...common("implementation", pattern(/^IMP-[a-z0-9-]+$/, "IMP-<key>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   question: QUESTION,
-  explainer: common("explainer", pattern(EXP_ID, "EXP-<nn>-<slug>")),
+  explainer: common("explainer", pattern(EXP_ID, "EXP-<2 or 3 digits>-<slug>")),
   proof: PROOF,
   "test-vector-set": VECTORS,
   adapter: ADAPTER,
@@ -563,18 +582,24 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
       out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
     }
   }
-  if ((kind === "finding" || kind === "review") && Array.isArray(d.evidence_receipts)) {
+  if ((kind === "finding" || kind === "review" || kind === "graveyard") && Array.isArray(d.evidence_receipts)) {
     const subject = kind === "finding" ? d.id : d.subject;
     const pinCount = Array.isArray(d.pins) ? d.pins.length : 0;
+    const reproduction = kind === "review" ? d.reproduction : undefined;
     for (const [i, receipt] of d.evidence_receipts.entries()) {
       if (!receipt || typeof receipt !== "object") continue; // Shape errors are reported by the schema.
       if (typeof receipt.pin_index === "number" && receipt.pin_index >= pinCount) {
         out.push(err(path, "receipt.pin-index", `evidence_receipts[${i}].pin_index must refer to this record's pins, starting at 0`));
       }
-      const file = receipt.evidence_path;
-      if (typeof file === "string" && (typeof subject !== "string" || !/^FND-\d{6,}$/.test(subject)
-          || !file.startsWith(`findings/${subject}/evidence/`) || file.split("/").some((s) => !s || s === "." || s === ".."))) {
-        out.push(err(path, "receipt.path", `evidence_receipts[${i}].evidence_path must name a file in this finding's evidence directory`));
+      if (kind !== "graveyard") {
+        const file = receipt.evidence_path;
+        if (typeof file === "string" && (typeof subject !== "string" || !/^FND-\d{6,}$/.test(subject)
+            || !file.startsWith(`findings/${subject}/evidence/`) || file.split("/").some((s) => !s || s === "." || s === ".."))) {
+          out.push(err(path, "receipt.path", `evidence_receipts[${i}].evidence_path must name a file in this finding's evidence directory`));
+        }
+      }
+      if (kind === "review" && receipt.method === "runner" && (reproduction === "not-attempted" || reproduction === "not-applicable")) {
+        out.push(flag(path, "receipt.runner-without-reproduction", `evidence_receipts[${i}]: runner receipt with reproduction: ${String(reproduction)}`));
       }
     }
   }
@@ -608,6 +633,20 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     const m = /^findings\/(FND-\d+)\/reviews\//.exec(path);
     if (m && d.subject !== m[1]) out.push(err(path, "review.subject-dir", `subject must be ${m[1]} for a review in its directory`));
     if (!m && typeof d.subject === "string" && d.subject.startsWith("FND-")) out.push(err(path, "review.subject-dir", "finding reviews live in findings/<FND-id>/reviews/ (§3 REV-)"));
+    const sa = d.severity_assessment;
+    if (sa && typeof sa === "object" && !Array.isArray(sa)) {
+      const { level, definition } = sa as Record<string, unknown>;
+      if (typeof level === "string" && typeof definition === "string" && level !== definition) {
+        out.push(flag(path, "review.severity-definition-mismatch", `severity_assessment: level (${level}) differs from definition (${definition})`));
+      }
+    }
+    const receiptList = Array.isArray(d.evidence_receipts) ? d.evidence_receipts : [];
+    if (receiptList.length > 0) {
+      const conflict = d.verdict === "valid" ? "contradicts" : d.verdict === "invalid" ? "supports" : undefined;
+      if (conflict && receiptList.every((r) => r && typeof r === "object" && (r as Record<string, unknown>).result === conflict)) {
+        out.push(flag(path, "receipt.verdict-polarity-conflict", `verdict: ${d.verdict} when all evidence_receipts are "${conflict}"`));
+      }
+    }
   }
   if (kind === "decision") {
     const m = /^findings\/(FND-\d+)\/decisions\//.exec(path);
@@ -661,6 +700,36 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
       out.push(err(path, "dossier.focus-entry", `focus_entry ${d.focus_entry} must match ${idMatch[1]} named in ${String(d.id)}`));
     }
   }
+  const pf = d.patron_funding;
+  if (pf !== undefined && (kind === "review" || kind === "decision")) {
+    out.push(err(path, "patron_funding.disallowed-kind", `patron_funding: is not allowed on ${kind} records (ADR 5101 anti-quorum rule)`));
+  }
+  if (pf && typeof pf === "object" && !Array.isArray(pf)) {
+    const patrons = (pf as Record<string, unknown>).patrons;
+    if (Array.isArray(patrons) && patrons.length > 0) {
+      const seen = new Set<string>();
+      let sum = 0;
+      let allInt = true;
+      for (const entry of patrons) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          allInt = false;
+          continue;
+        }
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.patron_id === "string") {
+          if (seen.has(rec.patron_id)) {
+            out.push(err(path, "patron_funding.duplicate-patron", `patron_funding.patrons: duplicate patron_id ${rec.patron_id}`));
+          }
+          seen.add(rec.patron_id);
+        }
+        if (typeof rec.share_bps === "number" && Number.isInteger(rec.share_bps)) sum += rec.share_bps;
+        else allInt = false;
+      }
+      if (allInt && sum !== 10000) {
+        out.push(err(path, "patron_funding.shares-sum", `patron_funding.patrons: share_bps must sum to 10000 (got ${sum})`));
+      }
+    }
+  }
   return out;
 }
 
@@ -682,8 +751,8 @@ export interface WitnessManifest {
 const WITNESS_ALLOWED_KEYS = new Set(["schema", "kind", "entry", "pins", "expected_exit", "timeout_sec"]);
 
 function isSafeWitnessEntry(entry: string): boolean {
-  if (!entry || entry.length > 256 || /[\r\n\0]/.test(entry)) return false;
-  if (entry.startsWith("/") || entry.includes("\\") || entry.includes("//") || entry.includes("<<<")) return false;
+  // Match the runner's WITNESS_ENTRY_RE on every path component.
+  if (!entry || entry.length > 256 || /[^A-Za-z0-9._/-]/.test(entry)) return false;
   const parts = entry.split("/");
   return parts.every((s) => s !== "" && s !== "." && s !== "..");
 }
@@ -699,6 +768,9 @@ export function validateWitnessManifest(
   opts: { evidenceFiles?: readonly string[]; validPins?: ReadonlySet<string> } = {},
 ): { manifest?: WitnessManifest; issues: Issue[] } {
   const issues: Issue[] = [];
+  if (new TextEncoder().encode(rawText).length > 65536) {
+    return { issues: [err(filePath, "witness.json", "witness manifest exceeds 65536 bytes")] };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);

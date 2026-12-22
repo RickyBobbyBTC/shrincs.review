@@ -4,7 +4,7 @@ import { AnonymousTokenSource, StaticTokenSource } from "../lib/broker-client.ts
 import type { TokenSource } from "../lib/ports.ts";
 import { fakeFetch, jsonResponse, type FakeRoute } from "../lib/fakes.ts";
 import { httpAttempt, runHttpClient } from "../lib/http-attempt.ts";
-import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, effectivePrAuthor, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink } from "../lib/github.ts";
+import { API_VERSION, BudgetExhaustedError, DEFAULT_DOWNLOAD_TIMEOUT_MS, DEFAULT_MAX_WAIT_MS, DEFAULT_TIMEOUT_MS, effectivePrAuthor, endpointShape, assertOrgRepo, assertOrgWrite, GitHubClient, GitHubError, RateLimitedError, USER_AGENT, hookDeliveryId, isJsonBody, parseHookDeliveries, parseLink, parsePrBrokerBotUserIds } from "../lib/github.ts";
 
 const API = "https://api.github.test";
 const REPO = "shrincsnet/shrincs.review";
@@ -222,7 +222,7 @@ describe("GitHubClient", () => {
   it("rejects a 403 secondary-rate-limit 60 s wait under default maxWaitMs (8 s) and waits when maxWaitMs allows it", async () => {
     expect(DEFAULT_MAX_WAIT_MS).toBe(8_000);
     expect(DEFAULT_TIMEOUT_MS).toBe(15_000);
-    expect(DEFAULT_DOWNLOAD_TIMEOUT_MS).toBe(30_000);
+    expect(DEFAULT_DOWNLOAD_TIMEOUT_MS).toBe(120_000);
     const fast = client([() => jsonResponse({ message: "You have exceeded a secondary rate limit." }, 403)]);
     await expect(fast.gh.getPr(4)).rejects.toMatchObject({ name: "RateLimitedError", waitMs: 60_000 });
     expect(fast.sleeps).toEqual([]);
@@ -294,7 +294,7 @@ describe("GitHubClient", () => {
 
   it("returns raw YAML/JSON file bodies served as application/vnd.github.raw+json unparsed (real GitHub type)", async () => {
     const RAW = "application/vnd.github.raw+json; charset=utf-8"; // observed 2026-12-10, GET contents ?ref=main
-    const yaml = "# Paths each kind may touch\nplatform:\n  - \"api/**\"\n";
+    const yaml = "# Paths each kind may touch\nplatform:\n  - \"rust-api/**\"\n";
     const json = '{"roots":[]}\n';
     const { gh } = client([(r) => {
       const p = r.url.pathname;
@@ -549,37 +549,71 @@ describe("no writes outside the shrincsnet organisation (protocol F4, ADR 0018)"
     expect(f.requests).toHaveLength(0);
     expect(() => assertOrgWrite("GET", "/repos/bitcoin/bips/pulls/2407")).not.toThrow(); // reading is fine
     expect(() => assertOrgWrite("POST", "/repos/shrincsnet/shrincs.review/check-runs")).not.toThrow();
+    expect(() => assertOrgWrite("PUT", "/orgs/shrincsnet/blocks/burner-user")).not.toThrow();
+    expect(() => assertOrgWrite("PUT", "/orgs/otherorg/blocks/burner-user")).toThrow(/protocol F4/);
     expect(() => assertOrgWrite("POST", "/graphql")).not.toThrow();
     expect(() => assertOrgWrite("POST", "/app/installations/1/access_tokens")).not.toThrow();
   });
 });
 
-describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
-  const bot = { id: 999999, login: "shrincs-review-bot[bot]", type: "Bot" };
-  const botByLoginOnly = { id: 999999, login: "shrincs-review-bot[bot]" };
-  const botByTypeOnly = { id: 999999, login: "custom-app", type: "Bot" };
+describe("effectivePrAuthor (SEC-31: allowlisted PR-broker bot fork PR attribution)", () => {
+  const BROKER_BOT_ID = 999999;
+  const TRUSTED_BOTS = new Set([BROKER_BOT_ID]);
+  const bot = { id: BROKER_BOT_ID, login: "shrincs-review-bot[bot]", type: "Bot" };
+  const thirdPartyBot = { id: 777777, login: "evil-third-party[bot]", type: "Bot" };
 
-  it("attributes bot-opened fork PRs to head.repo.owner", () => {
+  it("attributes fork PRs opened by an allowlisted PR-broker bot user ID to head.repo.owner", () => {
     expect(effectivePrAuthor({
       targetRepo: REPO,
       user: bot,
       headRepoFullName: "alice/shrincs.review",
       headRepoOwner: { id: 42, login: "alice" },
+      prBrokerBotUserIds: TRUSTED_BOTS,
     })).toEqual({ author_id: 42, author_login: "alice" });
 
     expect(effectivePrAuthor({
       targetRepo: REPO,
-      user: botByLoginOnly,
+      user: { id: BROKER_BOT_ID, login: "shrincs-review-bot[bot]" },
       headRepoFullName: "Alice/Shrincs.Review",
       headRepoOwner: { id: 42, login: "Alice" },
+      prBrokerBotUserIds: [BROKER_BOT_ID],
     })).toEqual({ author_id: 42, author_login: "Alice" });
+  });
 
-    expect(effectivePrAuthor({
-      targetRepo: REPO,
-      user: botByTypeOnly,
-      headRepoFullName: "bob/fork",
-      headRepoOwner: { id: 77, login: "bob" },
-    })).toEqual({ author_id: 77, author_login: "bob" });
+  it("fails closed to pr.user when the allowlist is unset/empty or the bot ID is not allowlisted (SEC-31)", () => {
+    const prev = process.env.PR_BROKER_BOT_USER_IDS;
+    delete process.env.PR_BROKER_BOT_USER_IDS;
+    try {
+      // Unset allowlist -> fail closed even for a [bot] user on a fork.
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: bot,
+        headRepoFullName: "alice/shrincs.review",
+        headRepoOwner: { id: 42, login: "alice" },
+      })).toEqual({ author_id: BROKER_BOT_ID, author_login: "shrincs-review-bot[bot]" });
+
+      // Arbitrary third-party GitHub App installed on a maintainer's fork must NEVER inherit fork-owner privileges.
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: thirdPartyBot,
+        headRepoFullName: "maintainer/shrincs.review",
+        headRepoOwner: { id: 1, login: "maintainer" },
+        prBrokerBotUserIds: TRUSTED_BOTS,
+      })).toEqual({ author_id: 777777, author_login: "evil-third-party[bot]" });
+
+      // Env fallback parses comma-separated numeric IDs and ignores invalid entries.
+      process.env.PR_BROKER_BOT_USER_IDS = ` ${BROKER_BOT_ID} , not-a-number , 0 , -5 `;
+      expect(parsePrBrokerBotUserIds(process.env.PR_BROKER_BOT_USER_IDS)).toEqual(new Set([BROKER_BOT_ID]));
+      expect(effectivePrAuthor({
+        targetRepo: REPO,
+        user: bot,
+        headRepoFullName: "alice/shrincs.review",
+        headRepoOwner: { id: 42, login: "alice" },
+      })).toEqual({ author_id: 42, author_login: "alice" });
+    } finally {
+      if (prev === undefined) delete process.env.PR_BROKER_BOT_USER_IDS;
+      else process.env.PR_BROKER_BOT_USER_IDS = prev;
+    }
   });
 
   it("keeps the bot's own identity on same-repository bot PRs (e.g. orchestrator)", () => {
@@ -589,6 +623,7 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
       user: orchestrator,
       headRepoFullName: "ShrincsNet/shrincs.review",
       headRepoOwner: { id: 1, login: "shrincsnet" },
+      prBrokerBotUserIds: new Set([BROKER_BOT_ID, 888888]),
     })).toEqual({ author_id: 888888, author_login: "shrincs-review-orchestrator[bot]" });
   });
 
@@ -598,6 +633,7 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
       user: { id: 55, login: "collaborator", type: "User" },
       headRepoFullName: "alice/shrincs.review",
       headRepoOwner: { id: 42, login: "alice" },
+      prBrokerBotUserIds: TRUSTED_BOTS,
     })).toEqual({ author_id: 55, author_login: "collaborator" });
 
     for (const badOwner of [undefined, null, { id: 0, login: "alice" }, { id: -5, login: "alice" }, { id: 42, login: "" }]) {
@@ -606,7 +642,35 @@ describe("effectivePrAuthor (bot-opened fork PR attribution)", () => {
         user: bot,
         headRepoFullName: "alice/shrincs.review",
         headRepoOwner: badOwner,
-      })).toEqual({ author_id: 999999, author_login: "shrincs-review-bot[bot]" });
+        prBrokerBotUserIds: TRUSTED_BOTS,
+      })).toEqual({ author_id: BROKER_BOT_ID, author_login: "shrincs-review-bot[bot]" });
     }
+  });
+});
+
+describe("spam-guard moderation helpers", () => {
+  it("supports REST/GraphQL comment & discussion moderation and graceful org-block fallback", async () => {
+    const { gh, f } = client([
+      (r) => (r.method === "DELETE" && r.url.pathname.endsWith("/issues/comments/101") ? new Response(null, { status: 204 }) : undefined),
+      (r) => (r.method === "DELETE" && r.url.pathname.endsWith("/pulls/comments/202") ? new Response(null, { status: 404 }) : undefined),
+      (r) => (r.method === "PATCH" && r.url.pathname.endsWith("/issues/7") ? jsonResponse({}) : undefined),
+      (r) => (r.method === "PUT" && r.url.pathname.endsWith("/issues/7/lock") ? new Response(null, { status: 204 }) : undefined),
+      (r) => (r.method === "POST" && r.url.pathname === "/graphql" ? jsonResponse({ data: {} }) : undefined),
+      (r) => (r.method === "PUT" && r.url.pathname === "/orgs/shrincsnet/blocks/burner-ok" ? new Response(null, { status: 204 }) : undefined),
+      (r) => (r.method === "PUT" && r.url.pathname === "/orgs/shrincsnet/blocks/burner-403" ? jsonResponse({ message: "Forbidden" }, 403) : undefined),
+    ]);
+
+    await gh.deleteIssueComment(101);
+    await gh.deletePullReviewComment(202);
+    await gh.updateIssue(7, { state: "closed", state_reason: "not_planned" });
+    await gh.lockIssue(7, "spam");
+    await gh.minimizeComment("DC_1", "SPAM");
+    await gh.deleteDiscussion("D_1");
+    await gh.updateDiscussion("D_2", { body: "removed" });
+    await gh.closeDiscussion("D_2", "OUTDATED");
+    expect(await gh.blockOrgUser("burner-ok")).toBe("blocked");
+    expect(await gh.blockOrgUser("burner-403")).toBe("unavailable");
+    expect(await gh.blockOrgUser("../invalid")).toBe("unavailable");
+    expect(f.requests.some((r) => r.url.pathname.includes("invalid"))).toBe(false);
   });
 });

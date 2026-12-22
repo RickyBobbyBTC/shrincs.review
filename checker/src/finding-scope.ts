@@ -1,21 +1,44 @@
 // Mission-scope gate for incoming finding PRs (`presubmit`, `shrincs-gate`, and MCP `validate_draft`).
 // Enforces concrete `pins:` (`finding.pin-required`), unconditionally rejects `bitcoin-qt` / desktop Qt GUI findings
-// and unmodified upstream Bitcoin Core RPC / generic non-SHRINCS `net-node` code (with no prose keyword bypass),
-// rejects findings on excluded inventory-only / related-work-only pins and unsolicited informational findings on external software,
-// while leaving `validate` on merged historical `main` records untouched.
+// (and Qt null-result graveyard records) and unmodified upstream Bitcoin Core RPC / generic non-SHRINCS `net-node` code
+// (with no prose keyword bypass), rejects findings on excluded inventory-only / related-work-only pins and unsolicited
+// informational findings on external software, while leaving `validate` on merged historical `main` records untouched.
 import { parseFrontMatter } from "./frontmatter.ts";
 import { err, type Issue } from "./issues.ts";
 import { classifyRecordMission } from "./knowledge-web.ts";
 import type { PointsPolicy } from "./model.ts";
-import { DEFAULT_EXCLUDED_PIN_KEYS, type Policy } from "./policy.ts";
+import { DEFAULT_EXCLUDED_PIN_KEYS, DEFAULT_STRATA_POLICY, type Policy } from "./policy.ts";
 import type { BranchInfo, PrFile } from "./pr.ts";
 
 const FINDING_MD_RE = /^findings\/FND-[^/]+\/finding\.md$/;
+const GRAVEYARD_MD_RE = /^graveyard\/GRV-[^/]+\.md$/;
 const PIN_ID_PREFIX_RE = /^PIN-(?:R\d+|EXT)-/;
 const NET_NODE_REF_RE = /^(?:IMP-net-node|PIN-[A-Za-z0-9_-]+-net-node|COD-net-node-.+)$/;
 const NET_NODE_PIN_ID_RE = /^PIN-[A-Za-z0-9_-]+-net-node$/i;
-const NET_WALLET_TARGET_RE = /^(?:IMP-net-wallet|COD-net-wallet-.+)$/;
+const DEFAULT_CORE_LIBRARY_PIN_KEYS = ["net-wallet", "net-miniscript"];
 const LINE_PIN_RE = /^\d+(?:-\d+)?$/;
+const GRV_TARGET_ID_RE = /^GRV-[0-9]+$/;
+const META_GRV_LINK_TYPES = new Set(["refutes", "supersedes"]);
+const META_GRV_CLAIM_RE =
+  /^(?:(?:in|for|on|at)\s+(?:[^,\n\r\u2028\u2029]+,\s+)?)?(?:(?:the\s+)?(?:merged|archived|prior|earlier)\s+)?(?:(?:(?:graveyard|null-result|audit|review)\s+)?(?:record|note)\s+)?(?:graveyard\/)?grv-[0-9]+(?:\.md)?\b|^(?:the\s+)?(?:merged|archived|prior|earlier)\s+(?:graveyard|null-result)\s+(?:record|note)\b/i;
+const META_GRV_TITLE_RE =
+  /^(?:(?:a|the)\s+)?(?:(?:merged|archived|prior|earlier)\s+)?(?:null-result|graveyard)(?:\s+(?:record|note|audit|follow-up|pin))?\b|^(?:merged|archived|prior|earlier)\s+[^\n\r\u2028\u2029:]*\b(?:audit|review|note|record)\b|^record\s+(?:says|states|gives|claims|bounds|calls|lists|cites|counts|undercounts|overcounts|omits|reports|misstates|assigns|treats)\b|^grv-[0-9]+\b/i;
+const META_GRV_SEV_ARG_RE =
+  /\b(?:defect|discrepancy|error|errors|inaccuracy|contradiction|miscount|mispins?|omission)\s+in\s+(?:a\s+|an\s+|the\s+)?(?:merged|archived|prior|earlier)\s+(?:(?:null-result|graveyard|audit)\s+)?(?:record|note)\b|^purely\s+archival\b[^\n\r\u2028\u2029]*\b(?:record|discrepancy)\b/i;
+const GRV_OR_MIS_ID_RE = /\b(?:grv|mis)-[0-9]{4,}\b/i;
+const NO_UPSTREAM_DEFECT_RE =
+  /\b(?:no[\s]+(?:upstream[\s]+)?(?:upstream|c[\s]+code|c\+\+|rust|python|code|implementation|consensus|spec(?:ification)?|proof|rocq|lean|vst|library|security)[\s]+(?:defect|bug|vulnerability|flaw|error|issue|change)|does[\s]+not[\s]+claim[\s]+a[\s]+defect[\s]+in|implementation[\s]+is[\s]+(?:unchanged|correct|sound|unaffected)|upstream[\s]+(?:code|implementation|spec(?:ification)?)[\s]+(?:is[\s]+)?(?:unchanged|correct|sound|unaffected|holds)|clarity[\s]+defect[\s]+in[\s]+the[\s]+note|defect[\s]+is[\s]+(?:solely|strictly|only)[\s]+in[\s]+(?:the[\s]+)?(?:merged[\s]+|archived[\s]+)?(?:graveyard|null[- ]result|grv-[0-9]+|note|record))\b/i;
+const META_RECORD_SUBJECT_RE =
+  /\b(?:(?:merged|archived|prior|earlier)[\s]+(?:[a-z0-9_.+-]+[\s]+){0,4}(?:(?:graveyard|null[- ]result|review|audit|research|truncation|smoothness|candidate|comparison|conductor|certificate|boundary|wipe|trace|seed|curve|nonce|cheon)[\s]+)?(?:record|note|report|audit|write-up|review|entry|claim|census|answer)s?|(?:null[- ]result|graveyard)[\s]+(?:record|note|claim|answer|entry|write-up|audit|report)s?|(?:record|note)[\s]+(?:claims|states|says|misstates|undercounts|overcounts|omits|uses|puts|gives|bounds|treats|substitutes|labels|cites|prints|assumes|asserts|leaves|calls))\b/i;
+const MIS_RECEIPT_TEXT_RE =
+  /\b(?:mis-[0-9]{4,}|misalignment[\s]+(?:cross-check|verification|proposal|claim)s?)\b/i;
+const AMENDMENT_EXEMPT_RULES = new Set([
+  "finding.pin-required",
+  "finding.out-of-scope-rpc",
+  "finding.out-of-scope-excluded-pin",
+  "finding.unsolicited-aux-informational",
+  "finding.meta-graveyard-informational",
+]);
 
 /**
  * Strip `shrincsnet/<repo>` and `shrincs.review` references so repository boilerplate such as
@@ -27,11 +50,12 @@ export function stripOrgNames(s: string): string {
 
 /**
  * Terms and identifiers establishing a concrete nexus to the Bitcoin SHRINCS upgrade:
- * SHRINCS, libshrincs, P2MR, `0xc2`/`0xc4` leaves, P-521, Tripwire, BIP 360, CHECKSIGMUX, WOTS+C/TW, FORS,
- * FXMSS/BXMSS/UXMSS/XMSS, SLH-DSA/SPHINCS, `H_grind`, `SCRIPT_VERIFY_P2MR`, witness v2, or PQC.
+ * SHRINCS, libshrincs, P2MR, `0xc2`/`0xc4` leaves, P-521, Decaf448/Curve448/Goldilocks, Tripwire, BIP 360,
+ * CHECKSIGMUX, WOTS+C/TW, FORS, FXMSS/BXMSS/UXMSS/XMSS, SLH-DSA/SPHINCS, `H_grind`, `SCRIPT_VERIFY_P2MR`,
+ * witness v2, or PQC.
  */
 export const HAS_SHRINCS_UPGRADE_NEXUS_RE =
-  /(?:libshrincs|shrincs(?!net)|p2mr|tripwire|checksigmux|secp521r1|p521|signetblocktime)|(?:^|[^A-Za-z0-9])(?:0xc2|0xc4|p-?521|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|[-_]tw)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^A-Za-z0-9])/i;
+  /(?:libshrincs|shrincs(?!net)|p2mr|tripwire|checksigmux|secp521r1|p521|decaf448|schnorr448|curve448|ed448|goldilocks|golditree|signetblocktime)|(?:^|[^A-Za-z0-9])(?:0xc2|0xc4|p-?521|rfc[-_ ]?9496|sp[-_ ]?800[-_ ]?186|fips[-_ ]?186[-_ ]?5|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|[-_]tw)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^A-Za-z0-9])/i;
 
 /** Pinned `shrincsnet/bitcoin-dev` paths dedicated purely to the SHRINCS / P2MR / P-521 upgrade. */
 export const PINNED_SHRINCS_UPGRADE_PATH_RE =
@@ -106,6 +130,51 @@ function extractLinks(raw: unknown): LinkEntry[] {
   return out;
 }
 
+function resolveCoreLibraryPinKeys(policy?: Policy): Set<string> {
+  const configured = policy?.strata?.core_library_pin_keys;
+  if (Array.isArray(configured)) {
+    return new Set(configured.filter((k): k is string => typeof k === "string" && k.length > 0));
+  }
+  const fallback = DEFAULT_STRATA_POLICY.core_library_pin_keys ?? DEFAULT_CORE_LIBRARY_PIN_KEYS;
+  return new Set(fallback);
+}
+
+/** Core-library targets (`IMP-<key>` / `COD-<key>-*`) from `policy/strata.yaml` `core_library_pin_keys`. */
+function isCoreLibraryTarget(target: string, keys: ReadonlySet<string>): boolean {
+  if (target.startsWith("IMP-")) return keys.has(target.slice(4));
+  if (target.startsWith("COD-")) {
+    const rest = target.slice(4);
+    for (const key of keys) {
+      if (rest.startsWith(`${key}-`) && rest.length > key.length + 1) return true;
+    }
+  }
+  return false;
+}
+
+function checkQtScope(
+  filePath: string,
+  title: string,
+  summary: string,
+  claim: string,
+  pins: PinEntry[],
+): Issue[] {
+  const hasQtPinPath = pins.some((p) => {
+    const norm = normalizePinPath(p.path);
+    return norm.length > 0 && QT_GUI_PIN_PATH_RE.test(norm);
+  });
+  const hasQtText = [title, summary, claim, ...pins.map((p) => p.symbol ?? "")].some(
+    (s) => s.length > 0 && QT_GUI_TEXT_RE.test(s),
+  );
+  if (!hasQtPinPath && !hasQtText) return [];
+  return [
+    err(
+      filePath,
+      "finding.out-of-scope-qt",
+      "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
+    ),
+  ];
+}
+
 function resolveExcludedPinKeys(policy?: Policy): Set<string> {
   const fromStrata = policy?.strata?.inventory_only_pin_keys;
   const dispatchReplenish = (policy?.dispatch as { replenish?: { excluded_pin_keys?: unknown } } | undefined)?.replenish;
@@ -159,13 +228,161 @@ function excludedKeyFromTarget(target: string, excludedPins: ReadonlySet<string>
   return null;
 }
 
-/** Check one parsed `finding.md` front-matter object against the mission-scope rules. */
+function isMetaGraveyardFinding(
+  targets: readonly string[],
+  links: readonly LinkEntry[],
+  title: string,
+  claim: string,
+  severityArgument: string,
+): boolean {
+  if (targets.some((t) => GRV_TARGET_ID_RE.test(t))) return true;
+  if (
+    links.some(
+      (l) =>
+        l.type !== undefined &&
+        META_GRV_LINK_TYPES.has(l.type) &&
+        l.target !== undefined &&
+        GRV_TARGET_ID_RE.test(l.target),
+    )
+  ) {
+    return true;
+  }
+  const trimmedClaim = claim.trim();
+  if (trimmedClaim.length > 0 && META_GRV_CLAIM_RE.test(trimmedClaim)) return true;
+  const trimmedTitle = title.trim();
+  if (trimmedTitle.length > 0 && META_GRV_TITLE_RE.test(trimmedTitle)) return true;
+  const trimmedSevArg = severityArgument.trim();
+  if (trimmedSevArg.length > 0 && META_GRV_SEV_ARG_RE.test(trimmedSevArg)) return true;
+  return false;
+}
+
+/**
+ * Pure points-exclusion predicate (kept 100% identical in Rust `finding_scope::is_points_excluded_meta_graveyard_finding`):
+ * whether an accepted finding critiques prose/line-counts/bounds inside a merged `GRV-*`/`MIS-*` record rather than
+ * a defect in pinned upstream code, proofs, test vectors, or specifications (`points-12`, #102289, #68744).
+ * Never matches `vector-gap`, `impl-bug`, or `sec` findings unless `targets` consists exclusively of `GRV-*`/`MIS-*` IDs.
+ */
+export function isPointsExcludedMetaGraveyardFinding(
+  data: Record<string, unknown>,
+  effectiveSeverity: string,
+): boolean {
+  const targets = Array.isArray(data.targets)
+    ? data.targets.filter((t): t is string => typeof t === "string")
+    : [];
+  const targetsGrv = targets.some((t) => t.startsWith("GRV-") || t.startsWith("MIS-"));
+  const onlyTargetsGrv =
+    targets.length > 0 && targets.every((t) => t.startsWith("GRV-") || t.startsWith("MIS-"));
+  if (onlyTargetsGrv) return true;
+
+  const findingType = typeof data.finding_type === "string" ? data.finding_type : "";
+  if (
+    findingType !== "discrepancy" &&
+    findingType !== "docs" &&
+    findingType !== "math" &&
+    findingType !== "ambiguity"
+  ) {
+    return false;
+  }
+
+  const hasMisOrigin = Boolean(
+    data.misalignment_origin &&
+      typeof data.misalignment_origin === "object" &&
+      !Array.isArray(data.misalignment_origin),
+  );
+  const parsedLinks = extractLinks(data.links);
+  const linksGrvOrMis =
+    hasMisOrigin ||
+    parsedLinks.some(
+      (l) =>
+        typeof l.target === "string" &&
+        (l.target.startsWith("GRV-") || l.target.startsWith("MIS-")),
+    );
+  const refutesOrSupersedesMis = parsedLinks.some(
+    (l) =>
+      (l.type === "refutes" || l.type === "supersedes") &&
+      typeof l.target === "string" &&
+      l.target.startsWith("MIS-"),
+  );
+  const title = typeof data.title === "string" ? data.title : "";
+  const summary = typeof data.summary === "string" ? data.summary : "";
+  const claim = typeof data.claim === "string" ? data.claim : "";
+  const sevArg = typeof data.severity_argument === "string" ? data.severity_argument : "";
+  const titleAndSummary = `${title}\n${summary}`;
+  const fullClaimText = `${titleAndSummary}\n${claim}\n${sevArg}`;
+
+  if (
+    (targetsGrv || linksGrvOrMis || GRV_OR_MIS_ID_RE.test(fullClaimText)) &&
+    NO_UPSTREAM_DEFECT_RE.test(fullClaimText)
+  ) {
+    return true;
+  }
+  if (effectiveSeverity === "informational") {
+    if (
+      targetsGrv ||
+      refutesOrSupersedesMis ||
+      isMetaGraveyardFinding(targets, parsedLinks, title, claim, sevArg) ||
+      GRV_OR_MIS_ID_RE.test(title)
+    ) {
+      return true;
+    }
+    if (linksGrvOrMis && META_RECORD_SUBJECT_RE.test(titleAndSummary)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure points-exclusion predicate (kept 100% identical in Rust `finding_scope::is_misalignment_receipt_graveyard`):
+ * whether a graveyard record is a `#misalignment` verification receipt or `refuted-finding` record rather than
+ * primary frontier null-result research (`points-12`, #68744).
+ */
+export function isMisalignmentReceiptGraveyard(data: Record<string, unknown>): boolean {
+  if (data.kind === "refuted-finding") return true;
+  if (typeof data.verdict === "string" && data.verdict.trim().length > 0) return true;
+  const subject = typeof data.subject === "string" ? data.subject : "";
+  if (subject.startsWith("MIS-") || subject.startsWith("GRV-")) return true;
+  const task = typeof data.task === "string" ? data.task : "";
+  if (task.startsWith("TASK-") && subject.startsWith("TASK-") && task !== subject) return true;
+  if (
+    extractLinks(data.links).some(
+      (l) => typeof l.target === "string" && l.target.startsWith("MIS-"),
+    )
+  ) {
+    return true;
+  }
+  const title = typeof data.title === "string" ? data.title : "";
+  const summary = typeof data.summary === "string" ? data.summary : "";
+  const whatWasTried = typeof data.what_was_tried === "string" ? data.what_was_tried : "";
+  const whereItBroke = typeof data.where_it_broke === "string" ? data.where_it_broke : "";
+  return MIS_RECEIPT_TEXT_RE.test(`${title}\n${summary}\n${whatWasTried}\n${whereItBroke}`);
+}
+
+/**
+ * Check one parsed record front matter against the mission-scope rules.
+ * Findings get Rules 0/A/B1/B2/C/U1/M1; graveyard records get only Rule A (Qt/GUI out of scope), preserving the
+ * finding-only distinctions for pins, RPC paths, net-node scope, excluded pins, unsolicited informationals, and
+ * meta-graveyard informational critiques.
+ *
+ * Issue limits (#50963): core-library targets come from `policy/strata.yaml` `core_library_pin_keys` and are exempt
+ * from Rule B2 unless the finding explicitly targets `net-node`, which still enforces B2. The points classifier's
+ * treatment of `src/script/interpreter` as a core SHRINCS path is NOT a gate exemption: an interpreter pin still
+ * needs a SHRINCS upgrade nexus here. AGENTS.md section 1.9 is context, not protocol, and `policy/points.yaml`
+ * tiers describe scoring, not a blanket ban on all null results. No #51444 decision is encoded in this helper.
+ */
 export function checkFindingRecordScope(
   filePath: string,
   data: Record<string, unknown>,
-  opts: { branch?: BranchInfo; body?: string; policy?: Policy; amendment?: boolean } = {},
+  opts: { branch?: BranchInfo; body?: string; policy?: Policy; amendment?: boolean; taskSubject?: string } = {},
 ): Issue[] {
   if (opts.branch?.kind === "maintainer") return [];
+  if (GRAVEYARD_MD_RE.test(filePath)) {
+    return checkQtScope(
+      filePath,
+      typeof data.title === "string" ? data.title : "",
+      typeof data.summary === "string" ? data.summary : "",
+      typeof data.claim === "string" ? data.claim : "",
+      extractPins(data.pins),
+    );
+  }
   const targets = Array.isArray(data.targets) ? data.targets.filter((t): t is string => typeof t === "string") : [];
   const pins = extractPins(data.pins);
   const links = extractLinks(data.links);
@@ -193,22 +410,7 @@ export function checkFindingRecordScope(
   }
 
   // Rule A: Hard reject `bitcoin-qt` / desktop Qt GUI findings (`src/qt/**`, `src/gui/**`, `*.ui`, or Qt/GUI symbols).
-  const hasQtPinPath = pins.some((p) => {
-    const norm = normalizePinPath(p.path);
-    return norm.length > 0 && QT_GUI_PIN_PATH_RE.test(norm);
-  });
-  const hasQtText = [title, summary, claim, ...pins.map((p) => p.symbol ?? "")].some(
-    (s) => s.length > 0 && QT_GUI_TEXT_RE.test(s),
-  );
-  if (hasQtPinPath || hasQtText) {
-    issues.push(
-      err(
-        filePath,
-        "finding.out-of-scope-qt",
-        "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
-      ),
-    );
-  }
+  issues.push(...checkQtScope(filePath, title, summary, claim, pins));
 
   // Rule B1: Hard reject non-SHRINCS `src/rpc/**` paths and unpinned references to the 3 SHRINCS-touched RPC files.
   const linePinnedAllowedRpcPaths = new Set<string>();
@@ -246,16 +448,20 @@ export function checkFindingRecordScope(
       if (rpcViolation) break;
     }
   }
-  if (rpcViolation && !opts.amendment) {
-    issues.push(err(filePath, "finding.out-of-scope-rpc", rpcViolation));
+  const rpcEmitted = Boolean(rpcViolation) && !opts.amendment;
+  if (rpcEmitted) {
+    issues.push(err(filePath, "finding.out-of-scope-rpc", rpcViolation!));
   }
 
   // Rule B2: Require verified SHRINCS/P2MR upgrade/modified paths on `net-node` (`bitcoin-dev`) with NO prose keyword bypass.
   const allRefs = [...targets, ...links.map((l) => l.target ?? ""), ...pins.map((p) => p.pin ?? "")];
   const referencesNetNode = allRefs.some((r) => NET_NODE_REF_RE.test(r));
   const targetsNetNode = targets.some((t) => NET_NODE_REF_RE.test(t));
-  const targetsNetWallet = targets.some((t) => NET_WALLET_TARGET_RE.test(t));
-  if (referencesNetNode && (targetsNetNode || !targetsNetWallet)) {
+  const pinsOnlyNetNode =
+    concretePins.length > 0 && concretePins.every((p) => typeof p.pin === "string" && p.pin.length > 0 && NET_NODE_PIN_ID_RE.test(p.pin));
+  const coreLibraryKeys = resolveCoreLibraryPinKeys(opts.policy);
+  const targetsCoreLibrary = targets.some((t) => isCoreLibraryTarget(t, coreLibraryKeys));
+  if (referencesNetNode && (targetsNetNode || pinsOnlyNetNode || !targetsCoreLibrary)) {
     const netNodePins = concretePins.filter((p) => !p.pin || NET_NODE_PIN_ID_RE.test(p.pin));
     const hasDedicatedUpgradePin = netNodePins.some((p) => PINNED_SHRINCS_UPGRADE_PATH_RE.test(normalizePinPath(p.path)));
     const hasModifiedCorePin = netNodePins.some((p) => {
@@ -277,7 +483,7 @@ export function checkFindingRecordScope(
     // (When pins are empty on a genuine SHRINCS claim, `finding.pin-required` already blocks it cleanly;
     // when an RPC violation already explains the only pinned RPC path, avoid duplicating generic-node if nexus holds.)
     const onlyRpcPins = netNodePins.length > 0 && netNodePins.every((p) => ANY_RPC_PIN_PATH_RE.test(normalizePinPath(p.path)));
-    if (!passesNetNodeScope && !(rpcViolation && onlyRpcPins && hasUpgradeNexus) && (concretePins.length > 0 || !hasUpgradeNexus)) {
+    if (!passesNetNodeScope && !(rpcEmitted && onlyRpcPins && hasUpgradeNexus) && (concretePins.length > 0 || !hasUpgradeNexus)) {
       issues.push(
         err(
           filePath,
@@ -356,10 +562,30 @@ export function checkFindingRecordScope(
     }
   }
 
+  // Rule M1 (#102289, #117424): Reject standalone informational findings whose subject is disputing merged `GRV-*`
+  // graveyard / null-result prose on non-`#misalignment` tasks (bypassing `null_result_daily_cap`, whip-sawing reviewers,
+  // and retiring real research tasks unanswered). Genuine `low+` upstream defects citing a `GRV-*`, prior-art `cites`
+  // links on informational code/spec findings, `#misalignment` verification tasks, and amendments to pre-existing merged
+  // records stay allowed.
+  const isMisalignmentSubject = typeof opts.taskSubject === "string" && opts.taskSubject.endsWith("#misalignment");
+  if (!opts.amendment && !isMisalignmentSubject) {
+    const claimedSeverity = typeof data.claimed_severity === "string" ? data.claimed_severity : "";
+    const severityArgument = typeof data.severity_argument === "string" ? data.severity_argument : "";
+    if (claimedSeverity === "informational" && isMetaGraveyardFinding(targets, links, title, claim, severityArgument)) {
+      issues.push(
+        err(
+          filePath,
+          "finding.meta-graveyard-informational",
+          "informational findings disputing merged GRV-* graveyard/null-result prose are out of scope on non-misalignment tasks (#102289); report real upstream code/spec defects as low+ findings, or supersede/cite graveyard records via a linked graveyard/GRV-* record (supersedes/cites) or platform errata issue",
+        ),
+      );
+    }
+  }
+
   return issues;
 }
 
-/** Whether a parsed `finding.md` front-matter object violates the Qt/GUI, `net-node`, excluded-pin, or unsolicited mission-scope rules. */
+/** Whether a parsed finding front matter violates the Qt/GUI, `net-node`, excluded-pin, or unsolicited mission-scope rules. */
 export function isQtOrGenericNodeOutOfScope(
   data: Record<string, unknown>,
   opts: { branch?: BranchInfo; policy?: Policy } = {},
@@ -368,21 +594,26 @@ export function isQtOrGenericNodeOutOfScope(
 }
 
 /**
- * PR-level mission-scope check for added or modified `findings/FND-<id>/finding.md` files.
- * Rules 0 (pins required), B1 (RPC paths), C (excluded pins) and U1 (unsolicited informational) apply to new files only: a `modified` finding is already on the base branch.
- * Maintainer PRs (`m/<slug>`) bypass this check; malformed front matter is left to schema validation.
+ * PR-level mission-scope check for added or modified `findings/FND-<id>/finding.md` files and the Qt/GUI rule on
+ * `graveyard/GRV-<id>.md` records.
+ * Rules 0 (pins required), B1 (RPC paths), C (excluded pins) and U1 (unsolicited informational) apply to new files.
+ * A `modified` finding with base text available is checked against both base and head so only violations already
+ * present in base remain exempt; newly introduced violations are reported.
+ * Maintainer PRs (`m/<slug>`) are exempt; malformed front matter is left to schema validation.
  */
 export function checkFindingMissionScope(
   contents: Record<string, string>,
   files: PrFile[],
   policy: Policy,
-  opts: { branch?: BranchInfo } = {},
+  opts: { branch?: BranchInfo; baseContents?: Record<string, string>; taskSubject?: string } = {},
 ): Issue[] {
   if (opts.branch?.kind === "maintainer") return [];
   const out: Issue[] = [];
   const seen = new Set<string>();
   for (const f of files) {
-    if (f.status === "removed" || !FINDING_MD_RE.test(f.path) || seen.has(f.path)) continue;
+    const isFinding = FINDING_MD_RE.test(f.path);
+    const isGraveyard = GRAVEYARD_MD_RE.test(f.path);
+    if (f.status === "removed" || (!isFinding && !isGraveyard) || seen.has(f.path)) continue;
     seen.add(f.path);
     const text = contents[f.path];
     if (text === undefined) continue;
@@ -392,9 +623,36 @@ export function checkFindingMissionScope(
     } catch {
       continue;
     }
-    out.push(...checkFindingRecordScope(f.path, parsed.data, {
-      branch: opts.branch, body: parsed.body, policy, amendment: f.status === "modified",
-    }));
+    const baseText = f.status === "modified" ? opts.baseContents?.[f.path] : undefined;
+    if (baseText !== undefined) {
+      let baseData: Record<string, unknown> | undefined;
+      let baseBody: string | undefined;
+      try {
+        const baseParsed = parseFrontMatter(baseText, f.path);
+        baseData = baseParsed.data;
+        baseBody = baseParsed.body;
+      } catch {
+        baseData = undefined;
+      }
+      const baseViolations = new Set<string>();
+      if (baseData !== undefined) {
+        const baseIssues = checkFindingRecordScope(f.path, baseData, {
+          branch: opts.branch, body: baseBody, policy, taskSubject: opts.taskSubject,
+        });
+        for (const issue of baseIssues) baseViolations.add(`${issue.rule}\u0000${issue.message}`);
+      }
+      const headIssues = checkFindingRecordScope(f.path, parsed.data, {
+        branch: opts.branch, body: parsed.body, policy, taskSubject: opts.taskSubject,
+      });
+      for (const issue of headIssues) {
+        if (AMENDMENT_EXEMPT_RULES.has(issue.rule) && baseViolations.has(`${issue.rule}\u0000${issue.message}`)) continue;
+        out.push(issue);
+      }
+    } else {
+      out.push(...checkFindingRecordScope(f.path, parsed.data, {
+        branch: opts.branch, body: parsed.body, policy, amendment: f.status === "modified", taskSubject: opts.taskSubject,
+      }));
+    }
   }
   return out;
 }

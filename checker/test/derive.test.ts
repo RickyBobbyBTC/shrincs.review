@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { defaultContext, deriveAll, deriveFinding, deriveGraveyard, deriveNodeStatus, nodeAcceptedAt } from "../src/derive.ts";
+import { defaultContext, deriveAll, deriveFinding, deriveGraveyard, deriveNodeStatus, nodeAcceptedAt, type DeriveContext } from "../src/derive.ts";
 import type { CommonFrontMatter, GraveyardFrontMatter, RecordFile, ReviewFrontMatter } from "../src/model.ts";
+import { findingPoints, type PointsPolicy } from "../src/points.ts";
 import { bundle, common, conRec, ctx, decisionRec, emptyRepo, findingData, policy, rec, reviewRec } from "./fixtures.ts";
 
 const F = "FND-000001";
@@ -183,6 +184,19 @@ describe("escalation and supermajority (steps 3–4)", () => {
     const rs = [reviewRec(F, 2, "valid"), reviewRec(F, 3, "invalid"), reviewRec(F, 4, "invalid"), reviewRec(F, 5, "invalid"), reviewRec(F, 6, "invalid"), reviewRec(F, 7, "valid")];
     expect(deriveFinding(bundle(findingData(F), rs), ctx({}, { escalationClosed: () => true })).state).toBe("refuted");
   });
+  it("step 4 duplicate supermajority on a high claim requires a qualifying T3 or badge vote", () => {
+    const high = findingData(F, { claimed_severity: "high" });
+    const rs = [
+      reviewRec(F, 2, "duplicate-of"),
+      reviewRec(F, 3, "duplicate-of"),
+      reviewRec(F, 4, "duplicate-of"),
+      reviewRec(F, 5, "duplicate-of", "high", { duplicate_of: "FND-000010" }),
+    ];
+    const closed = ctx({}, { escalationClosed: () => true });
+    expect(deriveFinding(bundle(high, rs), closed).state).toBe("maintainer-decision");
+    expect(deriveFinding(bundle(high, rs), ctx({ 4: { tier: "T3" } }, { escalationClosed: () => true })).state).toBe("duplicate");
+    expect(deriveFinding(bundle(high, rs), ctx({ 4: { badge: true } }, { escalationClosed: () => true })).state).toBe("duplicate");
+  });
   it("goes to maintainer-decision without supermajority, then a DEC- decides", () => {
     const rs = [...split, reviewRec(F, 5, "invalid"), reviewRec(F, 6, "valid")];
     const c = ctx({}, { escalationClosed: () => true });
@@ -317,6 +331,24 @@ describe("node status (REQ-1108) and graveyard (REQ-341, REQ-342)", () => {
     expect(all.nodes["CON-a"]).toBe("draft");
     expect(all.rule_version).toBe(policy.quorum.version);
   });
+  it("defaultContext exempts non-author second-account disclosures unless primary login is conflicted (#39518)", () => {
+    const repo = emptyRepo({
+      governance: {
+        maintainers: [],
+        badges: [],
+        exceptions: [],
+        conflicts: [
+          { id: 100, login: "bip-author", relationship: "Listed BIP author", source: "docs/02", date: "2026-12-10" },
+          { id: 200, login: "contrib-bot", relationship: "Second account of @contrib-human (not a SHRINCS author)", source: "#39518", date: "2026-12-20" },
+          { id: 300, login: "author-bot", relationship: "Second account of @bip-author", source: "test", date: "2026-12-20" },
+        ],
+      },
+    });
+    const dc = defaultContext(policy, repo, new Date("2026-12-20T00:00:00Z"));
+    expect(dc.people(100).conflicted).toBe(true);
+    expect(dc.people(200).conflicted).toBe(false);
+    expect(dc.people(300).conflicted).toBe(true);
+  });
   it("nodeAcceptedAt uses accepted_since instead of earlier provisional/advisory des.at (#38130)", () => {
     const tvs = rec("crosstest/vectors/TVS-000801.md", common("TVS-000801", "test-vector-set") as unknown as CommonFrontMatter);
     const provisionalConfirmedCtx = ctx({}, {
@@ -349,5 +381,67 @@ describe("node status (REQ-1108) and graveyard (REQ-341, REQ-342)", () => {
       }),
     });
     expect(nodeAcceptedAt(node, [], advisoryVerifiedCtx)).toBe("2026-12-05T14:00:00.000Z");
+  });
+});
+
+describe("needs-info designation falls back to the normal quorum rule after the policy window (issue #43896)", () => {
+  const G = "FND-000910";
+  const hours = policy.quorum.needs_info_fallback_hours ?? 24;
+  const des = (at: string) => ({
+    object: G, verdict: "needs-info" as const, severity: null, duplicate_of: null,
+    effect: "decides" as const, confirmed: false, at,
+  });
+  const validReviews = () => [
+    reviewRec(G, 2, "valid", "medium"),
+    reviewRec(G, 3, "valid", "medium"),
+    reviewRec(G, 4, "valid", "medium"),
+  ];
+  const twoStage = (at: string, extra: Partial<DeriveContext> = {}) =>
+    ctx({}, { requireFinalAutoReview: true, designation: () => des(at), ...extra });
+  const finding = findingData(G, { claimed_severity: "medium" });
+
+  it("stalls while the window has not elapsed, then accepts the unanimous quorum outcome", () => {
+    // des.at = 2026-12-10T00:00:00Z, ctx.now = 2026-12-10T00:00:00Z -> not elapsed
+    expect(deriveFinding(bundle(finding, validReviews()), twoStage("2026-12-10T00:00:00Z")).state).toBe("in-review");
+    const later = ctx({}, {
+      requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"),
+      now: new Date("2026-12-10T00:00:00Z"),
+    });
+    const b = bundle(finding, validReviews());
+    const out = deriveFinding(b, later);
+    expect(out.state).toBe("accepted");
+    expect(out.verified_severity).toBe("medium");
+    expect(out.designation?.verdict).toBe("needs-info");
+    expect(out.designation?.applied).toBe(false);
+    expect(out.explanation).toContain(`after ${hours} hours with unanimous counted reviews`);
+    // Once the fallback accepts it, the normal ledger pays the finder and matched valid reviewers.
+    const paid = findingPoints(b, out, policy.points as unknown as PointsPolicy, { ctx: later });
+    expect(paid.some((p) => p.event === "finding-accepted" && p.centipoints > 0)).toBe(true);
+    expect(paid.some((p) => p.event === "review-matched" && p.centipoints > 0)).toBe(true);
+  });
+
+  it("does not fall back without unanimous counted reviews or when the policy disables it", () => {
+    const split = [...validReviews().slice(0, 2), reviewRec(G, 4, "invalid", "medium")];
+    const c = ctx({}, { requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"), now: new Date("2026-12-10T00:00:00Z") });
+    expect(deriveFinding(bundle(finding, split), c).state).toBe("escalated-review");
+
+    const disabledContext: DeriveContext = {
+      ...ctx(),
+      policy: { ...policy, quorum: { ...policy.quorum, needs_info_fallback_hours: 0 } },
+      requireFinalAutoReview: true,
+      designation: () => des("2026-12-08T00:00:00Z"),
+      now: new Date("2026-12-10T00:00:00Z"),
+    };
+    expect(deriveFinding(bundle(finding, validReviews()), disabledContext).state).toBe("in-review");
+  });
+
+  it("falls back to unanimous refutations and duplicates too", () => {
+    const c = ctx({}, { requireFinalAutoReview: true, designation: () => des("2026-12-08T00:00:00Z"), now: new Date("2026-12-10T00:00:00Z") });
+    const refute = [reviewRec(G, 2, "invalid", "medium"), reviewRec(G, 3, "invalid", "medium")];
+    expect(deriveFinding(bundle(finding, refute), c).state).toBe("refuted");
+    const dup = [reviewRec(G, 2, "duplicate-of", "medium"), reviewRec(G, 3, "duplicate-of", "medium")];
+    const dupOut = deriveFinding(bundle(finding, dup), c);
+    expect(dupOut.state).toBe("duplicate");
+    expect(dupOut.duplicate_of).toBe("FND-000009");
   });
 });

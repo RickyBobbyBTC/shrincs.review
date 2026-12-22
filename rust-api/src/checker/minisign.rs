@@ -104,17 +104,88 @@ pub fn protocol_date(text: &str) -> Option<String> {
     DATE.find(&head).map(|m| head[m.group(1).unwrap()].to_owned())
 }
 
-/// Verify a protocol version's signature against the key valid for it: the keyring key the signature names, if the
-/// version's date lies inside that key's window. An unknown key, or a key outside its window, never verifies.
-/// Returns the key ID of the signature (`signedBy`), or the reason.
-pub fn minisign_verify_keyring(message: &[u8], signature_file: &str, keys: &[MinisignKey], version_date: Option<&str>) -> Result<String, &'static str> {
+/// The `Version: X.Y.Z` header of a protocol text, or None.
+pub fn protocol_version(text: &str) -> Option<String> {
+    static VERSION: LazyLock<std::sync::Arc<js::Regex>> = LazyLock::new(|| js::regex(r"^Version:\s*(\d+\.\d+\.\d+)\s*$", "m").unwrap());
+    let head = text.split('\n').take(12).collect::<Vec<_>>().join("\n");
+    VERSION.find(&head).map(|m| head[m.group(1).unwrap()].to_owned())
+}
+
+/// Verify message `Version:` header and `version:<v>` / `sha256:<hex>` tokens in a minisign trusted comment (SEC-14).
+/// When `expected_version` is provided, always require `protocol_version(message) == Some(expected_version)`.
+/// When `require_current` is true with `expected_version`, also require a matching `version:<v>` token in `trusted_comment`.
+fn verify_trusted_comment_binding(
+    message: &[u8],
+    trusted_comment: &str,
+    require_current: bool,
+    expected_version: Option<&str>,
+) -> Result<(), &'static str> {
+    let mut header_version: Option<Option<String>> = None;
+    let expected = expected_version.filter(|v| !v.is_empty());
+    if let Some(exp) = expected {
+        let actual = header_version.get_or_insert_with(|| protocol_version(&String::from_utf8_lossy(message))).as_deref();
+        if actual != Some(exp) {
+            return Err("protocol-version-mismatch");
+        }
+    }
+    let mut computed_sha256: Option<String> = None;
+    let mut saw_version_token = false;
+    for tok in trusted_comment.split_whitespace() {
+        if let Some(claimed_hash) = tok.strip_prefix("sha256:") {
+            let actual = computed_sha256.get_or_insert_with(|| {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(message).iter().map(|b| format!("{b:02x}")).collect()
+            });
+            if claimed_hash.len() != 64 || !claimed_hash.eq_ignore_ascii_case(actual) {
+                return Err("trusted-comment-sha256-mismatch");
+            }
+        } else if let Some(claimed_ver) = tok.strip_prefix("version:") {
+            saw_version_token = true;
+            let actual = match expected {
+                Some(v) => Some(v),
+                None => header_version.get_or_insert_with(|| protocol_version(&String::from_utf8_lossy(message))).as_deref(),
+            };
+            if actual != Some(claimed_ver) {
+                return Err("trusted-comment-version-mismatch");
+            }
+        }
+    }
+    if require_current && expected.is_some() && !saw_version_token {
+        return Err("trusted-comment-version-missing");
+    }
+    Ok(())
+}
+
+/// Verify a protocol version's signature against the key valid for it, with optional current-key requirement
+/// (preventing rollback of active `protocol.txt` to a retired key) and trusted-comment `version:`/`sha256:` binding (SEC-14).
+pub fn minisign_verify_keyring_with(
+    message: &[u8],
+    signature_file: &str,
+    keys: &[MinisignKey],
+    version_date: Option<&str>,
+    require_current: bool,
+    expected_version: Option<&str>,
+) -> Result<String, &'static str> {
     let signed_by = minisign_signature_key_id(signature_file).ok_or("bad-signature-file")?;
     let key = keys.iter().find(|k| k.key_id == signed_by).ok_or("unknown-key")?;
+    if require_current && key.status != "current" {
+        return Err("key-retired");
+    }
     let in_window = version_date.is_some_and(|d| key.valid_from.as_deref().is_none_or(|from| from.is_empty() || d >= from) && key.valid_until.as_deref().is_none_or(|until| until.is_empty() || d <= until));
     if !in_window {
         return Err("key-not-valid-for-version");
     }
-    minisign_verify(message, signature_file, &key.pubkey).result.map(|()| signed_by)
+    let verified = minisign_verify(message, signature_file, &key.pubkey);
+    verified.result?;
+    verify_trusted_comment_binding(message, verified.trusted_comment.as_deref().unwrap_or(""), require_current, expected_version)?;
+    Ok(signed_by)
+}
+
+/// Verify a protocol version's signature against the key valid for it: the keyring key the signature names, if the
+/// version's date lies inside that key's window. An unknown key, or a key outside its window, never verifies.
+/// Returns the key ID of the signature (`signedBy`), or the reason.
+pub fn minisign_verify_keyring(message: &[u8], signature_file: &str, keys: &[MinisignKey], version_date: Option<&str>) -> Result<String, &'static str> {
+    minisign_verify_keyring_with(message, signature_file, keys, version_date, false, None)
 }
 
 /// The keyring in effect: the repo's keys, plus a configured current key (e.g. MINISIGN_PUBKEY) if the repo lacks it.
@@ -168,5 +239,47 @@ mod tests {
         assert_eq!((r.result, r.trusted_comment.as_deref()), (Err("signature-mismatch"), Some("note")));
         wrong.truncate(20);
         assert_eq!(minisign_verify(message, &plain, &wrong).result, Err("bad-public-key"));
+    }
+
+    #[test]
+    fn sec14_expected_version_and_trusted_comment_binding() {
+        use sha2::Digest as _;
+        let secret = SigningKey::from_bytes(&[9; 32]);
+        let id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pubkey = b64(&[b"Ed", &id[..], secret.verifying_key().as_bytes()].concat());
+        let sign_with = |msg: &[u8], trusted: &str| {
+            let sig = secret.sign(&Blake2b512::digest(msg)).to_bytes();
+            let global = secret.sign(&[&sig[..], trusted.as_bytes()].concat()).to_bytes();
+            format!("untrusted comment: x\n{}\ntrusted comment: {trusted}\n{}\n", b64(&[b"ED", &id[..], &sig[..]].concat()), b64(&global))
+        };
+        let keys = vec![MinisignKey { key_id: "0807060504030201".into(), pubkey: pubkey.clone(), status: "current".into(), valid_from: Some("2026-12-11".into()), valid_until: None }];
+        let retired = vec![MinisignKey { key_id: "0807060504030201".into(), pubkey, status: "retired".into(), valid_from: None, valid_until: Some("2026-12-16".into()) }];
+        let msg = b"SHRINCS PROTOCOL\nVersion: 0.3.10\nDate: 2026-12-16\n\nbody\n";
+        let sha: String = sha2::Sha256::digest(msg).iter().map(|b| format!("{b:02x}")).collect();
+        let good = sign_with(msg, &format!("file:protocol-v0.3.10.txt version:0.3.10 sha256:{sha}"));
+
+        // Current key + matching header + matching trusted comment passes.
+        assert_eq!(minisign_verify_keyring_with(msg, &good, &keys, Some("2026-12-16"), true, Some("0.3.10")).as_deref(), Ok("0807060504030201"));
+        // Retired key rejected when require_current is true.
+        assert_eq!(minisign_verify_keyring_with(msg, &good, &retired, Some("2026-12-16"), true, Some("0.3.10")), Err("key-retired"));
+        // Bad sha256 token rejected.
+        let bad_sha = sign_with(msg, &format!("file:protocol-v0.3.10.txt version:0.3.10 sha256:{}", "0".repeat(64)));
+        assert_eq!(minisign_verify_keyring_with(msg, &bad_sha, &keys, Some("2026-12-16"), true, Some("0.3.10")), Err("trusted-comment-sha256-mismatch"));
+        // Wrong version: token rejected.
+        let bad_ver = sign_with(msg, &format!("file:protocol-v0.3.10.txt version:0.3.9 sha256:{sha}"));
+        assert_eq!(minisign_verify_keyring_with(msg, &bad_ver, &keys, Some("2026-12-16"), true, Some("0.3.10")), Err("trusted-comment-version-mismatch"));
+        // Missing version: token or empty trusted comment rejected when require_current + expected_version are set.
+        let no_ver_tok = sign_with(msg, "file:protocol-v0.3.10.txt");
+        let empty_tc = sign_with(msg, "");
+        assert_eq!(minisign_verify_keyring_with(msg, &no_ver_tok, &keys, Some("2026-12-16"), true, Some("0.3.10")), Err("trusted-comment-version-missing"));
+        assert_eq!(minisign_verify_keyring_with(msg, &empty_tc, &keys, Some("2026-12-16"), true, Some("0.3.10")), Err("trusted-comment-version-missing"));
+        // Legacy archived signature without version: token passes when require_current is false AND Version: header matches,
+        // but fails if expected_version does not match the message's Version: header.
+        assert_eq!(minisign_verify_keyring_with(msg, &no_ver_tok, &retired, Some("2026-12-16"), false, Some("0.3.10")).as_deref(), Ok("0807060504030201"));
+        assert_eq!(minisign_verify_keyring_with(msg, &no_ver_tok, &retired, Some("2026-12-16"), false, Some("9.9.9")), Err("protocol-version-mismatch"));
+        // Message lacking Version: header fails when expected_version is provided.
+        let headerless = b"SHRINCS PROTOCOL\nDate: 2026-12-16\n\nbody\n";
+        let headerless_sig = sign_with(headerless, "file:protocol.txt version:0.3.10");
+        assert_eq!(minisign_verify_keyring_with(headerless, &headerless_sig, &keys, Some("2026-12-16"), true, Some("0.3.10")), Err("protocol-version-mismatch"));
     }
 }

@@ -2,17 +2,17 @@
 //! reservations of the role. Implementers never decide anything: nothing here changes an outcome, a label, a severity,
 //! a quorum, a ledger entry or anyone else's record. There is no edit or delete operation: a new version supersedes
 //! an older one and both stay public. Everything they write is public at once (same time, same data) and is served
-//! inside the untrusted envelope (protocol Part 8), labelled "Implementer". Mirrors api/src/implementers.ts.
+//! inside the untrusted envelope (protocol Part 8), labelled "Implementer".
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::finding_content_hash,
     checker::{
         derive::derive_finding, envelope::{envelope, new_boundary},
         governance::{active_implementers, is_implementer_scope, is_pin_id, pin_in_scope, pin_key_of},
-        model::{RecordFile, SEVERITIES}, text::locale_cmp,
+        model::{RecordFile, SEVERITIES}, text::{locale_cmp, neutralize},
     },
     context::Ctx, js, lint::lint_text, people::{is_maintainer, person_row, public_implementer, require_person},
     tasks::{Restore, SynthSpec, TaskRow, derive_ctx, ensure_synthetic, live_state, memoized_reads, next_id, unique_pin_ids},
-    util::{ApiError, Category, Error, Object, Res, base64url, fail, invalid, not_found, parse_json_or, sev_rank, string_array, strings},
+    util::{Category, Error, Object, Res, base64url, fail, invalid, not_found, parse_json_or, sev_rank, string_array, strings},
 };
 use indexmap::{IndexMap, IndexSet};
 use rusqlite::params;
@@ -556,7 +556,7 @@ fn collect_target_pins(by_id: &mut HashMap<String, Vec<String>>, wanted: &HashSe
 }
 
 /// Pin IDs cited by the targets' own records (graph nodes, findings, baseline pins, ...), deduplicated in target order.
-fn ask_target_pins(ctx: &Ctx, targets: &[String]) -> Vec<String> {
+pub fn ask_target_pins(ctx: &Ctx, targets: &[String]) -> Vec<String> {
     let Some(repo) = ctx.repo.as_ref().filter(|_| !targets.is_empty()) else { return vec![] };
     let wanted: HashSet<&str> = targets.iter().map(String::as_str).collect();
     let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
@@ -704,7 +704,7 @@ pub fn merged_focus_lab_leases(ctx: &Ctx, focus_task_id: &str) -> Res<Vec<(Strin
     )?.into_iter().collect();
     let mut merged_repo: HashSet<String> = HashSet::new();
     if let Some(repo) = &ctx.repo {
-        let matches_task = |r: &RecordFile| r.str("task").is_none_or(|t| t == focus_task_id);
+        let matches_task = |r: &RecordFile| r.get("task").is_none_or(|t| !js::truthy(Some(t)) || js::string_of(Some(t)) == focus_task_id);
         for b in repo.findings.iter().filter(|b| b.withdrawal.is_none() && matches_task(&b.finding)) {
             if let Some(l) = b.finding.str("lease") { merged_repo.insert(l.to_owned()); }
         }
@@ -931,19 +931,20 @@ pub fn subject_view(ctx: &Ctx, subject: &str, boundary: Option<&str>) -> Res<Val
 pub fn snapshot_section(ctx: &Ctx) -> Res<Value> {
     let accepted = ctx.db.all::<i64>("SELECT person FROM implementer_accepted", [])?;
     let people: BTreeSet<i64> = active_implementers(&ctx.governance, ctx.now()).map(|e| e.id).chain(accepted).collect();
-    let roster = people.into_iter().map(|id| {
+    let mut roster = Vec::with_capacity(people.len());
+    for id in people {
+        // Omit suspended or expired implementers from the public roster without exposing private suspension reasons.
+        let Value::Object(m) = public_implementer(ctx, id)? else { continue };
         let login = match person_row(ctx, id)? {
             Some(p) => Some(p.login),
             None => ctx.governance.implementers.iter().find(|e| e.id == id).map(|e| e.login.clone()),
         };
-        let mut out = json!({ "id": id, "login": login });
-        // Membership may expire between listing the roster and reading the person's public fields.
-        if let (Some(out), Value::Object(m)) = (out.as_object_mut(), public_implementer(ctx, id)?) {
-            out.insert("label".into(), IMPLEMENTER_LABEL.into());
-            out.extend(m);
+        let mut out = json!({ "id": id, "login": login, "label": IMPLEMENTER_LABEL });
+        if let Some(obj) = out.as_object_mut() {
+            obj.extend(m);
         }
-        Ok(out)
-    }).collect::<Res<Vec<_>>>()?;
+        roster.push(out);
+    }
     Ok(json!({ "roster": roster, "entries": all_entries(ctx, EntryFilter::ImplementerOnly)? }))
 }
 
@@ -1025,11 +1026,7 @@ pub fn decode_watch_cursor(raw: &str) -> Res<(String, String)> {
     if raw.is_empty() || js::len(raw) > 512 {
         return bad();
     }
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
-        .or_else(|_| base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE, raw))
-        .map_err(|_| ApiError::new(Category::InvalidInput, "cursor: invalid pagination cursor"))?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| ApiError::new(Category::InvalidInput, "cursor: invalid pagination cursor"))?;
-    let parsed: Value = serde_json::from_str(text).map_err(|_| ApiError::new(Category::InvalidInput, "cursor: invalid pagination cursor"))?;
+    let Some(parsed) = js::parse(&js::from_utf8(&js::base64_decode(raw))) else { return bad() };
     let (Some(at), Some(id)) = (parsed.get("at").and_then(Value::as_str), parsed.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())) else {
         return bad();
     };
@@ -1125,8 +1122,7 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
             && outcome.as_ref().and_then(|o| o.designation.as_ref())
                 .is_some_and(|d| d.get("effect").and_then(Value::as_str) == Some("provisional") && d.get("confirmed") != Some(&Value::Bool(true)));
         let severity = outcome.as_ref().and_then(|o| o.verified_severity.clone())
-            .or_else(|| f.str("claimed_severity").map(str::to_owned))
-            .unwrap_or_else(|| "informational".to_owned());
+            .or_else(|| f.str("claimed_severity").map(str::to_owned));
         let finding_fix = entries_by_subject.get(f.id()).map_or("reported", |v| fix_status(v));
 
         if let Some(states) = filter.states.as_deref().filter(|s| !s.is_empty())
@@ -1134,7 +1130,7 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
         {
             continue;
         }
-        if let Some(min_r) = min_sev_rank && sev_rank(&severity) < min_r {
+        if let Some(min_r) = min_sev_rank && severity.as_deref().map_or(0, sev_rank) < min_r {
             continue;
         }
         if let Some(ff) = filter.fix_status.as_deref() && finding_fix != ff {
@@ -1147,7 +1143,7 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
             items.push(WatchItem {
                 id: id.into(), kind: "finding".into(), title: field(f, &["title"]).unwrap_or_else(|| id.into()), link: format!("/findings/{id}/"),
                 at: field(f, &["updated", "created"]).unwrap_or_default(), subject: id.into(),
-                state: Some(state.clone()), provisional: provisional.then_some(true), severity: Some(severity.clone()),
+                state: Some(state.clone()), provisional: provisional.then_some(true), severity: severity.clone(),
                 fix_status: Some(finding_fix.into()), pins: Some(pins.clone()),
             });
         }
@@ -1156,7 +1152,7 @@ pub fn watch_items(ctx: &Ctx, scope: &[String], filter: &WatchFilter) -> Res<Vec
                 items.push(WatchItem {
                     id: r.id().into(), kind: "review".into(), title: format!("Review {} of {id}", r.id()), link: format!("/findings/{id}/#{}", r.id()),
                     at: field(r, &["created"]).unwrap_or_default(), subject: id.into(),
-                    state: Some(state.clone()), provisional: None, severity: Some(severity.clone()),
+                    state: Some(state.clone()), provisional: None, severity: severity.clone(),
                     fix_status: Some(finding_fix.into()), pins: Some(pins.clone()),
                 });
             }
@@ -1251,6 +1247,20 @@ pub fn paginate_watch_items(items: Vec<WatchItem>, limit: Option<usize>, cursor:
 
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Project watch items for the JSON feed, wrapping contributor-authored finding and dossier titles in the untrusted
+/// envelope (REQ-572, protocol Part 8) using one shared boundary token per response.
+pub fn watch_json_items(ctx: &Ctx, items: &[WatchItem]) -> Vec<Value> {
+    let mut boundary: Option<String> = None;
+    items.iter().map(|item| {
+        let mut v = json!(item);
+        if matches!(item.kind.as_str(), "finding" | "dossier") {
+            let b = boundary.get_or_insert_with(|| new_boundary(ctx));
+            v["title"] = envelope(ctx, &neutralize(&item.title), &item.id, None, Some(b.as_str()));
+        }
+        v
+    }).collect()
 }
 
 pub fn watch_rss(base: &str, scope: &[String], items: &[WatchItem], limit: Option<usize>) -> String {

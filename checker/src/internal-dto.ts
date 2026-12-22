@@ -1,4 +1,4 @@
-// Shared internal Task API DTOs (api/src/{app,ops,internal}.ts <-> infra/lambdas/lib/task-api.ts).
+// Shared internal Task API DTOs (rust-api/src/{ops,internal,http_internal}.rs <-> infra/lambdas/lib/task-api.ts).
 // Single source of truth for the /internal/* wire shapes (ADR 5014, ADR 5022).
 
 export interface LeaseVerifyResult {
@@ -23,6 +23,8 @@ export interface LeaseVerifyResult {
    */
   subject?: string | null;
   subject_round?: number | null;
+  /** Declared targets of the lease's task, when present (#51238, #118625). */
+  task_targets?: string[];
 }
 
 export interface HeldIdsResult {

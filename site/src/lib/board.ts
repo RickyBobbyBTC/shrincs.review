@@ -8,6 +8,9 @@ import { num, plural } from "./format.ts";
 /** Cards shown in one board column before the rest moves behind "Show all N". */
 export const COLUMN_CAP = 20;
 
+/** Maximum rows rendered in one board facet table (/board/<facet>/<value>/) so large state/kind tables stay bounded. */
+export const FACET_ROW_CAP = 500;
+
 /**
  * The cap for this build. BOARD_COLUMN_CAP (a whole number above zero) overrides the default; the e2e suite builds
  * a second copy of the board with a cap of 1, because the fixture tree has too few tasks to reach 20.
@@ -43,7 +46,7 @@ export interface BoardColumn<T> {
 /** One column per task state, in protocol order. A state with no tasks comes back with total 0 (the board prints a stub). */
 /**
  * The ledger event of one finished re-check in Schnitzel's graveyard cross-check mission, the misalignment hunt
- * (api/src/graveyard-mission.ts): one merged graveyard record re-read for a problem it missed, 25 centipoints. A record
+ * (rust-api/src/graveyard_mission.rs): one merged graveyard record re-read for a problem it missed, 25 centipoints. A record
  * it flags becomes a MIS- record with a five-slot "MISALIGNMENT cross-check" task, which is a board task like any other.
  */
 export const CROSS_CHECK_EVENT = "graveyard-mission-check";
@@ -67,7 +70,7 @@ export function boardColumns<T extends Pick<TaskRow, "state">>(rows: readonly T[
   });
 }
 
-/** The task API's value for a task without a slot limit (api/src/tasks.ts, UNBOUNDED). */
+/** The task API's value for a task without a slot limit (rust-api/src/tasks.rs, UNBOUNDED). */
 const NO_LIMIT = 0;
 
 export interface BoardTotals {

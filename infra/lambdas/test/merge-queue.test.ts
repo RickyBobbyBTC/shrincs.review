@@ -2,12 +2,12 @@ import { readFileSync } from "node:fs";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import { describe, expect, it, vi } from "vitest";
-import { BudgetExhaustedError, RateLimitedError } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubError, RateLimitedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
-import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery } from "../merge-queue/main.ts";
-import type { CheckRun, MergeQueueDeps, PullDetail, QueueGroup } from "../merge-queue/ports.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, GITHUB_QUEUE_CAPACITY, MAX_SCAN_CONSECUTIVE_UNPROCESSABLE, MAX_SCAN_PAGES, MERGEABLE_WAITS_MS, MergeQueue, type MergeQueueEvent, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, isDirectMergeRecordFiles, isTransientMergeQueueError, latestGreenAt, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { REQUIRED_ENV, configFromEnv, groupGateEvent, openPullsQuery, queueRemovalHistoryLimit } from "../merge-queue/main.ts";
+import { CheckRunsTruncatedError, type CheckRun, type MergeQueueDeps, type PullDetail, type QueueGroup, type QueueRemoval } from "../merge-queue/ports.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const sha = (n: number) => String(n).padStart(40, "0");
@@ -414,7 +414,7 @@ describe("merge-queue", () => {
   it("looks at every candidate within ceil(candidates / window) scans when none of them can go in", async () => {
     // Green, mergeable PRs that the listing cannot rule out and that never leave: each touches a platform path.
     // Four calls each, so 30 of them outlast a 60-call budget, scan after scan. One green PR sits among them.
-    const prs = [...backlog(), ...Array.from({ length: 30 }, (_, i) => pr(71 + i, { files: ["api/src/app.ts"] })), pr(101)];
+    const prs = [...backlog(), ...Array.from({ length: 30 }, (_, i) => pr(71 + i, { files: ["rust-api/src/app.ts"] })), pr(101)];
     const { mq, deps } = setup(prs, { maxApiCalls: 60, pageSize: 50 });
     const window = Math.floor((60 - 3) / (CALLS_TO_UNKNOWN + CALLS_TO_ENQUEUE));
     const bound = Math.ceil(31 / window);
@@ -463,7 +463,7 @@ describe("merge-queue", () => {
     expect(m, "merge_queue_schedule default").not.toBeNull();
     expect(SCAN_INTERVAL_MS).toBe(Number(m![1]) * 60_000);
     // Candidates that all fit the budget: consecutive scans start on consecutive PRs, in creation order.
-    const open = Array.from({ length: 3 }, (_, i) => pr(i + 1, { files: ["api/src/app.ts"] }));
+    const open = Array.from({ length: 3 }, (_, i) => pr(i + 1, { files: ["rust-api/src/app.ts"] }));
     const starts: number[] = [];
     for (let i = 0; i < 4; i++) {
       const { mq, deps } = setup(open);
@@ -516,7 +516,7 @@ describe("merge-queue", () => {
       pr(1, { draft: true }),
       pr(2, { mergeable: false, mergeable_state: "dirty" }),
       pr(3, { labels: [{ name: "hygiene:lease-unverified" }] }),
-      pr(4, { files: ["api/src/app.ts"] }),
+      pr(4, { files: ["rust-api/src/app.ts"] }),
       pr(5, { mergeable: null }),
       pr(6, { files: ["baseline/R1/PIN-R1-bip.md"] }), // CODEOWNERS-approved baseline PRs do go in (REQ-755)
       pr(7, { base: { ref: "develop" } }),
@@ -528,7 +528,7 @@ describe("merge-queue", () => {
 
   it("counts a rename's old path and skips PRs whose file list is cut short", async () => {
     const { mq } = setup([
-      pr(1, { files: [{ filename: "findings/FND-000011/notes.md", previous_filename: "api/src/app.ts" }] }),
+      pr(1, { files: [{ filename: "findings/FND-000011/notes.md", previous_filename: "rust-api/src/app.ts" }] }),
       pr(2, { files: [{ filename: "findings/FND-000012/b.md", previous_filename: "findings/FND-000012/a.md" }] }),
       pr(3, { changed_files: 3001 }), // GitHub lists at most 3000 files
       pr(4, { changed_files: undefined }),
@@ -929,6 +929,38 @@ describe("merge-queue", () => {
     expect(r2.skipped).toEqual({ 1: "check-pending", 2: "check-pending" });
   });
 
+  it("requireCiMergeGroup requires app.slug === 'github-actions' on the newest ci-merge-group run", async () => {
+    const missingApp = pr(10, {
+      checks: [...pr(10).checks, { id: 1001, name: "ci-merge-group", head_sha: sha(10), status: "completed", conclusion: "success", app: null }],
+    });
+    const wrongApp = pr(11, {
+      checks: [...pr(11).checks, { id: 1101, name: "ci-merge-group", head_sha: sha(11), status: "completed", conclusion: "success", app: { slug: "spoofed-app" } }],
+    });
+    const staleSuccessNewerPending = pr(12, {
+      checks: [
+        ...pr(12).checks,
+        { id: 1201, name: "ci-merge-group", head_sha: sha(12), status: "completed", conclusion: "success", app: { slug: "github-actions" } },
+        { id: 1202, name: "ci-merge-group", head_sha: sha(12), status: "in_progress", conclusion: null, app: { slug: "github-actions" } },
+      ],
+    });
+    const stalePendingNewerSuccess = pr(13, {
+      checks: [
+        ...pr(13).checks,
+        { id: 1301, name: "ci-merge-group", head_sha: sha(13), status: "in_progress", conclusion: null, app: { slug: "github-actions" } },
+        { id: 1302, name: "ci-merge-group", head_sha: sha(13), status: "completed", conclusion: "success", app: { slug: "github-actions" } },
+      ],
+    });
+    const { mq, listing } = setup([missingApp, wrongApp, staleSuccessNewerPending, stalePendingNewerSuccess], { requireCiMergeGroup: true, pageSize: 10 });
+    listing.gate = false;
+    const r = await mq.run({ source: "aws.events", time: "2026-12-12T12:10:00Z" });
+    expect(r.enqueued).toEqual([13]);
+    expect(r.skipped).toEqual({
+      10: "check-pending",
+      11: "check-pending",
+      12: "check-pending",
+    });
+  });
+
   it("maxQueueRemovals = 5 protects innocent batch bystanders across up to 4 evictions before locking out on the 5th", async () => {
     const now = Date.parse("2026-12-12T18:00:00Z");
     const passed = Date.parse("2026-12-12T12:00:00Z");
@@ -971,6 +1003,14 @@ describe("merge-queue", () => {
       { filename: "findings/FND-028897/evidence/poc.txt", status: "added" },
     ], "t/TASK-905408/034056/FND-028897")).toBe(true);
     expect(isDirectMergeRecordFiles([{ filename: "graph/code/COD-foo-bar.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "tasks/TASK-038015.md", status: "added" }], "p/add-task")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "tasks/TASK-038015.md", status: "modified" }], "p/edit-task")).toBe(false);
+    expect(isDirectMergeRecordFiles([{ filename: "leads/LEAD-000123.md", status: "added" }], "p/add-lead")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "web/digests/DIG-core-protocol-0001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "explainer/modules/EXP-01-intro.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "proofs/registry/PRF-000001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "crosstest/vectors/TVS-000001.md", status: "added" }], "t/TASK-1/000001")).toBe(true);
+    expect(isDirectMergeRecordFiles([{ filename: "findings/FND-028897/evidence/.gitconfig", status: "added" }], "t/TASK-1/000001")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "modified" }], "t/TASK-1/000001")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "graveyard/GRV-021759.md", status: "added" }], "m/platform-fix")).toBe(false);
     expect(isDirectMergeRecordFiles([{ filename: "baseline/foo.md", status: "added" }], "t/TASK-1/000001")).toBe(false);
@@ -1020,6 +1060,55 @@ describe("merge-queue", () => {
     expect(calls.enqueued.map((e) => e.pullRequestId).sort()).toEqual(["PR_3", "PR_4"]);
     // PR 1 was screened from the listing alone: no check-run read for its head.
     expect(checksSpy.mock.calls.map((c) => c[0])).not.toContain(sha(1));
+    // PR 2 (>5 files) was also short-circuited in consider() via listPullFiles before reading check runs!
+    expect(checksSpy.mock.calls.map((c) => c[0])).not.toContain(sha(2));
+  });
+
+  it("handOffRecordsToTrain short-circuits record-only webhooks early in consider() before checks, queue history, second getPull, or secondLook", async () => {
+    const rec = pr(1, { mergeable: null, files: ["graveyard/GRV-021759.md"] });
+    const nonRecOnRecordBranch = pr(2, { files: ["baseline/check.md"] });
+    const platformBranch = pr(3, {
+      head: { sha: sha(3), ref: "m/platform-fix" },
+      files: ["graveyard/GRV-021760.md"],
+      checks: [{ id: 30, name: "shrincs-gate", head_sha: sha(3), status: "completed", conclusion: "failure", app: { slug: "shrincs-review-bot" } }],
+    });
+    const hugeIncomplete = pr(4, { files: ["graveyard/GRV-021761.md"], changed_files: 5000 });
+    const { mq, deps, calls } = setup([rec, nonRecOnRecordBranch, platformBranch, hugeIncomplete], { handOffRecordsToTrain: true, pageSize: 10 });
+
+    const getPullSpy = vi.spyOn(deps.github, "getPull");
+    const filesSpy = vi.spyOn(deps.github, "listPullFiles");
+    const checksSpy = vi.spyOn(deps.github, "listCheckRunsForRef");
+    const historySpy = vi.spyOn(deps.github, "getQueueHistory");
+
+    // 1. Record-only webhook: ONLY 1 getPull + 1 listPullFiles (2 calls total), 0 check/history/second-getPull/secondLook!
+    const rRec = await mq.run({ kind: "check_run.completed", pr: { number: 1 } });
+    expect(rRec.skipped[1]).toBe("train");
+    expect(rRec.enqueued).toEqual([]);
+    expect(rRec.calls).toBe(2);
+    expect(getPullSpy).toHaveBeenCalledTimes(1);
+    expect(filesSpy).toHaveBeenCalledTimes(1);
+    expect(checksSpy).not.toHaveBeenCalled();
+    expect(historySpy).not.toHaveBeenCalled();
+    expect(calls.sleeps).toEqual([]);
+
+    // 2. Non-record PR on a non-m/ branch still enqueues and reuses earlyFiles (listPullFiles called only once).
+    getPullSpy.mockClear();
+    filesSpy.mockClear();
+    checksSpy.mockClear();
+    historySpy.mockClear();
+    const rNonRec = await mq.run({ kind: "check_run.completed", pr: { number: 2 } });
+    expect(rNonRec.enqueued).toEqual([2]);
+    expect(filesSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Platform m/* branch does NOT call listPullFiles early when its gate is red.
+    filesSpy.mockClear();
+    const rPlat = await mq.run({ kind: "check_run.completed", pr: { number: 3 } });
+    expect(rPlat.skipped[3]).toBe("gate-failed");
+    expect(filesSpy).not.toHaveBeenCalled();
+
+    // 4. Incomplete file listing (>3000 changed_files) does NOT falsely short-circuit as "train".
+    const rHuge = await mq.run({ kind: "check_run.completed", pr: { number: 4 } });
+    expect(rHuge.skipped[4]).toBe("files-incomplete");
   });
 
   it("refuses DIRECT_MERGE_RECORDS together with HAND_OFF_RECORDS_TO_TRAIN, and maps the flag", () => {
@@ -1043,5 +1132,279 @@ describe("merge-queue", () => {
     const r = await mq.run({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
     expect(r.merged).toEqual([1]);
     expect(r.truncated).toBe(true);
+  });
+
+  it("handOffRecordsToTrain still triggers bounded requestPrGate backstop for train-skipped record PRs with empty gateRuns (#74231, #68966, #97582)", async () => {
+    const oldTs = "2026-12-17T17:00:00Z";
+    const freshTs = "2026-12-17T17:58:00Z";
+    // PR 1: old record PR with zero shrincs-gate runs -> backstop MUST request gate, while keeping skipped='train'.
+    const oldMissing = pr(1, { files: ["graveyard/GRV-068419.md"], checks: [] });
+    // PR 2: fresh (<5 min) record PR with zero shrincs-gate runs -> still within grace period, not requested yet.
+    const freshMissing = pr(2, { files: ["graveyard/GRV-069155.md"], checks: [] });
+    // PR 3: old record PR that already has a green shrincs-gate -> not requested.
+    const alreadyGated = pr(3, { files: ["graveyard/GRV-068651.md"] });
+    // PR 4: old record PR whose GraphQL listing omitted gateRuns (undefined) -> not requested.
+    const unreadableGate = pr(4, { files: ["graveyard/GRV-068359.md"], checks: [] });
+
+    const { mq, deps } = setup([oldMissing, freshMissing, alreadyGated, unreadableGate], {
+      handOffRecordsToTrain: true,
+      pageSize: 10,
+    });
+    const origList = deps.github.listOpenPulls.bind(deps.github);
+    deps.github.listOpenPulls = async (q) => {
+      const r = await origList(q);
+      return {
+        ...r,
+        pulls: r.pulls.map((p) => ({
+          ...p,
+          updated_at: p.number === 2 ? freshTs : oldTs,
+          ...(p.number === 4 ? { gateRuns: undefined } : {}),
+        })),
+      };
+    };
+    const requested: number[] = [];
+    deps.requestPrGate = async (p) => void requested.push(p.number);
+    const checksSpy = vi.spyOn(deps.github, "listCheckRunsForRef");
+    const getPullSpy = vi.spyOn(deps.github, "getPull");
+
+    const now = Date.parse("2026-12-17T18:00:00Z");
+    const r = await runAt(mq, now, { source: "aws.events", time: "2026-12-17T18:00:00Z" });
+    expect(r.skipped[1]).toBe("train");
+    expect(r.skipped[2]).toBe("train");
+    expect(r.skipped[3]).toBe("train");
+    expect(r.skipped[4]).toBe("train");
+    expect(r.pr_gate_requested).toEqual([1]);
+    expect(requested).toEqual([1]);
+    expect(r.enqueued).toEqual([]);
+    // Zero per-PR GitHub calls spent on train-handed-off PRs.
+    expect(checksSpy).not.toHaveBeenCalled();
+    expect(getPullSpy).not.toHaveBeenCalled();
+  });
+
+  it("scales queueRemovalHistoryLimit to maxRemovals * 3 (capped at 100) and triggers cumulative cap at 15 (#58384)", () => {
+    expect(queueRemovalHistoryLimit(2)).toBe(10);
+    expect(queueRemovalHistoryLimit(5)).toBe(15);
+    expect(queueRemovalHistoryLimit(40)).toBe(100);
+    const passed = Date.parse("2026-12-12T10:00:00Z");
+    const green = Date.parse("2026-12-12T20:00:00Z");
+    const now = Date.parse("2026-12-12T20:30:00Z");
+    const makeRemovals = (n: number): QueueRemoval[] =>
+      Array.from({ length: n }, (_, i) => ({
+        at: new Date(passed + (i + 1) * 20 * 60_000).toISOString(),
+        reason: "failed_checks",
+      }));
+    // Newer greenAt clears the per-green counter below 15, but cumulative maxRemovals * 3 = 15 stops thrashing.
+    expect(removalHold(makeRemovals(14), now, passed, green, 5)).toBeUndefined();
+    expect(removalHold(makeRemovals(15), now, passed, green, 5)).toBe("queue-failed-checks");
+  });
+
+  it("rotates scanCursor.cycle on single-window scans so a budget-exhausting PR cannot hide later PRs (#61076)", async () => {
+    const prs = [pr(1), pr(2)];
+    let cursor: string | undefined;
+    const saved: { cursor?: string; cycle: number }[] = [];
+    const scanCursor = {
+      cycle: 0,
+      get: () => cursor,
+      set: (c: string | undefined) => { cursor = c; },
+      save: async (s: { cursor?: string; cycle: number }) => { saved.push(s); },
+    };
+    const { mq, deps } = setup(prs);
+    deps.scanCursor = scanCursor;
+    const files = deps.github.listPullFiles;
+    deps.github.listPullFiles = async (n) => {
+      if (n === 1) throw new BudgetExhaustedError(130);
+      return files(n);
+    };
+    const r1 = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r1.truncated).toBe(true);
+    expect(r1.enqueued).toEqual([]);
+    expect(scanCursor.cycle).toBe(1);
+    expect(saved[0]).toEqual({ cycle: 1 });
+
+    const r2 = await mq.run({ source: "aws.events", time: new Date(SCAN_INTERVAL_MS).toISOString() });
+    expect(r2.enqueued).toEqual([2]);
+    expect(scanCursor.cycle).toBe(2);
+    expect(saved[1]).toEqual({ cycle: 2 });
+  });
+
+  it("clears startCursor after stale-cursor retry so full-queue stop does not revert to the stale cursor (#61076)", async () => {
+    let cursor: string | undefined = "stale-cursor";
+    const { mq, deps } = setup([pr(1), pr(2)], { pageSize: 2, maxScanPages: 1 });
+    deps.scanCursor = { cycle: 0, get: () => cursor, set: (c) => { cursor = c; } };
+    deps.requestGroupGate = async () => {};
+    deps.github.listQueueGroups = async () => Object.assign([] as QueueGroup[], { totalCount: GITHUB_QUEUE_CAPACITY });
+    const origList = deps.github.listOpenPulls;
+    deps.github.listOpenPulls = async (q) => {
+      if (q.after === "stale-cursor") throw new Error("stale cursor");
+      return origList(q);
+    };
+    const r = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r.truncated).toBe(true);
+    expect(cursor).toBeUndefined();
+  });
+
+  it("isolates per-PR truncated check-run errors during scheduled scans and advances scanCursor, while keeping webhook runs strict (#61076)", async () => {
+    const prs = [pr(1), pr(2), pr(3), pr(4)];
+    let cursor: string | undefined;
+    const saved: { cursor?: string; cycle: number }[] = [];
+    const seenAfter: (string | undefined)[] = [];
+    const { mq, deps } = setup(prs, { pageSize: 3, maxScanPages: 1 });
+    const logs: { msg: string; data?: Record<string, unknown> }[] = [];
+    deps.log = (msg, data) => { logs.push({ msg, data }); };
+    deps.scanCursor = {
+      cycle: 0,
+      get: () => cursor,
+      set: (c) => { cursor = c; },
+      save: async (s) => { saved.push(s); },
+    };
+    const origList = deps.github.listOpenPulls;
+    deps.github.listOpenPulls = async (q) => {
+      seenAfter.push(q.after);
+      return origList(q);
+    };
+    const origChecks = deps.github.listCheckRunsForRef;
+    deps.github.listCheckRunsForRef = async (ref, q) => {
+      if (ref === sha(2)) throw new CheckRunsTruncatedError(1000, 1200);
+      return origChecks(ref, q);
+    };
+
+    const r1 = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r1.enqueued).toEqual([1, 3]);
+    expect(r1.skipped[2]).toBe("error");
+    expect(r1.truncated).toBe(true);
+    expect(saved[0]).toEqual({ cursor: "3", cycle: 0 });
+    expect(logs.some((l) => l.msg === "merge-queue.pr-failed" && l.data?.pr === 2)).toBe(true);
+
+    const r2 = await mq.run({ source: "aws.events", time: new Date(SCAN_INTERVAL_MS).toISOString() });
+    expect(r2.enqueued).toEqual([4]);
+    expect(r2.truncated).toBe(false);
+    expect(saved[1]).toEqual({ cycle: 1 });
+    expect(seenAfter).toEqual([undefined, "3"]);
+
+    // Single-PR webhook runs still propagate the error strictly.
+    await expect(mq.run({ kind: "pull_request.labeled", pr: { number: 2 } })).rejects.toThrow(/check-runs truncated/);
+  });
+
+  it("still admits later PRs and commits scanCursor on an unexpected per-PR error before propagating it (#61076)", async () => {
+    const prs = [pr(1), pr(2), pr(3), pr(4)];
+    let cursor: string | undefined;
+    const saved: { cursor?: string; cycle: number }[] = [];
+    const { mq, deps, calls } = setup(prs, { pageSize: 3, maxScanPages: 1 });
+    deps.scanCursor = {
+      cycle: 0,
+      get: () => cursor,
+      set: (c) => { cursor = c; },
+      save: async (s) => { saved.push(s); },
+    };
+    const origHistory = deps.github.getQueueHistory;
+    deps.github.getQueueHistory = async (id) => {
+      if (id === "PR_2") throw new Error("unexpected history failure");
+      return origHistory(id);
+    };
+
+    await expect(mq.run({ source: "aws.events", time: new Date(0).toISOString() })).rejects.toThrow(/unexpected history failure/);
+    // PR 1 and PR 3 were still enqueued, and scanCursor advanced past page 1 so PR 4 is reached next scan.
+    expect(calls.enqueued.map((e) => e.pullRequestId)).toEqual(["PR_1", "PR_3"]);
+    expect(saved[0]).toEqual({ cursor: "3", cycle: 0 });
+
+    const r2 = await mq.run({ source: "aws.events", time: new Date(SCAN_INTERVAL_MS).toISOString() });
+    expect(r2.enqueued).toEqual([4]);
+  });
+
+  it("does not abort scheduled scans as queue-at-capacity on per-PR UNPROCESSABLE rejections when queueDepth is below capacity", async () => {
+    const prs = [pr(1), pr(2), pr(3), pr(4), pr(5), pr(6)];
+    const { mq, deps } = setup(prs);
+    deps.requestGroupGate = async () => {};
+    deps.github.listQueueGroups = async () => Object.assign([] as QueueGroup[], { totalCount: 0 });
+    deps.github.enqueuePullRequest = async (i) => (i.pullRequestId === "PR_6" ? "enqueued" : "unprocessable");
+
+    const r = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r.enqueued).toEqual([6]);
+    expect(r.truncated).toBe(false);
+    expect(r.skipped[1]).toBe("enqueue-unprocessable");
+    expect(r.skipped[5]).toBe("enqueue-unprocessable");
+  });
+
+  it("returns cleanly with truncated=true on a single-PR webhook RateLimitedError instead of throwing", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    const log = vi.spyOn(deps, "log");
+    deps.github.getPull = async () => {
+      throw new RateLimitedError(60_000, "secondary");
+    };
+    const r = await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } });
+    expect(r).toMatchObject({ enqueued: [], skipped: {}, truncated: true, calls: 1 });
+    expect(log).toHaveBeenCalledWith("merge-queue.rate-limited", { wait_ms: 60_000, merged: 0, enqueued: 0 });
+  });
+
+  it("saves the scan cursor and returns partial results on a transient GitHub 503", async () => {
+    const prs = [pr(1), pr(2)];
+    let cursor: string | undefined;
+    const saved: { cursor?: string; cycle: number }[] = [];
+    const { mq, deps } = setup(prs);
+    deps.scanCursor = {
+      cycle: 0,
+      get: () => cursor,
+      set: (c) => { cursor = c; },
+      save: async (s) => { saved.push(s); },
+    };
+    const log = vi.spyOn(deps, "log");
+    deps.github.listCheckRunsForRef = async (ref) => {
+      if (ref === sha(1)) throw new GitHubError(503, "GET", "/repos/o/r/commits/1/check-runs", "service unavailable");
+      return prs[1]!.checks;
+    };
+
+    const r = await mq.run({ source: "aws.events", time: new Date(0).toISOString() });
+    expect(r).toMatchObject({ enqueued: [2], skipped: { 1: "error" }, truncated: true });
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toEqual({ cycle: 1 });
+    expect(log).toHaveBeenCalledWith(
+      "merge-queue.transient-pr-errors",
+      expect.objectContaining({ error: expect.stringContaining("503") }),
+    );
+  });
+
+  it.each([401, 403])("still propagates non-transient GitHub %i errors", async (status) => {
+    const { mq, deps } = setup([pr(1)]);
+    const failure = new GitHubError(status, "GET", "/repos/o/r/pulls/1", "denied");
+    deps.github.listCheckRunsForRef = async () => {
+      throw failure;
+    };
+    await expect(mq.run({ source: "aws.events", time: new Date(0).toISOString() })).rejects.toBe(failure);
+  });
+
+  it("fails with the non-transient error when a transient 503 precedes a later 422", async () => {
+    const prs = [pr(1), pr(2)];
+    const { mq, deps } = setup(prs);
+    const nonTransient = new GitHubError(422, "GET", "/repos/o/r/commits/2/check-runs", "unprocessable");
+    deps.github.listCheckRunsForRef = async (ref) => {
+      if (ref === sha(1)) throw new GitHubError(503, "GET", "/repos/o/r/commits/1/check-runs", "unavailable");
+      throw nonTransient;
+    };
+    await expect(mq.run({ source: "aws.events", time: new Date(0).toISOString() })).rejects.toBe(nonTransient);
+  });
+
+  it("notifies onRateLimited when catching RateLimitedError so main.ts can arm core deferral", async () => {
+    const { mq, deps } = setup([pr(1)]);
+    const seen: { waitMs: number; exhaustedResource?: string }[] = [];
+    deps.onRateLimited = (err) => { seen.push(err); };
+    deps.github.getPull = async () => {
+      throw new RateLimitedError(120_000, "core");
+    };
+    const r = await mq.run({ kind: "pull_request.labeled", pr: { number: 1 } });
+    expect(r.truncated).toBe(true);
+    expect(seen).toEqual([expect.objectContaining({ waitMs: 120_000, exhaustedResource: "core" })]);
+  });
+
+  it("classifies transient GitHub statuses, timeouts, and connection TypeErrors only (not programming TypeErrors)", () => {
+    for (const status of [408, 500, 502, 503, 504]) {
+      expect(isTransientMergeQueueError(new GitHubError(status, "GET", "/x", ""))).toBe(true);
+    }
+    expect(isTransientMergeQueueError(new TypeError("fetch failed"))).toBe(true);
+    expect(isTransientMergeQueueError(new DOMException("The operation was aborted due to timeout", "TimeoutError"))).toBe(true);
+    expect(isTransientMergeQueueError(new TypeError("Cannot read properties of undefined (reading 'sha')"))).toBe(false);
+    for (const status of [400, 401, 403, 404, 422]) {
+      expect(isTransientMergeQueueError(new GitHubError(status, "GET", "/x", ""))).toBe(false);
+    }
+    expect(isTransientMergeQueueError(new Error("boom"))).toBe(false);
   });
 });

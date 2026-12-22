@@ -7,15 +7,16 @@
 //! is in, or when the holder says the part has no more questions (POST /api/v1/leases/:id/sourcing-done).
 //! Everything here is rebuilt from the audit log: `task.synthesize` carries the task text, `question.ask` the
 //! questions (their subject names the lease), `task.state`, `lease.fulfill` and `ledger.post` the rest.
-//! Mirrors api/src/replenish.ts.
 use crate::mirror_feedback::mirror_learning_index;
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::designations_fingerprint,
     checker::{
         follow_ups::{follow_up_leads, follow_up_policy, similar},
         knowledge_web::{BuildAtlasOptions, DigestShardPlan, KnowledgeAtlas, WebRecordInput, build_knowledge_atlas, compute_inputs_merkle_root, plan_digest_shards, record_content_sha256},
-        model::{RecordFile, RepoContent},
-        replenish::{Area, AreaMention, ReplenishPolicy, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_tasks_needed},
+        locus::classify_target_id_stratum,
+        model::{RecordFile, RepoContent, Stratum},
+        replenish::{Area, AreaMention, ReplenishPolicy, SourcingLeaseHistory, batch_pay, pick_area, plain_question_issue, rank_areas, replenish_policy, sourcing_lease_blocks_area, sourcing_tasks_needed},
+        window::window_area,
     },
     context::Ctx, controls::paused_scopes, db::Args, js, ops::{LedgerInput, post_ledger},
     tasks::{
@@ -78,7 +79,15 @@ pub fn sourcing_progress(ctx: &Ctx, lease: &str) -> Res<Vec<String>> {
     ctx.db.all("SELECT at FROM implementer_entries WHERE kind = 'question' AND subject = ?", [format!("{SOURCED_SUBJECT_PREFIX}{lease}")])
 }
 
-/// Why this person cannot take a sourcing task now: their caps on holding several and per day.
+crate::row! {
+    /// An ended sourcing lease of the caller on the same `<area>#sourcing` scope and baseline as the target task.
+    struct SourcingCooldownLease {
+        holder: i64, subject: String, baseline: String, state: String, release_reason: Option<String>, ended_at: Option<String>,
+    }
+}
+
+/// Why this person cannot take a sourcing task now: their caps on holding several and per day, and the per-area
+/// cooldown after they completed (fulfilled) or released an already-reported sourcing lease on the same scope.
 pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'static str>> {
     if !is_sourcing(t) {
         return Ok(None);
@@ -93,6 +102,27 @@ pub fn sourcing_refusal(ctx: &Ctx, person: i64, t: &TaskRow) -> Res<Option<&'sta
     }
     if count("substr(l.issued_at, 1, 10)", &ctx.now_iso()[..10])? as f64 >= pol.per_person_tasks_per_day {
         return Ok(Some("sourcing:daily-cap"));
+    }
+    if pol.per_person_area_cooldown_hours.is_finite() && pol.per_person_area_cooldown_hours > 0.0 {
+        let Some(subject) = t.subject.as_deref() else { return Ok(None) };
+        let leases = ctx.db.all::<SourcingCooldownLease>(
+            "SELECT l.holder, pt.subject, pt.baseline, l.state, l.release_reason, l.ended_at FROM leases l JOIN tasks pt ON pt.id = l.task
+             WHERE l.holder = ? AND pt.kind = 'lead-research' AND pt.synthetic = 1 AND pt.subject = ? AND pt.baseline = ?
+               AND l.state IN ('fulfilled', 'released')",
+            params![person, subject, t.baseline],
+        )?;
+        let now = ctx.now() as f64;
+        let blocked = leases.into_iter().any(|l| sourcing_lease_blocks_area(
+            &pol,
+            &SourcingLeaseHistory {
+                holder: l.holder, subject: l.subject, baseline: l.baseline, state: l.state, release_reason: l.release_reason,
+                ended_at_ms: l.ended_at.as_deref().and_then(js::parse_date).map(|ms| ms as f64),
+            },
+            person, subject, &t.baseline, now,
+        ));
+        if blocked {
+            return Ok(Some("sourcing:area-cooldown"));
+        }
     }
     Ok(None)
 }
@@ -184,6 +214,42 @@ pub fn issuable_questions(ctx: &Ctx, cap: i64) -> Res<i64> {
     Ok(n)
 }
 
+/// Issuable questions counted per stratum (active untaken + backlog), so a large wave in one stratum cannot mask
+/// starvation in another weighted stratum (#61383).
+fn issuable_questions_by_stratum(ctx: &Ctx) -> Res<HashMap<Stratum, i64>> {
+    let mut by_stratum: HashMap<Stratum, i64> = HashMap::new();
+    let paused = paused_scopes(ctx)?;
+    if paused.global {
+        return Ok(by_stratum);
+    }
+    let window = task_window(ctx).enabled;
+    let slots = all_slot_counts(ctx)?;
+    let taken = answered_or_pending_task_ids(ctx)?;
+    let mut a = Args::default();
+    let sql = format!(
+        "SELECT * FROM tasks WHERE base_state = 'open' AND kind IN {} ORDER BY id",
+        a.list(ANSWERABLE_KINDS.map(str::to_owned)),
+    );
+    for t in ctx.db.all::<TaskRow>(&sql, a.params())? {
+        if is_sourcing(&t) || paused.kinds.contains(&t.kind) || paused.tasks.contains(&t.id) {
+            continue;
+        }
+        let issuable = if window && t.backlog == 1 {
+            true
+        } else if taken.answered.contains(&t.id) || taken.pending.contains(&t.id) {
+            false
+        } else {
+            let counts = slots.get(&t.id).copied().unwrap_or(SlotCounts { active: 0, fulfilled: 0 });
+            counts.active == 0 && live_state(ctx, &t.id, &t.base_state, t.slots, Some(counts), Some(0))? == "open"
+        };
+        if issuable {
+            let area = window_area(&parse_json(Some(&t.targets)));
+            *by_stratum.entry(classify_target_id_stratum(&area, &ctx.policy)?).or_default() += 1;
+        }
+    }
+    Ok(by_stratum)
+}
+
 // ---- choosing the part and writing the task -----------------------------------------------------------------------
 
 /// The parts of the subject, least explored first (`rank_areas` over the last imported `main` plus the API's questions).
@@ -215,7 +281,7 @@ fn sourcing_spec(ctx: &Ctx, pol: &ReplenishPolicy, a: &Area, round: i64) -> Synt
         "Read that part in full first. Each question must be one that a person can settle by reading the text or code, by a calculation or by a test, and whose answer would matter to someone who implements or relies on SHRINCS.".into(),
         "Write each question as a plain, self-contained sentence that a SHRINCS implementer can read without knowing anything about this project: name documents, files and functions the way their reader would, and use no project identifiers in the title or the question.".into(),
         known,
-        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and the MCP tools \"topic_synthesis\" and \"coverage\" with target {id} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
+        format!("Records for this part: {id} ({path}), baseline {baseline}. Inspect your work packet's knowledge_context (prior_breaks, prior_holds, graph_nodes) and call the MCP tools \"topic_synthesis\" with {{\"target\": \"{id}\"}} (use \"topic\" only for a TOP-... topic ID or slug) and \"coverage\" with {{\"target\": \"{id}\"}} (plus GET /api/v1/questions) so your questions build on verified invariants and probe unverified specification-conformance or state-transition boundaries.", id = a.id, path = a.path),
         format!("Send each question with POST /api/v1/questions {{\"title\", \"question\", \"why\", \"targets\": [\"{}\", ...], \"lease\": \"<this lease>\"}}. A question that repeats existing work is refused and is not counted or paid. There is no pull request and no file.", a.id),
         format!("The lease ends by itself when {per_task} questions are in. If the part has no more good questions, end it with POST /api/v1/leases/<this lease>/sourcing-done. Follow the section \"When the task asks you to list new questions\" of protocol/templates/lead-research.md."),
     ].join(" ");
@@ -638,18 +704,73 @@ pub fn replenish(ctx: &Ctx, request_id: &str, force: bool) -> Res<ReplenishResul
         }
         let pool = issuable_questions(ctx, pol.target as i64)?;
         out.pool = Some(pool);
-        if pool as f64 >= pol.target {
+        // Check per-stratum starvation when `stratum_weights` is configured (#61383): a wave in one stratum
+        // must not suppress sourcing in other weighted strata that have run below their proportional low_water.
+        let mut starved_strata: HashSet<Stratum> = HashSet::new();
+        let mut starved_deficit = 0.0_f64;
+        if let Some(weights) = pol.stratum_weights.as_ref().filter(|w| !w.is_empty())
+            && (pool as f64) >= pol.low_water
+            && ctx.repo.is_some()
+        {
+            let total_w: f64 = weights.values().sum();
+            if total_w > 0.0 {
+                let by_stratum = issuable_questions_by_stratum(ctx)?;
+                for (&s, &w) in weights {
+                    let s_low = (pol.low_water * (w / total_w)).floor().max(1.0);
+                    let s_target = (pol.target * (w / total_w)).floor().max(1.0);
+                    let cur = by_stratum.get(&s).copied().unwrap_or(0) as f64;
+                    if cur < s_low {
+                        starved_strata.insert(s);
+                        starved_deficit += (s_target - cur).max(0.0);
+                    }
+                }
+            }
+        }
+        if pool as f64 >= pol.target && starved_strata.is_empty() {
             return close_unheld(&mut out.closed, SOURCING_NOT_NEEDED, json!({ "pool": pool, "target": js::num(pol.target) }));
         }
+        if pool as f64 >= pol.target && !starved_strata.is_empty() {
+            // Close only unheld sourcing tasks whose stratum is NOT starved.
+            for (t, subj) in &open {
+                let area_stratum = classify_target_id_stratum(&area_of(subj), &ctx.policy)?;
+                if !starved_strata.contains(&area_stratum) && !has_active_lease(ctx, t)? {
+                    close_task(ctx, t, SOURCING_NOT_NEEDED, request_id, json!({ "pool": pool, "target": js::num(pol.target) }))?;
+                    out.closed.push(t.clone());
+                }
+            }
+            open.retain(|t| !out.closed.contains(&t.0));
+        }
         let mut capacity = 0.0;
-        for (t, _) in &open {
+        for (t, subj) in &open {
+            if !starved_strata.is_empty() {
+                let area_stratum = classify_target_id_stratum(&area_of(subj), &ctx.policy)?;
+                if !starved_strata.contains(&area_stratum) {
+                    continue;
+                }
+            }
             capacity += (pol.questions_per_task - sourced_under_task(ctx, t)? as f64).max(0.0);
         }
-        let need = sourcing_tasks_needed(&pol, pool as f64, open.len() as f64, capacity);
+        let need = if !starved_strata.is_empty() {
+            let room = (pol.max_open_sourcing_tasks - open.len() as f64).max(0.0);
+            let gap = (starved_deficit - capacity).max(0.0);
+            if pol.questions_per_task > 0.0 && gap > 0.0 {
+                (gap / pol.questions_per_task).ceil().min(room)
+            } else {
+                0.0
+            }
+        } else {
+            sourcing_tasks_needed(&pol, pool as f64, open.len() as f64, capacity)
+        };
         if need <= 0.0 || ctx.repo.is_none() {
             return Ok(());
         }
-        let ranked = ranked_areas(ctx)?;
+        let mut ranked = ranked_areas(ctx)?;
+        if !starved_strata.is_empty() {
+            ranked.retain(|a| starved_strata.contains(&a.stratum));
+            if ranked.is_empty() {
+                return Ok(());
+            }
+        }
         let mut open_areas: HashSet<String> = open.iter().map(|t| area_of(&t.1)).collect();
         let mut exclude: HashSet<String> = exhausted_areas(ctx, &pol)?.into_iter().chain(open_areas.iter().cloned()).collect();
         let pick = |exclude: &HashSet<String>| pick_area(&ranked, exclude, pol.area_pool, &|| ctx.random(), pol.stratum_weights.as_ref());
@@ -663,9 +784,10 @@ pub fn replenish(ctx: &Ctx, request_id: &str, force: bool) -> Res<ReplenishResul
             out.opened.extend(task_of_round(ctx, "lead-research", &subject, round)?);
         }
         if !out.opened.is_empty() {
+            let reason = if starved_strata.is_empty() { "pool-below-low-water" } else { "stratum-below-low-water" };
             append_audit(ctx, AuditInput {
                 at: ctx.now_iso(), actor: "system:replenish".into(), op: "replenish.open", object: "question-pool".into(), new_state: Some(out.opened.len().to_string()),
-                request_id: request_id.into(), reason: Some("pool-below-low-water".into()),
+                request_id: request_id.into(), reason: Some(reason.into()),
                 data: json!({
                     "pool": pool, "low_water": js::num(pol.low_water), "target": js::num(pol.target), "questions_per_task": js::num(pol.questions_per_task), "open_before": open.len(),
                     "capacity_before": js::num(capacity), "opened": out.opened,
@@ -694,11 +816,12 @@ pub fn sourcing_lease_for(ctx: &Ctx, person: i64, lease: &Value) -> Res<Sourcing
     Ok(SourcingLease { area: area_of(task.subject.as_deref().unwrap_or("")), lease, task, pol: replenish_policy(&ctx.policy) })
 }
 
-/// What a question under a sourcing lease must satisfy before the duplicate check: its target and plain wording.
-pub fn check_sourced_question(_: &Ctx, src: &SourcingLease, title: &str, question: &str, targets: &[String]) -> Res {
+/// What a question under a sourcing lease must satisfy before the duplicate check: its target, in-scope paths, and plain wording.
+pub fn check_sourced_question(ctx: &Ctx, src: &SourcingLease, title: &str, question: &str, targets: &[String]) -> Res {
     if !targets.contains(&src.area) {
         return invalid(format!("targets: a question under this lease names the part it is about; include \"{}\"", src.area));
     }
+    crate::questions::check_net_node_question_paths(ctx, title, question, targets)?;
     match plain_question_issue(title, question) {
         Some(issue) => invalid(format!("plain-words: {issue}")),
         None => Ok(()),
@@ -754,18 +877,23 @@ fn pay_lease(ctx: &Ctx, l: &LeaseLite, request_id: &str) -> Res<f64> {
     if cp <= 0.0 {
         return Ok(0.0);
     }
-    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)) };
+    let entry = LedgerInput { person: l.holder, centipoints: cp, event: QUESTION_BATCH_EVENT.into(), subject: l.id.clone(), agent: parse_json(Some(&l.agent)), reversal_reason: None };
     post_ledger(ctx, &entry, "system:replenish", request_id, None)?;
     Ok(cp)
 }
 
 /// Pay every sourcing lease that has ended and is not paid yet, whichever way it ended (batch full, part exhausted,
 /// released, expired): the questions it brought are in the pool either way. Returns the number of leases paid.
+/// Restricted to leases with at least one sourced question in `implementer_entries` so ended 0-question sourcing
+/// leases are not rescanned on every 60 s pass (#62003).
 pub fn settle_sourcing_pay(ctx: &Ctx, request_id: &str) -> Res<i64> {
     let leases = ctx.db.all::<LeaseLite>(
         "SELECT l.id, l.task, l.holder, l.state, l.issued_at, l.agent FROM leases l JOIN tasks t ON t.id = l.task
-         WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ? AND l.state != 'active'
-           AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = ? AND g.subject = l.id) ORDER BY l.id", [&format!("%{SOURCING_SUFFIX}"), QUESTION_BATCH_EVENT],
+         WHERE t.kind = 'lead-research' AND t.synthetic = 1 AND t.subject LIKE ?1 AND l.state != 'active'
+           AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.event = ?2 AND g.subject = l.id)
+           AND EXISTS (SELECT 1 FROM implementer_entries ie WHERE ie.kind = 'question' AND ie.subject = ?3 || l.id)
+         ORDER BY l.id",
+        params![format!("%{SOURCING_SUFFIX}"), QUESTION_BATCH_EVENT, SOURCED_SUBJECT_PREFIX],
     )?;
     let mut n = 0;
     for l in leases {
@@ -877,7 +1005,7 @@ mod tests {
         ] {
             policy.0["strata"]["synthesis"][k] = v;
         }
-        let mut repo = loader::load_repo(&root.join("api/test/fixtures/repo")).unwrap();
+        let mut repo = loader::load_repo(&root.join("rust-api/tests/fixtures/repo")).unwrap();
         repo.findings.clear();
         repo.graveyard.clear();
         repo.nodes.push(Arc::new(RecordFile {
@@ -912,6 +1040,81 @@ mod tests {
         assert!(scope.contains("Digest input tuples for inputs_merkle_root"), "{scope}");
         assert!(scope.contains(&format!("GRV-000921|{s1}|accepted|")), "{scope}");
         assert!(scope.contains(&format!("GRV-000922|{s2}|accepted|")), "{scope}");
+    }
+
+    #[test]
+    fn sourcing_scope_example_uses_target_json_for_cod_at_mcp_parser() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let policy = loader::load_policy(root).unwrap();
+        let repo = RepoContent {
+            baseline_current: "R0".into(),
+            pins: vec![Arc::new(RecordFile {
+                path: "baseline/R0/PIN-R0-impl-appliedpqc.md".into(),
+                data: json!({ "id": "PIN-R0-impl-appliedpqc", "type": "baseline-pin", "baseline": "R0" }),
+                body: String::new(),
+            })],
+            nodes: vec![Arc::new(RecordFile {
+                path: "graph/code/COD-apqc-wots-tw.md".into(),
+                data: json!({
+                    "id": "COD-apqc-wots-tw", "type": "code-location", "title": "Shared WOTS machinery and WOTS-TW", "summary": "s", "baseline": "R0",
+                    "pins": [{ "pin": "PIN-R0-impl-appliedpqc", "path": "src/wots.rs", "blob": "b".repeat(40), "lines": "10-40" }],
+                    "links": []
+                }),
+                body: String::new(),
+            })],
+            graveyard: vec![Arc::new(RecordFile {
+                path: "graveyard/GRV-000921.md".into(),
+                data: json!({
+                    "id": "GRV-000921", "type": "graveyard", "title": "Invariant check GRV-000921", "summary": "Null result for COD-apqc-wots-tw.",
+                    "authors": [9_500_001], "agent": { "tool": "fixture-agent", "model": "acme/model-1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.1.0" },
+                    "created": "2026-12-10", "updated": "2026-12-10", "license": "MIT", "kind": "null-result", "subject": "COD-apqc-wots-tw", "reason_code": "claim-survived",
+                    "what_was_tried": "Checked boundary", "where_it_broke": "Held"
+                }),
+                body: "Verified invariant.".into(),
+            })],
+            ..Default::default()
+        };
+        let content = Content { policy: Arc::new(policy), governance: Default::default(), repo: Some(Arc::new(repo)), repo_root: "test".into() };
+        let app = Arc::new(App::new(Box::new(Clock), Box::new(NoOutbound), Box::new(DiskLoader), ApiConfig::default(), ApiSecrets::default(), Flags::default(), content));
+        let db = open_db(None).unwrap();
+        let ctx = app.ctx(Db::hold(&db));
+        let pol = replenish_policy(&ctx.policy);
+        let area = Area {
+            id: "COD-apqc-wots-tw".into(), stratum: "core-protocol", label: Some("WOTS-TW".into()),
+            path: "graph/code/COD-apqc-wots-tw.md".into(), pins: vec![], place: "src/wots.rs lines 10-40".into(), existing: vec![], score: 0,
+        };
+        let scope = sourcing_spec(&ctx, &pol, &area, 1).scope.unwrap();
+        let target = r#"{"target": "COD-apqc-wots-tw"}"#;
+        assert!(scope.contains(&format!("\"topic_synthesis\" with {target}")), "{scope}");
+        assert!(scope.contains(&format!("\"coverage\" with {target}")), "{scope}");
+        assert!(!scope.contains(r#""topic": "COD-apqc-wots-tw""#), "{scope}");
+        let generated_arg = |tool: &str| {
+            let needle = format!("\"{tool}\" with ");
+            let rest = scope.split(needle.as_str()).nth(1).expect("tool argument example");
+            let end = rest.find('}').expect("closing brace");
+            rest[..=end].to_owned()
+        };
+        for tool in ["topic_synthesis", "coverage"] {
+            let parsed: Value = serde_json::from_str(&generated_arg(tool)).unwrap();
+            assert_eq!(parsed, json!({ "target": area.id.as_str() }), "{tool}: {scope}");
+        }
+
+        use crate::mcp::tools::{ToolCaller, ToolError, call_tool};
+        let caller = ToolCaller::default();
+        let unknown_topic = call_tool(&ctx, "topic_synthesis", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(unknown_topic, ToolError::InvalidParams(ref m) if m.contains("topic: unknown COD-apqc-wots-tw")), "{unknown_topic:?}");
+        let by_target_text = call_tool(&ctx, "topic_synthesis", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let by_target: Value = serde_json::from_str(&by_target_text).unwrap();
+        assert!(by_target.get("covered").is_none(), "{by_target_text}");
+        assert_eq!(by_target["id"], json!("TOP-auto-auxiliary-apps-cod-apqc-wots-tw"), "{by_target_text}");
+        assert!(by_target["anchors"].as_array().is_some_and(|a| a.contains(&json!(area.id.as_str()))), "{by_target_text}");
+        let coverage_text = call_tool(&ctx, "coverage", Some(&json!({ "target": "COD-apqc-wots-tw" })), &caller).unwrap();
+        let coverage: Value = serde_json::from_str(&coverage_text).unwrap();
+        assert_eq!(coverage["target"], json!(area.id.as_str()), "{coverage_text}");
+        assert_eq!(coverage["current_baseline"], json!("R0"), "{coverage_text}");
+        assert_eq!(coverage["reviewed_total"], json!(1), "{coverage_text}");
+        let wrong_coverage_arg = call_tool(&ctx, "coverage", Some(&json!({ "topic": "COD-apqc-wots-tw" })), &caller).unwrap_err();
+        assert!(matches!(wrong_coverage_arg, ToolError::InvalidParams(ref m) if m.contains("topic: unknown argument")), "{wrong_coverage_arg:?}");
     }
 
     #[test]

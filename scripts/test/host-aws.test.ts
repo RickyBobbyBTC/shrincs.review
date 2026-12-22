@@ -1,19 +1,19 @@
 // infra/host/src: SigV4 against AWS's published vectors, proxy selection, secrets env file, S3 put headers,
 // snapshot (VACUUM INTO + zstd) and data export upload ordering, all with a fake transport.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { writeFileSync } from "node:fs";
 import * as Cause from "effect/Cause";
 import { afterAll, describe, expect, it } from "vitest";
 import { bypassProxy, getCredentials, proxyFor, s3ObjectUrl, s3Put, type Fetch } from "../../infra/host/src/aws.ts";
 import { parseEnvFile, parseSecretArns, renderSecretsEnv } from "../../infra/host/src/envfile.ts";
-import { cleanSnapshotTmp, exportAndUpload, fetchSecrets, makeSnapshot, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
+import { cleanSnapshotTmp, exportAndUpload, fetchSecrets, makeSnapshot, makeSnapshotFile, planUploads, retainUntil, secretsBackoffMs, snapshot, snapshotKey } from "../../infra/host/src/hostctl.ts";
 import { sign, signingKey } from "../../infra/host/src/sigv4.ts";
 
-const repoRoot = resolve(import.meta.dirname, "../..");
 const tmp = mkdtempSync(join(tmpdir(), "host-aws-test-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -200,7 +200,7 @@ describe("hostctl", () => {
     const dataDir = join(tmp, "cleanup-data");
     const tmpDir = join(dataDir, "tmp");
     mkdirSync(tmpDir, { recursive: true });
-    for (const stale of ["snapshot-1000.sqlite", "snapshot-1000.sqlite-journal", "snapshot-1001.sqlite-wal", "snapshot-1001.sqlite-shm"]) {
+    for (const stale of ["snapshot-1000.sqlite", "snapshot-1000.sqlite-journal", "snapshot-1001.sqlite-wal", "snapshot-1001.sqlite-shm", "snapshot-1002.sqlite.zst"]) {
       writeFileSync(join(tmpDir, stale), "leftover");
     }
     writeFileSync(join(tmpDir, "keep.txt"), "unrelated");
@@ -224,8 +224,85 @@ describe("hostctl", () => {
     expect(cleanSnapshotTmp(join(dataDir, "missing-tmp"))).toBe(0);
   });
 
+  it("streams zstd compression to disk and streams snapshot PUT upload without buffering in memory", async () => {
+    const dataDir = join(tmp, "stream-data");
+    mkdirSync(dataDir, { recursive: true });
+    const dbPath = join(dataDir, "api.sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);");
+    const ins = db.prepare("INSERT INTO items (body) VALUES (?)");
+    for (let i = 0; i < 200; i++) ins.run(`row-${i}-payload`);
+
+    const scratch = join(dataDir, "tmp", "snapshot-direct.sqlite");
+    const compressed = await makeSnapshotFile(dbPath, scratch);
+    expect(existsSync(scratch)).toBe(false); // uncompressed copy removed immediately after streaming compression
+    expect(existsSync(compressed.zstPath)).toBe(true);
+    expect(compressed.bytes).toBeGreaterThan(0);
+    expect(compressed.md5Base64).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect(compressed.sha256Hex).toMatch(/^[0-9a-f]{64}$/);
+    rmSync(compressed.zstPath, { force: true });
+
+    const { f } = fakeAws();
+    let streamedUrl = "";
+    let streamedHeaders: Record<string, string> = {};
+    const streamedChunks: Uint8Array[] = [];
+    const transport: typeof fetch = async (input, init) => {
+      streamedUrl = String(input);
+      streamedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      const body = init?.body as ReadableStream<Uint8Array> | undefined;
+      if (!body) throw new Error("streamed upload sent no request body");
+      const reader = body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) streamedChunks.push(value);
+      }
+      return new Response("", { status: 200 });
+    };
+
+    const now = new Date("2026-12-17T13:30:00Z");
+    const url = await snapshot(
+      { AWS_REGION: "us-east-1", DB_PATH: dbPath, BACKUP_BUCKET: "shrincs-review-backups-123" },
+      f,
+      now,
+      { streamUpload: true, transport },
+    );
+    db.close();
+
+    expect(url).toBe(`s3://shrincs-review-backups-123/${snapshotKey(now)}`);
+    expect(streamedUrl).toContain(snapshotKey(now));
+    const body = Buffer.concat(streamedChunks);
+    expect(Number(streamedHeaders["content-length"])).toBe(body.length);
+    expect(streamedHeaders["content-md5"]).toBe(createHash("md5").update(body).digest("base64"));
+    expect(streamedHeaders["x-amz-content-sha256"]).toBe(createHash("sha256").update(body).digest("hex"));
+    expect(streamedHeaders["x-amz-object-lock-mode"]).toBe("GOVERNANCE");
+    expect(streamedHeaders["if-none-match"]).toBe("*");
+
+    const restored = join(tmp, "restored-stream.sqlite");
+    writeFileSync(restored, zstdDecompressSync(body));
+    const r = new DatabaseSync(restored, { readOnly: true });
+    expect(r.prepare("SELECT COUNT(*) AS n FROM items").get()).toEqual({ n: 200 });
+    r.close();
+    expect(readdirSync(join(dataDir, "tmp"))).toEqual([]);
+  });
+
+  /** What `shrincs-api ctl export` leaves: content-addressed files and the manifest that names them. `status` is new every time. */
+  const writing = (kinds: string[]) => {
+    let n = 0;
+    return (_env: unknown, dir: string) => {
+      n++;
+      mkdirSync(join(dir, "api"), { recursive: true });
+      const files = kinds.map((kind) => {
+        const text = JSON.stringify(kind === "status" ? { kind, n } : { kind }), sha256 = createHash("sha256").update(text).digest("hex"), path = `api/${kind}-${sha256}.json`;
+        writeFileSync(join(dir, path), text);
+        return { kind, path, sha256, bytes: text.length };
+      });
+      writeFileSync(join(dir, "api-manifest.json"), JSON.stringify({ schema: "shrincs-api-manifest/1", files }));
+    };
+  };
+
   it("checkpoints each successful segment before the next PUT and stops before publishing on failure", async () => {
-    const env = { AWS_REGION: "us-east-1", DB_PATH: join(tmp, "partial.sqlite"), SITE_BUCKET: "shrincs-review-site-123", CONTENT_ROOT: repoRoot, EXPORT_DIR: join(tmp, "partial") };
+    const env = { AWS_REGION: "us-east-1", SITE_BUCKET: "shrincs-review-site-123", EXPORT_DIR: join(tmp, "partial") };
     const { f } = fakeAws();
     const failed = new Error("segment failed");
     const puts: string[] = [];
@@ -240,27 +317,37 @@ describe("hostctl", () => {
       }
       return f(url, init);
     };
-    await expect(exportAndUpload(env, failSecond)).rejects.toBe(failed);
+    await expect(exportAndUpload(env, failSecond, writing(["audit", "ledger", "status"]))).rejects.toBe(failed);
     const manifest = JSON.parse(readFileSync(join(env.EXPORT_DIR, "api-manifest.json"), "utf8")) as { files: { path: string }[] };
     expect(puts).toEqual(manifest.files.slice(0, 2).map((file) => file.path));
     expect(state()).toEqual([puts[0]]);
   });
 
-  it("exports with the API's exportData and uploads segments before the manifest, once each", async () => {
-    expect(planUploads([{ kind: "a", path: "api/a.json", sha256: "", bytes: 1 }, { kind: "b", path: "api/b.json", sha256: "", bytes: 1 }], new Set(["api/a.json"])).map((x) => x.path)).toEqual(["api/b.json"]);
-    const env = { AWS_REGION: "us-east-1", DB_PATH: join(tmp, "export-api.sqlite"), SITE_BUCKET: "shrincs-review-site-123", CONTENT_ROOT: repoRoot, EXPORT_DIR: join(tmp, "export") };
+  it("uploads what the API wrote, segments before the manifest and once each, and keeps only what the manifest names", async () => {
+    const segment = (path: string) => ({ path, sha256: "0".repeat(64), bytes: 0 });
+    expect(planUploads([segment("api/a.json"), segment("api/b.json")], new Set(["api/a.json"])).map((x) => x.path)).toEqual(["api/b.json"]);
+    const env = { AWS_REGION: "us-east-1", SITE_BUCKET: "shrincs-review-site-123", EXPORT_DIR: join(tmp, "export") };
+    const write = writing(["audit", "follow-ups", "status"]);
     const { f, calls } = fakeAws();
-    const r1 = await exportAndUpload(env, f);
+    expect((await exportAndUpload(env, f, write)).uploaded).toBe(3);
     const puts = calls.filter((c) => c.method === "PUT" && c.url.includes(".s3.")).map((c) => new URL(c.url).pathname);
-    expect(r1.uploaded).toBeGreaterThan(0);
+    expect(puts.length).toBe(4);
     expect(puts.at(-1)).toBe("/data/api-manifest.json");
     expect(puts.slice(0, -1).every((p) => p.startsWith("/data/api/"))).toBe(true);
-    const manifest = JSON.parse(readFileSync(join(env.EXPORT_DIR, "api-manifest.json"), "utf8")) as { schema: string; files: { path: string }[] };
-    expect(manifest.schema).toBe("shrincs-api-manifest/1");
     const { f: f2, calls: calls2 } = fakeAws();
-    const r2 = await exportAndUpload(env, f2);
     // Only segments whose content changed (status carries a timestamp) are uploaded again.
-    expect(r2.uploaded).toBeLessThan(r1.uploaded);
+    expect((await exportAndUpload(env, f2, write)).uploaded).toBe(1);
     expect(calls2.filter((c) => c.method === "PUT" && c.url.includes(".s3.")).at(-1)!.url).toContain("/data/api-manifest.json");
+    expect(readdirSync(join(env.EXPORT_DIR, "api")).length).toBe(3);
+  });
+
+  it("uploads nothing when the API could not write the export, or when the manifest names another kind of file", async () => {
+    const env = { AWS_REGION: "us-east-1", SITE_BUCKET: "shrincs-review-site-123", EXPORT_DIR: join(tmp, "bad-export") };
+    const { f, calls } = fakeAws();
+    await expect(exportAndUpload(env, f, () => { throw new Error("ctl export failed"); })).rejects.toThrow("ctl export failed");
+    for (const files of [[], [{ path: "../../etc/passwd" }], [{ path: "api/../x.json" }]]) {
+      await expect(exportAndUpload(env, f, (_env, dir) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "api-manifest.json"), JSON.stringify({ files })); })).rejects.toThrow(/unexpected files/);
+    }
+    expect(calls).toEqual([]);
   });
 });

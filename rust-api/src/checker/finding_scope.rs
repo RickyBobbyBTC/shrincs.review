@@ -18,10 +18,11 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+// `.` of JavaScript, which ends a line at `\r`, U+2028 and U+2029 too, is written out.
 static PIN_ID_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PIN-(?:R[0-9]+|EXT)-").unwrap());
-static NET_NODE_REF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:IMP-net-node|PIN-[A-Za-z0-9_-]+-net-node|COD-net-node-.+)$").unwrap());
+static NET_NODE_REF_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:IMP-net-node|PIN-[A-Za-z0-9_-]+-net-node|COD-net-node-[^\n\r\x{2028}\x{2029}]+)$").unwrap());
 static NET_NODE_PIN_ID_RE: LazyLock<Folded> = LazyLock::new(|| Folded::new(r"^PIN-[A-Za-z0-9_-]+-net-node$"));
-static NET_WALLET_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:IMP-net-wallet|COD-net-wallet-.+)$").unwrap());
+static GRAVEYARD_MD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^graveyard/GRV-[^/]+\.md$").unwrap());
 static LINE_PIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9]+(?:-[0-9]+)?$").unwrap());
 static STRIP_ORG_NAMES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)shrincsnet/[A-Za-z0-9_.-]+|shrincs\.review").unwrap());
 
@@ -35,7 +36,7 @@ pub fn strip_org_names(s: &str) -> String {
 fn has_shrincs_upgrade_nexus_re() -> Arc<js::Regex> {
     static RE: LazyLock<Arc<js::Regex>> = LazyLock::new(|| {
         js::regex(
-            r"(?:libshrincs|shrincs(?!net)|p2mr|tripwire|checksigmux|secp521r1|p521|signetblocktime)|(?:^|[^A-Za-z0-9])(?:0xc2|0xc4|p-?521|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|[-_]tw)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^A-Za-z0-9])",
+            r"(?:libshrincs|shrincs(?!net)|p2mr|tripwire|checksigmux|secp521r1|p521|decaf448|schnorr448|curve448|ed448|goldilocks|golditree|signetblocktime)|(?:^|[^A-Za-z0-9])(?:0xc2|0xc4|p-?521|rfc[-_ ]?9496|sp[-_ ]?800[-_ ]?186|fips[-_ ]?186[-_ ]?5|bip[-_ ]?360|pk_mux|multi_mux|pk_mr|wots(?:\+c|\+tw|[-_]tw)?|fors|f?xmss|bxmss|uxmss|slh[-_ ]?dsa|sphincs\+?|h_grind|script_verify_p2mr|witness[-_ ]v2|pqc)(?:$|[^A-Za-z0-9])",
             "i",
         )
         .expect("valid HAS_SHRINCS_UPGRADE_NEXUS_RE")
@@ -46,7 +47,7 @@ fn has_shrincs_upgrade_nexus_re() -> Arc<js::Regex> {
 /// Pinned `shrincsnet/bitcoin-dev` paths dedicated purely to the SHRINCS / P2MR / P-521 upgrade.
 static PINNED_SHRINCS_UPGRADE_PATH_RE: LazyLock<Folded> = LazyLock::new(|| {
     Folded::new(
-        r"^(?:src/crypto/(?:shrincs|p21|p521)[^/]*|src/script/p2mr[^/]*|doc/p2mr-pqc\.md|contrib/p2mr/.+|src/test/(?:data/)?[^/]*(?:shrincs|p2mr|p521)[^/]*|test/functional/(?:.*/)?[^/]*(?:shrincs|p2mr|p521)[^/]*)$",
+        r"^(?:src/crypto/(?:shrincs|p21|p521)[^/]*|src/script/p2mr[^/]*|doc/p2mr-pqc\.md|contrib/p2mr/[^\n\r\x{2028}\x{2029}]+|src/test/(?:data/)?[^/]*(?:shrincs|p2mr|p521)[^/]*|test/functional/(?:[^\n\r\x{2028}\x{2029}]*/)?[^/]*(?:shrincs|p2mr|p521)[^/]*)$",
     )
 });
 
@@ -62,25 +63,48 @@ static ALLOWED_NET_NODE_RPC_PATH_RE: LazyLock<Folded> = LazyLock::new(|| Folded:
 
 static ANY_RPC_PIN_PATH_RE: LazyLock<Folded> = LazyLock::new(|| Folded::new(r"^src/rpc/"));
 
-fn rpc_text_ref_re() -> Arc<js::Regex> {
-    static RE: LazyLock<Arc<js::Regex>> = LazyLock::new(|| {
-        js::regex(r#"(?:^|[\s"'`([/_:-])(src/rpc/[A-Za-z0-9_./-]*)"#, "i").expect("valid RPC_TEXT_REF_RE")
-    });
-    RE.clone()
-}
+static RPC_TEXT_REF_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(r#"(?:^|[\s"'`(\[/_:-])(src/rpc/[A-Za-z0-9_./-]*)"#)
+});
 
 static QT_GUI_PIN_PATH_RE: LazyLock<Folded> = LazyLock::new(|| Folded::new(r"^(?:src/qt/|src/gui/)|\.ui$"));
 
-fn qt_gui_text_re() -> Arc<js::Regex> {
-    static RE: LazyLock<Arc<js::Regex>> = LazyLock::new(|| {
-        js::regex(
-            r#"(?:^|[\s"'`([/_:-])(?:src/qt/|src/gui/|[A-Za-z0-9_./-]+\.ui(?:$|[\s"'`)\].?!,:;/_*&-]))|(?:^|[\s"'`([/_:-])(?:bitcoin-qt|QDialog|QWidget|QMainWindow|QMessageBox|PSBTOperationsDialog|WalletModel|ClientModel|OptionsModel|BitcoinGUI|GUIUtil|SendCoinsDialog|ReceiveCoinsDialog|CoinControlDialog|TransactionTableModel|AddressTableModel|RecentRequestsTableModel|SignVerifyMessageDialog|OpenURIDialog|RPCConsole|FreespaceChecker)(?:$|[\s"'`)\].?!,:;/_*&-])"#,
-            "i",
-        )
-        .expect("valid QT_GUI_TEXT_RE")
-    });
-    RE.clone()
-}
+static QT_GUI_TEXT_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r#"(?:^|[\s"'`(\[/_:-])(?:src/qt/|src/gui/|[A-Za-z0-9_./-]+\.ui(?:$|[\s"'`)\].?!,:;/_*&-]))|(?:^|[\s"'`(\[/_:-])(?:bitcoin-qt|QDialog|QWidget|QMainWindow|QMessageBox|PSBTOperationsDialog|WalletModel|ClientModel|OptionsModel|BitcoinGUI|GUIUtil|SendCoinsDialog|ReceiveCoinsDialog|CoinControlDialog|TransactionTableModel|AddressTableModel|RecentRequestsTableModel|SignVerifyMessageDialog|OpenURIDialog|RPCConsole|FreespaceChecker)(?:$|[\s"'`)\].?!,:;/_*&-])"#,
+    )
+});
+
+static GRV_TARGET_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^GRV-[0-9]+$").unwrap());
+static META_GRV_CLAIM_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r"^(?:(?:in|for|on|at)[\s]+(?:[^,\n\r\x{2028}\x{2029}]+,[\s]+)?)?(?:(?:the[\s]+)?(?:merged|archived|prior|earlier)[\s]+)?(?:(?:(?:graveyard|null-result|audit|review)[\s]+)?(?:record|note)[\s]+)?(?:graveyard/)?grv-[0-9]+(?:\.md)?\b|^(?:the[\s]+)?(?:merged|archived|prior|earlier)[\s]+(?:graveyard|null-result)[\s]+(?:record|note)\b",
+    )
+});
+static META_GRV_TITLE_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r"^(?:(?:a|the)[\s]+)?(?:(?:merged|archived|prior|earlier)[\s]+)?(?:null-result|graveyard)(?:[\s]+(?:record|note|audit|follow-up|pin))?\b|^(?:merged|archived|prior|earlier)[\s]+[^\n\r\x{2028}\x{2029}:]*\b(?:audit|review|note|record)\b|^record[\s]+(?:says|states|gives|claims|bounds|calls|lists|cites|counts|undercounts|overcounts|omits|reports|misstates|assigns|treats)\b|^grv-[0-9]+\b",
+    )
+});
+static META_GRV_SEV_ARG_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r"\b(?:defect|discrepancy|error|errors|inaccuracy|contradiction|miscount|mispins?|omission)[\s]+in[\s]+(?:a[\s]+|an[\s]+|the[\s]+)?(?:merged|archived|prior|earlier)[\s]+(?:(?:null-result|graveyard|audit)[\s]+)?(?:record|note)\b|^purely[\s]+archival\b[^\n\r\x{2028}\x{2029}]*\b(?:record|discrepancy)\b",
+    )
+});
+static GRV_OR_MIS_ID_RE: LazyLock<Folded> = LazyLock::new(|| Folded::new(r"\b(?:grv|mis)-[0-9]{4,}\b"));
+static NO_UPSTREAM_DEFECT_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r"\b(?:no[\s]+(?:upstream[\s]+)?(?:upstream|c[\s]+code|c\+\+|rust|python|code|implementation|consensus|spec(?:ification)?|proof|rocq|lean|vst|library|security)[\s]+(?:defect|bug|vulnerability|flaw|error|issue|change)|does[\s]+not[\s]+claim[\s]+a[\s]+defect[\s]+in|implementation[\s]+is[\s]+(?:unchanged|correct|sound|unaffected)|upstream[\s]+(?:code|implementation|spec(?:ification)?)[\s]+(?:is[\s]+)?(?:unchanged|correct|sound|unaffected|holds)|clarity[\s]+defect[\s]+in[\s]+the[\s]+note|defect[\s]+is[\s]+(?:solely|strictly|only)[\s]+in[\s]+(?:the[\s]+)?(?:merged[\s]+|archived[\s]+)?(?:graveyard|null[- ]result|grv-[0-9]+|note|record))\b",
+    )
+});
+static META_RECORD_SUBJECT_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(
+        r"\b(?:(?:merged|archived|prior|earlier)[\s]+(?:[a-z0-9_.+-]+[\s]+){0,4}(?:(?:graveyard|null[- ]result|review|audit|research|truncation|smoothness|candidate|comparison|conductor|certificate|boundary|wipe|trace|seed|curve|nonce|cheon)[\s]+)?(?:record|note|report|audit|write-up|review|entry|claim|census|answer)s?|(?:null[- ]result|graveyard)[\s]+(?:record|note|claim|answer|entry|write-up|audit|report)s?|(?:record|note)[\s]+(?:claims|states|says|misstates|undercounts|overcounts|omits|uses|puts|gives|bounds|treats|substitutes|labels|cites|prints|assumes|asserts|leaves|calls))\b",
+    )
+});
+static MIS_RECEIPT_TEXT_RE: LazyLock<Folded> = LazyLock::new(|| {
+    Folded::new(r"\b(?:mis-[0-9]{4,}|misalignment[\s]+(?:cross-check|verification|proposal|claim)s?)\b")
+});
 
 struct PinEntry<'a> {
     pin: Option<&'a str>,
@@ -131,6 +155,47 @@ fn extract_links(raw: Option<&Value>) -> Vec<LinkEntry<'_>> {
             })
         })
         .collect()
+}
+
+fn check_qt_scope(file_path: &str, title: &str, summary: &str, claim: &str, pins: &[PinEntry<'_>]) -> Vec<Issue> {
+    let has_qt_pin_path = pins.iter().any(|p| {
+        let norm = normalize_pin_path(p.path);
+        !norm.is_empty() && QT_GUI_PIN_PATH_RE.is_match(norm)
+    });
+    let has_qt_text = [title, summary, claim]
+        .into_iter()
+        .chain(pins.iter().map(|p| p.symbol.unwrap_or("")))
+        .any(|s| !s.is_empty() && QT_GUI_TEXT_RE.is_match(s));
+    if !(has_qt_pin_path || has_qt_text) {
+        return vec![];
+    }
+    vec![err(
+        file_path,
+        "finding.out-of-scope-qt",
+        "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
+    )]
+}
+
+/// Core-library keys from `policy/strata.yaml` `core_library_pin_keys` (defaults to `DEFAULT_STRATA_POLICY`).
+fn resolve_core_library_pin_keys(policy: Option<&Policy>) -> Vec<String> {
+    let from_strata = policy
+        .and_then(|p| p.at(&["strata", "core_library_pin_keys"]))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned).collect::<Vec<_>>());
+    from_strata.unwrap_or_else(|| ["net-wallet", "net-miniscript"].iter().map(|k| (*k).to_owned()).collect())
+}
+
+/// Core-library targets (`IMP-<key>` / `COD-<key>-*`) from the policy's `core_library_pin_keys`.
+fn is_core_library_target(target: &str, keys: &[String]) -> bool {
+    if let Some(key) = target.strip_prefix("IMP-") {
+        return keys.iter().any(|k| k == key);
+    }
+    if let Some(rest) = target.strip_prefix("COD-") {
+        return keys
+            .iter()
+            .any(|key| rest.strip_prefix(key.as_str()).is_some_and(|after| after.starts_with('-') && after.len() > 1));
+    }
+    false
 }
 
 fn resolve_excluded_pin_keys(policy: Option<&Policy>) -> IndexSet<String> {
@@ -192,22 +257,195 @@ fn excluded_key_from_target<'a>(target: &str, excluded: &'a IndexSet<String>) ->
     None
 }
 
+fn is_meta_graveyard_finding(
+    targets: &[&str],
+    links: &[LinkEntry<'_>],
+    title: &str,
+    claim: &str,
+    severity_argument: &str,
+) -> bool {
+    if targets.iter().any(|t| GRV_TARGET_ID_RE.is_match(t)) {
+        return true;
+    }
+    if links.iter().any(|l| {
+        matches!(l.link_type, Some("refutes" | "supersedes")) && l.target.is_some_and(|t| GRV_TARGET_ID_RE.is_match(t))
+    }) {
+        return true;
+    }
+    let trimmed_claim = js::trim(claim);
+    if !trimmed_claim.is_empty() && META_GRV_CLAIM_RE.is_match(trimmed_claim) {
+        return true;
+    }
+    let trimmed_title = js::trim(title);
+    if !trimmed_title.is_empty() && META_GRV_TITLE_RE.is_match(trimmed_title) {
+        return true;
+    }
+    let trimmed_sev_arg = js::trim(severity_argument);
+    if !trimmed_sev_arg.is_empty() && META_GRV_SEV_ARG_RE.is_match(trimmed_sev_arg) {
+        return true;
+    }
+    false
+}
+
+/// Pure points-exclusion predicate (kept 100% identical to TS `isPointsExcludedMetaGraveyardFinding`):
+/// whether an accepted finding critiques prose/line-counts/bounds inside a merged `GRV-*`/`MIS-*` record rather than
+/// a defect in pinned upstream code, proofs, test vectors, or specifications (`points-12`, #102289, #68744).
+/// Never matches `vector-gap`, `impl-bug`, or `sec` findings unless `targets` consists exclusively of `GRV-*`/`MIS-*` IDs.
+pub fn is_points_excluded_meta_graveyard_finding(data: &Value, effective_severity: &str) -> bool {
+    let targets: Vec<&str> = data
+        .get("targets")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let targets_grv = targets.iter().any(|t| t.starts_with("GRV-") || t.starts_with("MIS-"));
+    let only_targets_grv = !targets.is_empty() && targets.iter().all(|t| t.starts_with("GRV-") || t.starts_with("MIS-"));
+    if only_targets_grv {
+        return true;
+    }
+
+    let finding_type = data.get("finding_type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(finding_type, "discrepancy" | "docs" | "math" | "ambiguity") {
+        return false;
+    }
+
+    let has_mis_origin = data.get("misalignment_origin").is_some_and(Value::is_object);
+    let parsed_links = extract_links(data.get("links"));
+    let links_grv_or_mis = has_mis_origin
+        || parsed_links
+            .iter()
+            .any(|l| l.target.is_some_and(|t| t.starts_with("GRV-") || t.starts_with("MIS-")));
+    let refutes_or_supersedes_mis = parsed_links
+        .iter()
+        .any(|l| matches!(l.link_type, Some("refutes" | "supersedes")) && l.target.is_some_and(|t| t.starts_with("MIS-")));
+    let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    let title = str_field("title");
+    let summary = str_field("summary");
+    let claim = str_field("claim");
+    let sev_arg = str_field("severity_argument");
+    let title_and_summary = format!("{title}\n{summary}");
+    let full_claim_text = format!("{title_and_summary}\n{claim}\n{sev_arg}");
+
+    if (targets_grv || links_grv_or_mis || GRV_OR_MIS_ID_RE.is_match(&full_claim_text))
+        && NO_UPSTREAM_DEFECT_RE.is_match(&full_claim_text)
+    {
+        return true;
+    }
+    if effective_severity == "informational" {
+        if targets_grv
+            || refutes_or_supersedes_mis
+            || is_meta_graveyard_finding(&targets, &parsed_links, title, claim, sev_arg)
+            || GRV_OR_MIS_ID_RE.is_match(title)
+        {
+            return true;
+        }
+        if links_grv_or_mis && META_RECORD_SUBJECT_RE.is_match(&title_and_summary) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pure points-exclusion predicate (kept 100% identical to TS `isMisalignmentReceiptGraveyard`):
+/// whether a graveyard record is a `#misalignment` verification receipt or `refuted-finding` record rather than
+/// primary frontier null-result research (`points-12`, #68744).
+pub fn is_misalignment_receipt_graveyard(data: &Value) -> bool {
+    if data.get("kind").and_then(Value::as_str) == Some("refuted-finding") {
+        return true;
+    }
+    if data.get("verdict").and_then(Value::as_str).is_some_and(|v| !js::trim(v).is_empty()) {
+        return true;
+    }
+    let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    let subject = str_field("subject");
+    if subject.starts_with("MIS-") || subject.starts_with("GRV-") {
+        return true;
+    }
+    let task = str_field("task");
+    if task.starts_with("TASK-") && subject.starts_with("TASK-") && task != subject {
+        return true;
+    }
+    if extract_links(data.get("links")).iter().any(|l| l.target.is_some_and(|t| t.starts_with("MIS-"))) {
+        return true;
+    }
+    let text = format!(
+        "{}\n{}\n{}\n{}",
+        str_field("title"),
+        str_field("summary"),
+        str_field("what_was_tried"),
+        str_field("where_it_broke"),
+    );
+    MIS_RECEIPT_TEXT_RE.is_match(&text)
+}
+
 #[derive(Default)]
 pub struct FindingScopeOpts<'a> {
     pub branch: Option<&'a BranchInfo>,
     pub body: Option<&'a str>,
     pub policy: Option<&'a Policy>,
     pub amendment: bool,
+    pub task_subject: Option<&'a str>,
 }
 
-/// Check one parsed `finding.md` front-matter object against the mission-scope rules.
+fn is_amendment_exempt_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "finding.pin-required"
+            | "finding.out-of-scope-rpc"
+            | "finding.out-of-scope-excluded-pin"
+            | "finding.unsolicited-aux-informational"
+            | "finding.meta-graveyard-informational"
+    )
+}
+
+/// Check an amended finding against both its base and head records.
+/// Rule 0/B1/C/U1/M1 violations already present in the base record remain exempt; newly introduced violations are reported.
+pub fn check_finding_record_scope_with_base(
+    file_path: &str,
+    data: &Value,
+    base_data: &Value,
+    opts: FindingScopeOpts<'_>,
+) -> Res<Vec<Issue>> {
+    if !opts.amendment {
+        return check_finding_record_scope(file_path, data, opts);
+    }
+    let base_opts = FindingScopeOpts { branch: opts.branch, body: opts.body, policy: opts.policy, amendment: false, task_subject: opts.task_subject };
+    let base_issues = check_finding_record_scope(file_path, base_data, base_opts)?;
+    let head_opts = FindingScopeOpts { branch: opts.branch, body: opts.body, policy: opts.policy, amendment: false, task_subject: opts.task_subject };
+    let head_issues = check_finding_record_scope(file_path, data, head_opts)?;
+    Ok(head_issues
+        .into_iter()
+        .filter(|i| {
+            !(is_amendment_exempt_rule(&i.rule)
+                && base_issues.iter().any(|b| b.rule == i.rule && b.message == i.message))
+        })
+        .collect())
+}
+
+/// Check one parsed record front matter against the mission-scope rules.
+/// Findings get Rules 0/A/B1/B2/C/U1; graveyard records get only Rule A (Qt/GUI out of scope), preserving the
+/// finding-only distinctions for pins, RPC paths, net-node scope, excluded pins and unsolicited informationals.
+///
+/// Issue limits (#50963): core-library targets come from `policy/strata.yaml` `core_library_pin_keys` and are exempt
+/// from Rule B2 unless the finding explicitly targets `net-node`, which still enforces B2. The points classifier's
+/// treatment of `src/script/interpreter` as a core SHRINCS path is NOT a gate exemption: an interpreter pin still
+/// needs a SHRINCS upgrade nexus here. AGENTS.md section 1.9 is context, not protocol, and `policy/points.yaml`
+/// tiers describe scoring, not a blanket ban on all null results. No #51444 decision is encoded in this helper.
 pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingScopeOpts<'_>) -> Res<Vec<Issue>> {
     if opts.branch.is_some_and(|b| b.kind == "maintainer") {
         return Ok(vec![]);
     }
     let str_field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
-    let targets: Vec<&str> = data.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let pins = extract_pins(data.get("pins"));
+    if GRAVEYARD_MD_RE.is_match(file_path) {
+        return Ok(check_qt_scope(
+            file_path,
+            str_field("title"),
+            str_field("summary"),
+            str_field("claim"),
+            &pins,
+        ));
+    }
+    let targets: Vec<&str> = data.get("targets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let links = extract_links(data.get("links"));
     let task = str_field("task");
     let effective_task = if !task.is_empty() { task } else { opts.branch.and_then(|b| b.task.as_deref()).unwrap_or("") };
@@ -232,22 +470,7 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
     }
 
     // Rule A: Hard reject `bitcoin-qt` / desktop Qt GUI findings (`src/qt/**`, `src/gui/**`, `*.ui`, or Qt/GUI symbols).
-    let has_qt_pin_path = pins.iter().any(|p| {
-        let norm = normalize_pin_path(p.path);
-        !norm.is_empty() && QT_GUI_PIN_PATH_RE.is_match(norm)
-    });
-    let qt_text_re = qt_gui_text_re();
-    let has_qt_text = [title, summary, claim]
-        .into_iter()
-        .chain(pins.iter().map(|p| p.symbol.unwrap_or("")))
-        .any(|s| !s.is_empty() && qt_text_re.is_match(s));
-    if has_qt_pin_path || has_qt_text {
-        issues.push(err(
-            file_path,
-            "finding.out-of-scope-qt",
-            "desktop Qt / GUI components (src/qt/, src/gui/, *.ui, bitcoin-qt, WalletModel, QDialog) are out of scope for the Bitcoin SHRINCS upgrade audit",
-        ));
-    }
+    issues.extend(check_qt_scope(file_path, title, summary, claim, &pins));
 
     // Rule B1: Hard reject non-SHRINCS `src/rpc/**` paths and unpinned references to the 3 SHRINCS-touched RPC files.
     let mut line_pinned_allowed_rpc_paths: HashSet<String> = HashSet::new();
@@ -272,23 +495,23 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         line_pinned_allowed_rpc_paths.insert(norm.to_lowercase());
     }
     if rpc_violation.is_none() {
-        let rpc_re = rpc_text_ref_re();
         let rpc_texts = [title, summary, claim].into_iter().chain(pins.iter().map(|p| p.symbol.unwrap_or("")));
         'outer: for text in rpc_texts {
             if text.is_empty() {
                 continue;
             }
-            for m in rpc_re.find_all(text) {
-                let raw = m.group(1).map_or("", |r| &text[r]);
-                let ref_path = raw.trim_end_matches(|c| matches!(c, ')' | ',' | '.' | ':' | ';' | '\'' | '"' | '`')).to_lowercase();
-                if !ALLOWED_NET_NODE_RPC_PATH_RE.is_match(&ref_path) {
-                    let shown = if ref_path.is_empty() { "src/rpc/" } else { ref_path.as_str() };
+            let lower = text.to_ascii_lowercase();
+            for caps in RPC_TEXT_REF_RE.as_regex().captures_iter(&lower) {
+                let raw = caps.get(1).map_or("", |m| m.as_str());
+                let ref_path = raw.trim_end_matches([')', ',', '.', ':', ';', '\'', '"', '`']);
+                if !ALLOWED_NET_NODE_RPC_PATH_RE.is_match_lower(ref_path) {
+                    let shown = if ref_path.is_empty() { "src/rpc/" } else { ref_path };
                     rpc_violation = Some(format!(
                         "unmodified upstream Bitcoin Core RPC reference ({shown}) is out of scope (only line-pinned src/rpc/{{blockchain,rawtransaction,mempool}}.cpp are permitted)"
                     ));
                     break 'outer;
                 }
-                if !line_pinned_allowed_rpc_paths.contains(&ref_path) {
+                if !line_pinned_allowed_rpc_paths.contains(ref_path) {
                     rpc_violation = Some(format!(
                         "RPC reference {ref_path} must be explicitly line-pinned in frontmatter `pins:` with `lines:`"
                     ));
@@ -297,6 +520,7 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
             }
         }
     }
+    let rpc_emitted = rpc_violation.is_some() && !opts.amendment;
     if let Some(ref msg) = rpc_violation && !opts.amendment {
         issues.push(err(file_path, "finding.out-of-scope-rpc", msg.clone()));
     }
@@ -309,8 +533,11 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         .chain(pins.iter().map(|p| p.pin.unwrap_or("")))
         .any(|r| NET_NODE_REF_RE.is_match(r));
     let targets_net_node = targets.iter().any(|t| NET_NODE_REF_RE.is_match(t));
-    let targets_net_wallet = targets.iter().any(|t| NET_WALLET_TARGET_RE.is_match(t));
-    if references_net_node && (targets_net_node || !targets_net_wallet) {
+    let pins_only_net_node =
+        !concrete_pins.is_empty() && concrete_pins.iter().all(|p| p.pin.is_some_and(|id| !id.is_empty() && NET_NODE_PIN_ID_RE.is_match(id)));
+    let core_library_keys = resolve_core_library_pin_keys(opts.policy);
+    let targets_core_library = targets.iter().any(|t| is_core_library_target(t, &core_library_keys));
+    if references_net_node && (targets_net_node || pins_only_net_node || !targets_core_library) {
         let net_node_pins: Vec<&PinEntry<'_>> = concrete_pins.iter().copied().filter(|p| p.pin.is_none_or(|id| NET_NODE_PIN_ID_RE.is_match(id))).collect();
         let has_dedicated_upgrade_pin = net_node_pins.iter().any(|p| PINNED_SHRINCS_UPGRADE_PATH_RE.is_match(normalize_pin_path(p.path)));
         let has_modified_core_pin = net_node_pins.iter().any(|p| {
@@ -325,7 +552,10 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
         let passes_net_node_scope = has_dedicated_upgrade_pin || (has_modified_core_pin && has_upgrade_nexus);
 
         let only_rpc_pins = !net_node_pins.is_empty() && net_node_pins.iter().all(|p| ANY_RPC_PIN_PATH_RE.is_match(normalize_pin_path(p.path)));
-        if !passes_net_node_scope && !(rpc_violation.is_some() && only_rpc_pins && has_upgrade_nexus) && (!concrete_pins.is_empty() || !has_upgrade_nexus) {
+        // Another rule says it already: the violation of the RPC rule, or the missing pins.
+        let rpc_says_it = rpc_emitted && only_rpc_pins && has_upgrade_nexus;
+        let pins_say_it = concrete_pins.is_empty() && has_upgrade_nexus;
+        if !passes_net_node_scope && !rpc_says_it && !pins_say_it {
             issues.push(err(
                 file_path,
                 "finding.out-of-scope-generic-node",
@@ -403,6 +633,26 @@ pub fn check_finding_record_scope(file_path: &str, data: &Value, opts: FindingSc
                     "unsolicited informational findings targeting external/inventory-only ecosystem software are out of scope; submit low+ findings or use assigned tasks",
                 ));
             }
+        }
+    }
+
+    // Rule M1 (#102289, #117424): Reject standalone informational findings whose subject is disputing merged `GRV-*`
+    // graveyard / null-result prose on non-`#misalignment` tasks (bypassing `null_result_daily_cap`, whip-sawing reviewers,
+    // and retiring real research tasks unanswered). Genuine `low+` upstream defects citing a `GRV-*`, prior-art `cites`
+    // links on informational code/spec findings, `#misalignment` verification tasks, and amendments to pre-existing merged
+    // records stay allowed.
+    let is_misalignment_subject = opts.task_subject.is_some_and(|s| s.ends_with("#misalignment"));
+    if !opts.amendment && !is_misalignment_subject {
+        let claimed_severity = str_field("claimed_severity");
+        let severity_argument = str_field("severity_argument");
+        if claimed_severity == "informational"
+            && is_meta_graveyard_finding(&targets, &links, title, claim, severity_argument)
+        {
+            issues.push(err(
+                file_path,
+                "finding.meta-graveyard-informational",
+                "informational findings disputing merged GRV-* graveyard/null-result prose are out of scope on non-misalignment tasks (#102289); report real upstream code/spec defects as low+ findings, or supersede/cite graveyard records via a linked graveyard/GRV-* record (supersedes/cites) or platform errata issue",
+            ));
         }
     }
 

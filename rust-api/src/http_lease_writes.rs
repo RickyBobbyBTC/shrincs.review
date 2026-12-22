@@ -1,4 +1,4 @@
-//! Lease commands. Mirrors api/src/http-lease-writes.ts.
+//! Lease commands.
 //! Sweeps, ownership checks and writes happen while the request holds the writer. Only `submit` lets go of it, during its call.
 use crate::{
     app::{Route, mutation, person_limit}, auth::Auth, context::{CallError, Ctx}, http_boundary::TaskRequest,
@@ -22,18 +22,22 @@ pub const ROUTES: &[Route] = &[
     mutation("POST", "/api/v1/ids/reserve", Contributor, reserve),
 ];
 
+fn is_patron_bot(a: &Auth) -> bool {
+    a.session.channel == crate::auth::PATRON_BOT_CHANNEL
+}
+
 fn next(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     if !is_schnitzel(ctx, a.person)? {
         let gap = person_limit(ctx, a.person, "next_task_min_interval_seconds", ctx.policy.rate("next_task_min_interval_seconds", 10.0))?;
         ctx.app.limiter.lock().interval(&format!("next:{}", a.person), gap * 1000.0, ctx.now(), "next-task-interval")?;
     }
     sweep_if_stale(ctx)?;
-    leases::next_task(ctx, a.person, body, &c.request_id)
+    leases::next_task_for_channel(ctx, a.person, body, &c.request_id, is_patron_bot(a))
 }
 
 fn claim(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     sweep_if_stale(ctx)?;
-    leases::claim_task(ctx, a.person, body, &c.request_id)
+    leases::claim_task_for_channel(ctx, a.person, body, &c.request_id, is_patron_bot(a))
 }
 
 fn reserve_task(ctx: &Ctx, a: &Auth, body: &Object, _: &TaskRequest) -> Res<Value> {
@@ -42,12 +46,12 @@ fn reserve_task(ctx: &Ctx, a: &Auth, body: &Object, _: &TaskRequest) -> Res<Valu
         ctx.app.limiter.lock().take(&format!("reserve:{}", a.person), per_hour, per_hour / 3_600_000.0, ctx.now(), "lease-reservation-rate")?;
     }
     sweep_if_stale(ctx)?;
-    leases::reserve_task(ctx, a.person, body)
+    leases::reserve_task_for_channel(ctx, a.person, body, is_patron_bot(a))
 }
 
 fn confirm_reservation(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
     sweep_if_stale(ctx)?;
-    leases::confirm_reservation(ctx, a.person, body, &c.request_id)
+    leases::confirm_reservation_for_channel(ctx, a.person, body, &c.request_id, is_patron_bot(a))
 }
 
 fn cancel_reservation(ctx: &Ctx, a: &Auth, _: &Object, c: &TaskRequest) -> Res<Value> {
@@ -104,15 +108,55 @@ fn backfill_pull(ctx: &Ctx, person: i64, lease: &str, pr: i64) -> Res {
         Err(CallError::NotPorted(what)) => return Err(Error::NotPorted(what)),
         _ => return Ok(()),
     };
-    let author = match &pull["author_id"] { Value::Null => person, v => v.as_i64().unwrap_or(0) };
-    if author == person {
+    if pull["author_id"].as_i64().filter(|&n| n > 0) == Some(person) {
         ctx.db.run(
-            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, author, lease, ctx.now_iso()],
+            "INSERT OR IGNORE INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'open', NULL, ?, ?)", params![pr, person, lease, ctx.now_iso()],
         )?;
     }
     Ok(())
 }
 
 fn reserve(ctx: &Ctx, a: &Auth, body: &Object, c: &TaskRequest) -> Res<Value> {
-    leases::reserve_ids(ctx, a.person, body, &c.request_id)
+    leases::reserve_ids_for_channel(ctx, a.person, body, &c.request_id, is_patron_bot(a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        checker::loader,
+        context::{ApiConfig, ApiSecrets, App, Content, DiskLoader, Flags, Host, Outbound},
+        db::{Db, open_db},
+    };
+    use std::sync::Arc;
+
+    struct Clock;
+    impl Host for Clock {
+        fn now(&self) -> i64 { 1_797_300_000_000 }
+        fn random(&self) -> f64 { 0.0 }
+        fn random_bytes(&self, n: usize) -> Vec<u8> { vec![0; n] }
+    }
+    struct PullStub(Value);
+    impl Outbound for PullStub {
+        fn call(&self, dep: &str, function: &str, _: &[Value]) -> Result<Value, CallError> {
+            assert_eq!((dep, function), ("pullReader", "pull"));
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn backfill_pull_fails_closed_when_author_id_is_missing_or_mismatched() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let content = Content { policy: loader::load_policy(root).unwrap().into(), governance: loader::load_governance(root).unwrap().into(), repo: None, repo_root: "".into() };
+        for (author, want_rows) in [(Value::Null, 0), (json!(0), 0), (json!(-1), 0), (json!(999), 0), (json!(42), 1)] {
+            let app = Arc::new(App::new(
+                Box::new(Clock), Box::new(PullStub(json!({ "state": "open", "author_id": author }))), Box::new(DiskLoader),
+                ApiConfig::default(), ApiSecrets::default(), Flags::default(), content.clone(),
+            ));
+            let db = open_db(None).unwrap();
+            let ctx = app.ctx(Db::hold(&db));
+            backfill_pull(&ctx, 42, "LSE-1", 555).unwrap();
+            assert_eq!(ctx.db.count("SELECT COUNT(*) FROM prs WHERE pr = 555", []).unwrap(), want_rows, "author={author}");
+        }
+    }
 }

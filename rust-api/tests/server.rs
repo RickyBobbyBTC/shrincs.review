@@ -1,5 +1,5 @@
 //! The whole server over HTTP, with fake GitHub and Lambda on 127.0.0.1: startup, shutdown, and what the traces cannot show,
-//! because they hold one request at a time. The cases of api/test/server-lifecycle.test.ts, server-runtime and http-abort are here.
+//! because they hold one request at a time.
 mod common;
 use common::{Answer, Fake, Temp, content_tree, ok, status, tarball, wait};
 use reqwest::{Method, Response};
@@ -45,7 +45,16 @@ async fn outside(w: Arc<World>) -> Fake {
                 let day = |d: &str| json!({ "contributionDays": [{ "date": d, "contributionCount": 4 }] });
                 ok(json!({ "data": { "u": { "databaseId": 1000 + n, "login": format!("user-{n}"), "createdAt": "2015-01-01T00:00:00Z", "contributionsCollection": { "contributionCalendar": { "weeks": [day("2026-06-01"), day("2026-08-01"), day("2026-10-01")] } } } } }))
             }
-            (p, _) if p.starts_with("/2015-03-31/functions/broker/") => ok(json!({ "token": "ghs", "expires_at": "2099-01-01T00:00:00Z", "permissions": { "issues": "write" } })),
+            (p, _) if p.starts_with("/2015-03-31/functions/broker/") => {
+                let action = r.json()["action"].as_str().unwrap_or("token").to_owned();
+                match action.as_str() {
+                    "capabilities" => ok(json!({ "issues_write": true })),
+                    "search-open-issues" => if w.silent.load(Ordering::SeqCst) { Answer::Hang } else { ok(json!({ "issues": [] })) },
+                    "create-issue" => if w.silent.load(Ordering::SeqCst) { Answer::Hang } else { ok(json!({ "number": 1, "html_url": "https://github.com/shrincsnet/shrincs.review/issues/1" })) },
+                    "comment-issue" => if w.silent.load(Ordering::SeqCst) { Answer::Hang } else { ok(json!({ "html_url": "https://github.com/shrincsnet/shrincs.review/issues/1#issuecomment-1" })) },
+                    _ => ok(json!({ "token": "ghs", "expires_at": "2099-01-01T00:00:00Z", "permissions": { "issues": "write" } })),
+                }
+            }
             (p, _) if p.starts_with("/2015-03-31/functions/reviewer/") => status(202),
             (_, Some("commits/main")) => ok(json!({ "sha": main.map_or(A.to_owned(), |m| m.0), "commit": { "committer": { "date": "2026-12-14T00:00:00Z" } } })),
             (_, Some(p)) if p.starts_with("commits/") => ok(json!({ "sha": &p[8..] })),
@@ -536,7 +545,7 @@ async fn a_disabled_filer_returns_an_explicit_manual_receipt() {
     assert!(check_url.starts_with("https://github.com/shrincsnet/shrincs.review/issues?q="), "{body}");
     assert!(body["operator_step"].as_str().unwrap().contains(check_url), "{body}");
     assert!(body["report"].as_str().unwrap().starts_with("BUG-"), "{body}");
-    assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual" })]);
+    assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual-local" })]);
     api.stop().await;
 }
 
@@ -558,7 +567,7 @@ async fn a_report_is_kept_when_github_does_not_answer() {
     assert!(step.contains(check_url) && step.contains("fresh Idempotency-Key") && step.contains("replays this receipt"), "{body}");
     // The client gives up after 8 s. The answer comes after the report is written, which on a busy disk took another second.
     assert!((7_500..9_000).contains(&cut.as_millis()) && t.elapsed() < Duration::from_secs(12), "{cut:?}, {:?}", t.elapsed());
-    assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual" })]);
+    assert_eq!(api.rows("SELECT outcome FROM bug_reports"), [json!({ "outcome": "manual-local" })]);
     api.stop().await;
 }
 
@@ -711,6 +720,70 @@ async fn reads_that_have_to_write() {
     Arc::into_inner(api).unwrap().stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_sqlite_writer_before_reservation_is_retryable() {
+    let mut api = Start::new(1).go().await;
+    let token = api.sign_in().await;
+    let server = api.server.upgrade().unwrap();
+    server.writer.lock().busy_timeout(Duration::from_millis(50)).unwrap();
+    let other = rusqlite::Connection::open(api.tmp.join("api.sqlite")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let next = || api.http.post(format!("http://{}/api/v1/leases/next", api.addr)).bearer_auth(&token)
+        .header("idempotency-key", "retry-busy-next").header("content-type", "application/json").body(json!({"agent": agent("")["agent"]}).to_string());
+    let (status, body) = answer(next().send().await.unwrap()).await;
+    assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    assert_eq!(body["retry_after"], 5);
+    // Submissions reserve the key separately before an outbound call, unlike next-task.
+    let (status, body) = api.post("/api/v1/leases/LSE-000001/submissions", Some(&token), json!({"pr": 1})).await;
+    assert_eq!((status, body["reason"].as_str()), (503, Some("writes-overloaded")), "{body}");
+    let (_, state) = answer(api.get("/api/v1/status").await).await;
+    assert_eq!(state["components"][1]["state"], "degraded");
+    assert!(api.rows("SELECT key FROM idempotency WHERE key = 'retry-busy-next'").is_empty());
+    other.execute_batch("ROLLBACK").unwrap();
+    let (status, body) = answer(next().send().await.unwrap()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(api.rows("SELECT id FROM leases").len(), 1);
+    drop(server);
+    api.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_refusal_reaches_both_status_pages_even_when_cached() {
+    use shrincs_api::turns::Class;
+    let mut api = Start::new(1).set("MAX_CONNECTIONS", "64").go().await;
+    let token = api.sign_in().await;
+    let lease = claim(&api, &token, 0).await;
+    let server = api.server.upgrade().unwrap();
+    let pages = [("/api/v1/status", "/components"), ("/api/v1/status/live", "/service/components")];
+    for (path, pointer) in pages {
+        assert_eq!(answer(api.get(path).await).await.1.pointer(pointer).unwrap()[0]["state"], "ok");
+    }
+    for (class, paths) in [
+        (Class::Assign, vec!["leases/next".to_owned(), "leases/claim".to_owned()]),
+        (Class::Quick, vec![format!("leases/{lease}/heartbeat"), format!("leases/{lease}/notes"), format!("leases/{lease}/release"), "ids/reserve".into()]),
+        (Class::Other, vec![format!("leases/{lease}/submissions"), "reports/prior-work".into(), "reports/bug".into(), "auth/device/start".into()]),
+    ] {
+        let _slots: Vec<_> = std::iter::from_fn(|| server.turns.admit(class)).collect();
+        for path in paths {
+            let auth = (!path.starts_with("auth/")).then_some(token.as_str());
+            let r = api.request(Method::POST, &format!("/api/v1/{path}"), auth, Some(json!({}))).send().await.unwrap();
+            let after = r.headers().get("retry-after").and_then(|h| h.to_str().ok()).unwrap_or("");
+            assert!(matches!(after, "15" | "20"), "{path}: expected adaptive retry-after 15..=20, got {after:?} ({})", r.status());
+            let (code, body) = answer(r).await;
+            assert_eq!((code, body["reason"].as_str()), (503, Some("writes-overloaded")), "{path}: {body}");
+        }
+    }
+    for (path, pointer) in pages {
+        let (_, body) = answer(api.get(path).await).await;
+        assert_eq!(body.pointer(if path.ends_with("/live") { "/service/mode" } else { "/mode" }).unwrap(), "normal");
+        for component in &body.pointer(pointer).unwrap().as_array().unwrap()[..2] {
+            assert_eq!(component["state"], "degraded", "{path}: {component}");
+        }
+    }
+    drop(server);
+    api.stop().await;
+}
+
 /// Above the bound a write is refused at once and has done nothing. Reads and the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_queue_for_the_writer() {
@@ -735,7 +808,7 @@ async fn a_full_queue_for_the_writer() {
     for n in notes {
         match n.await.unwrap() {
             (200, None, _) => written += 1,
-            (503, Some(after), at) => assert!(after == "5" && at < freed, "{after} {at:?}"),
+            (503, Some(after), at) => assert!(matches!(after.as_str(), "15" | "20") && at < freed, "{after} {at:?}"),
             other => panic!("{other:?}"),
         }
     }
@@ -774,6 +847,68 @@ async fn the_first_snapshot_is_built_at_the_start() {
     assert_eq!(api.alerts(), [""; 0]);
     drop(server);
     api.stop().await;
+}
+
+/// Cached snapshots answer conditional GET with 304; plain and gzip share the validator, with and without read workers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_answers_conditional_get_with_304() {
+    for workers in [None, Some("0")] {
+        let start = Start::new(0);
+        let mut api = match workers { Some(v) => start.set("READ_WORKERS", v).go().await, None => start.go().await };
+        let first = api.get("/api/v1/snapshot").await;
+        assert_eq!(first.status().as_u16(), 200, "{workers:?}");
+        let etag = first.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(etag.starts_with("W/\"") && etag.len() == 68 && etag.ends_with('"'), "{workers:?} {etag}");
+        let cache_control = first.headers()["cache-control"].to_str().unwrap();
+        assert!(cache_control.starts_with("public, max-age="), "{cache_control}");
+        if workers.is_none() {
+            let max_age: i64 = cache_control.strip_prefix("public, max-age=").unwrap().parse().unwrap();
+            assert!((30..=60).contains(&max_age), "{cache_control}");
+        }
+        let body = first.bytes().await.unwrap();
+        if workers.is_none() {
+            let zipped = api.request(Method::GET, "/api/v1/snapshot", None, None).header("accept-encoding", "gzip").send().await.unwrap();
+            assert_eq!(zipped.headers()["etag"].to_str().unwrap(), etag);
+            assert_eq!(zipped.headers()["content-encoding"].to_str().unwrap(), "gzip");
+        }
+        let listed = format!("\"other\", {etag}");
+        for header in [etag.as_str(), listed.as_str(), "*"] {
+            let cached = api.request(Method::GET, "/api/v1/snapshot", None, None).header("if-none-match", header).send().await.unwrap();
+            assert_eq!(cached.status().as_u16(), 304, "{workers:?} {header}");
+            assert_eq!(cached.headers()["etag"].to_str().unwrap(), etag);
+            assert!(cached.headers().get("content-encoding").is_none());
+            assert!(cached.bytes().await.unwrap().is_empty());
+        }
+        if workers.is_none() {
+            let zipped = api.request(Method::GET, "/api/v1/snapshot", None, None).header("accept-encoding", "gzip").header("if-none-match", &etag).send().await.unwrap();
+            assert_eq!(zipped.status().as_u16(), 304);
+            assert!(zipped.headers().get("content-encoding").is_none());
+            assert!(zipped.bytes().await.unwrap().is_empty());
+        }
+        let mismatch = api.request(Method::GET, "/api/v1/snapshot", None, None).header("if-none-match", "\"other\"").send().await.unwrap();
+        assert_eq!(mismatch.status().as_u16(), 200);
+        assert_eq!(mismatch.headers()["etag"].to_str().unwrap(), etag);
+        assert_eq!(mismatch.bytes().await.unwrap(), body);
+
+        // Compact `/api/v1/snapshot/site` serves from the same SnapshotService with its own ETag and no `follow_ups`.
+        let site_first = api.get("/api/v1/snapshot/site").await;
+        assert_eq!(site_first.status().as_u16(), 200, "{workers:?}");
+        let site_etag = site_first.headers()["etag"].to_str().unwrap().to_owned();
+        assert!(site_etag.starts_with("W/\"") && site_etag.len() == 68 && site_etag.ends_with('"'), "{workers:?} {site_etag}");
+        assert_ne!(site_etag, etag, "{workers:?}");
+        let site_body = site_first.bytes().await.unwrap();
+        let site_json: serde_json::Value = serde_json::from_slice(&site_body).unwrap();
+        assert_eq!(site_json["schema"], "shrincs-api-snapshot/1");
+        assert!(site_json.get("follow_ups").is_none());
+        let site_cached = api.request(Method::GET, "/api/v1/snapshot/site", None, None).header("if-none-match", &site_etag).send().await.unwrap();
+        assert_eq!(site_cached.status().as_u16(), 304, "{workers:?}");
+        if workers.is_none() {
+            let site_zipped = api.request(Method::GET, "/api/v1/snapshot/site", None, None).header("accept-encoding", "gzip").send().await.unwrap();
+            assert_eq!(site_zipped.headers()["etag"].to_str().unwrap(), site_etag);
+            assert_eq!(site_zipped.headers()["content-encoding"].to_str().unwrap(), "gzip");
+        }
+        api.stop().await;
+    }
 }
 
 /// Whoever waits for a snapshot holds no reader: the other reads go on while it is built.
@@ -840,6 +975,7 @@ async fn writes_leave_a_quarter_of_the_connections() {
 }
 
 /// A probe above its rate is refused without the database.
+#[allow(clippy::await_holding_lock)] // The point: a probe is answered while somebody holds it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limited_probe_waits_for_nothing() {
     let mut api = Start::new(0).go().await;
@@ -1102,7 +1238,8 @@ async fn mcp_without_the_writer() {
         ] {
             let write = body.contains("report_bug");
             work.push(call(None, body.clone()));
-            if !write && n % 4 == 0 { work.push(call(Some(&token), body)) }
+            // A signed-in caller has one MCP burst a minute whatever the address (#59570): 15 calls here and the 2 writes below stay inside it.
+            if !write && n % 8 == 0 { work.push(call(Some(&token), body)) }
         }
     }
     for (n, w) in work.into_iter().map(tokio::spawn).collect::<Vec<_>>().into_iter().enumerate() {
@@ -1276,7 +1413,7 @@ async fn a_shutdown_cuts_what_has_not_written_and_finishes_what_has_begun() {
 }
 
 /// An import in the middle of its transaction ends, whole, before the database closes.
-/// api/test/http-boundary.test.ts: a shutdown during the upload of an MCP call is answered in the form of MCP.
+/// A shutdown during the upload of an MCP call is answered in the form of MCP.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shutdown_during_an_mcp_upload() {
     let mut api = Start::new(0).go().await;
@@ -1388,4 +1525,140 @@ async fn the_binary_exits_on_sigterm() {
     // A configuration that would reach the world does not start.
     let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_shrincs-api")).env_clear().envs(&s.env).env("GITHUB_API_BASE", "https://api.github.com").output().await.unwrap();
     assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).trim()), (Some(1), "task api failed to start: GITHUB_API_BASE is not on 127.0.0.1: set ALLOW_REAL_CLIENTS=1 to allow that"));
+}
+
+/// The state of a database file and of the content directory at this moment, as the end of the process leaves them.
+fn as_if_killed(from: &Temp) -> Temp {
+    let to = Temp::new();
+    for f in std::fs::read_dir(&from.0).unwrap().flatten().map(|f| f.file_name()) {
+        assert!(std::process::Command::new("cp").arg("-a").arg(from.0.join(&f)).arg(&to.0).status().unwrap().success());
+    }
+    to
+}
+
+/// An import is one transaction. Until its COMMIT everybody reads the rows and the content of before, every write waits for it, also
+/// that of an operator's command in another process, and a process that ends leaves nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_one_transaction() {
+    const OLD: &str = "Curate concept nodes for one-time signatures";
+    let (inside, go) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let s = settled();
+    std::fs::write(s.tmp.join("rel/content/tasks/TASK-000002.md"), std::fs::read_to_string(common::fixture().join("tasks/TASK-000002.md")).unwrap()).unwrap();
+    let (i, g) = (inside.clone(), go.clone());
+    // All rows of the import are written when its entry in the audit log is: there it stops.
+    let api = Arc::new(s.ready(move |s| {
+        let (i, g) = (i.clone(), g.clone());
+        let c = s.writer.lock();
+        c.create_scalar_function("hold", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+            i.store(true, Ordering::SeqCst);
+            while !g.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+            Ok(1)
+        }).unwrap();
+        c.execute_batch("CREATE TEMP TRIGGER held BEFORE INSERT ON main.audit WHEN NEW.op = 'content.sync' AND NEW.new_state = 'imported' BEGIN SELECT hold(); END").unwrap();
+    }).await);
+    let token = api.sign_in().await;
+    let (status, body) = api.post("/api/v1/leases/claim", Some(&token), agent("TASK-000002")).await;
+    assert_eq!(status, 200, "{body}");
+    let lease = body["lease"]["id"].as_str().unwrap().to_owned();
+    let posted = "SELECT COUNT(*) AS n FROM ledger";
+    assert_eq!(api.rows(posted), [json!({ "n": 0 })]);
+
+    // New content: the task under that lease has another title, there is one more, and the first sync pays for the findings.
+    let t = Temp::new();
+    let tree = t.join("tree");
+    common::copy(&api.tmp.join("rel/content"), &tree);
+    let text = std::fs::read_to_string(tree.join("tasks/TASK-000002.md")).unwrap();
+    assert!(text.contains(OLD));
+    std::fs::write(tree.join("tasks/TASK-000002.md"), text.replace(OLD, "Another title")).unwrap();
+    std::fs::write(tree.join("tasks/TASK-000950.md"), text.replace("TASK-000002", "TASK-000950").replace(OLD, "One more")).unwrap();
+    let tar = common::tar_of(&tree, &format!("o-r-{}", &B[..7]));
+    *api.world.main.lock().unwrap() = Some((B.into(), tar.clone()));
+    assert_eq!(api.event(json!({ "type": "push", "ref": "refs/heads/main", "after": B })).await.0, 200);
+    wait(|| inside.load(Ordering::SeqCst)).await;
+
+    // Readers: the rows and the content of before.
+    let (_, seen) = answer(api.get("/api/v1/tasks/TASK-000002").await).await;
+    assert_eq!(seen["title"], OLD);
+    assert_eq!(api.get("/api/v1/tasks/TASK-000950").await.status(), 404);
+    assert!(!api.server.upgrade().unwrap().app.content.read().repo_root.contains(B));
+    // Writers: a note on the lease of the task that the import has changed, and a pause from another process.
+    let note = tokio::spawn({
+        let (api, token, lease) = (api.clone(), token.clone(), lease.clone());
+        async move { api.post(&format!("/api/v1/leases/{lease}/notes"), Some(&token), json!({ "type": "progress", "text": "Written while an import holds the writer." })).await }
+    });
+    let file = api.tmp.join("api.sqlite");
+    let pause = tokio::task::spawn_blocking(move || {
+        let c = rusqlite::Connection::open(file).unwrap();
+        c.busy_timeout(Duration::from_secs(90)).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE; INSERT INTO advisory (kind, object, at) VALUES ('pause', 'x', (SELECT COUNT(*) FROM audit WHERE op = 'content.sync')); COMMIT").unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!note.is_finished() && !pause.is_finished());
+    // The process ends here.
+    let killed = as_if_killed(&api.tmp);
+
+    go.store(true, Ordering::SeqCst);
+    let (status, body) = note.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    pause.await.unwrap();
+    assert_eq!(api.rows("SELECT title FROM tasks WHERE id IN ('TASK-000002', 'TASK-000950') ORDER BY id"), [json!({ "title": "Another title" }), json!({ "title": "One more" })]);
+    // Both came after the whole import, and lost nothing: the pause counted its entry.
+    assert_eq!(api.rows("SELECT (SELECT COUNT(*) FROM notes) AS notes, (SELECT at FROM advisory WHERE kind = 'pause') AS imports"), [json!({ "notes": 1, "imports": "1" })]);
+    assert_eq!(api.rows("SELECT state FROM leases"), [json!({ "state": "active" })]);
+    let paid = api.rows(posted);
+    assert!(paid[0]["n"].as_i64().unwrap() > 0);
+    assert_eq!(api.alerts(), [""; 0]);
+    Arc::into_inner(api).unwrap().stop().await;
+
+    // What the killed process left: nothing of the import. The next one starts with it and does the import again.
+    {
+        let db = open_db(Some(&killed.join("api.sqlite"))).unwrap();
+        let db = Db::hold(&db);
+        assert_eq!(db.all::<String>("PRAGMA integrity_check", []).unwrap(), ["ok"]);
+        assert_eq!(db.all::<String>("SELECT title FROM tasks WHERE id IN ('TASK-000002', 'TASK-000950')", []).unwrap(), [OLD]);
+        assert_eq!((db.count(posted, []).unwrap(), db.count("SELECT COUNT(*) FROM audit WHERE op = 'content.sync'", []).unwrap()), (0, 0));
+        assert!(!killed.join("state/current").exists());
+    }
+    let mut s = Start::new(0);
+    (s.env, s.tmp) = (environment(&killed), killed);
+    *s.world.main.lock().unwrap() = Some((B.into(), tar));
+    let mut api = s.go().await;
+    wait(|| !api.rows("SELECT 1 FROM audit WHERE op = 'content.sync' AND new_state = 'imported'").is_empty()).await;
+    assert_eq!(api.rows("SELECT title FROM tasks WHERE id = 'TASK-000950'"), [json!({ "title": "One more" })]);
+    assert_eq!((api.rows(posted), api.rows("SELECT state FROM leases")), (paid, vec![json!({ "state": "active" })]));
+    api.stop().await;
+}
+
+/// Issue #59497: default socket IDLE timeout (55 s) stays strictly below CloudFront's 60 s origin_read_timeout
+/// while leaving ample headroom above the single 20 s pre-execution wait budget (`turns::PATIENCE`), and
+/// `POST /api/v1/leases/next` delivers complete JSON bodies without mid-body truncation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_idle_leaves_headroom_for_assign_responses_without_truncation() {
+    let parts = Parts::default();
+    assert_eq!(parts.idle, Duration::from_secs(55));
+    assert!(parts.idle > shrincs_api::turns::PATIENCE * 2);
+    assert!(parts.idle < Duration::from_secs(60));
+
+    let mut api = Start::new(0).go().await;
+    let token = api.sign_in().await;
+    let resp = api
+        .http
+        .post(format!("http://{}/api/v1/leases/next", api.addr))
+        .bearer_auth(&token)
+        .header("idempotency-key", "assign-complete-body-59497")
+        .header("content-type", "application/json")
+        .body(json!({ "agent": { "tool": "cc", "model": "acme/m1", "autonomy": "supervised", "operator_reviewed": true, "protocol_version": "0.3.10" } }).to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let declared_len = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok());
+    let bytes = resp.bytes().await.unwrap();
+    if let Some(len) = declared_len {
+        assert_eq!(bytes.len(), len, "response body truncated relative to content-length");
+    }
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body["lease"]["id"].is_string() && body["task"]["id"].is_string(), "{body}");
+    api.stop().await;
 }

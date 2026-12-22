@@ -29,6 +29,9 @@ struct Link {
     /// Its task has an answer that is merged, or one in review (`read_strict`).
     answered: bool,
     in_review: bool,
+    /// Unverified (`prs` row absent) answer submission; counts as `in_review` only while its lease is active,
+    /// fulfilled, or released as `submitted` (#75056).
+    unverified_in_review: bool,
     /// The authors of its open and merged pull requests (`LEASE_HAS_HOLDER_PR_SQL`).
     author: Option<i64>,
     others: Vec<i64>,
@@ -65,8 +68,8 @@ pub fn read_links(ctx: &Ctx) -> Res {
             let answers = closing || r.get::<_, i64>(3)? == 1;
             let link = by_lease.entry(r.text(0)?.into_owned()).or_default();
             match pr {
-                // One that the gate never recorded counts as open for the answers only.
-                None => link.in_review |= answers,
+                // One that the gate never recorded counts as open for the answers only while its lease is live/submitted.
+                None => link.unverified_in_review |= answers,
                 Some((_, State::Other)) => {}
                 Some((author, state)) => {
                     link.credit(*author);
@@ -108,19 +111,21 @@ pub fn scan(ctx: &Ctx, from: i64, to: i64) -> Res {
         let link = links.by_lease.get(&*id);
         let (active, fulfilled) = (state == "active", state == "fulfilled");
         let live = active && *r.text(4)? > *now && *r.text(5)? > *now;
-        if active || fulfilled || link.is_some_and(|l| l.answered || l.in_review) {
+        let orphan_live = active || fulfilled || (state == "released" && r.maybe_text(9)?.is_none_or(|x| x == "submitted"));
+        let link_in_review = link.is_some_and(|l| l.in_review || (orphan_live && l.unverified_in_review));
+        if active || fulfilled || link.is_some_and(|l| l.answered) || link_in_review {
             if !part.tasks.contains_key(&*task) {
                 part.tasks.insert(task.clone().into_owned(), TaskLeases::default());
             }
             let t = part.tasks.get_mut(&*task).expect("just added");
             t.active += i64::from(live);
             t.fulfilled += i64::from(fulfilled);
-            t.held |= active;
+            t.held |= live;
             if let Some(l) = link {
                 t.merged += i64::from(fulfilled && l.merged_closing && !l.open);
                 t.answered |= l.answered;
-                t.in_review |= l.in_review;
             }
+            t.in_review |= link_in_review;
         }
         if active || fulfilled {
             let holder = r.get::<_, i64>(2)?;

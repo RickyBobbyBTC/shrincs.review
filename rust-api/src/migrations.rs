@@ -1,4 +1,4 @@
-//! Copied from `MIGRATIONS` in api/src/db.ts at the ported commit. Do not edit by hand.
+//! The schema, as steps. Append only: production has run every one that is here. See "Adding a migration" in CONTRIBUTING.md.
 pub const MIGRATIONS: &[&str] = &[
   // 1: core schema
   r#"
@@ -380,4 +380,10 @@ pub const MIGRATIONS: &[&str] = &[
      PRIMARY KEY (object, content_hash, job_type)
    );
    CREATE INDEX IF NOT EXISTS execution_attestations_object ON execution_attestations(object, at DESC);"#,
+  // v28: why a reversal stopped an earlier entry standing (outcome transition, review round, deciding reviews or decision).
+  // Null on legacy rows and on non-reversals; only `settle_ledger` and `reverse_ledger` record it.
+  r#"ALTER TABLE ledger ADD COLUMN reversal_reason TEXT;"#,
+  // v29: track the latest observed head commit SHA on `prs` so stale out-of-order `pr.checks` failures
+  // for an older commit cannot re-flag an open PR whose newer head already passed (#88279).
+  r#"ALTER TABLE prs ADD COLUMN head_sha TEXT;"#,
 ];

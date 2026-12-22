@@ -8,9 +8,7 @@ set -euo pipefail
 
 VERSION="$1"
 SHA256="$2"
-case "$VERSION" in
-  "" | *[!A-Za-z0-9._-]*) echo "invalid release version" >&2; exit 2 ;;
-esac
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then echo "invalid release version" >&2; exit 2; fi
 case "$SHA256" in
   *[!0-9a-f]*) echo "invalid sha256" >&2; exit 2 ;;
 esac
@@ -22,9 +20,10 @@ KEY="${release_prefix}$VERSION.tar.gz"
 IMDS="http://169.254.169.254"
 
 # Instance-role credentials from IMDSv2 (hop limit 1 keeps them on the host).
+# Pass tokens and SigV4 credentials via curl `-K -` stdin rather than CLI argv (`/proc/<pid>/cmdline`).
 TOKEN="$(curl -fsS --noproxy '*' -X PUT "$IMDS/latest/api/token" -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')"
-ROLE="$(curl -fsS --noproxy '*' -H "X-aws-ec2-metadata-token: $TOKEN" "$IMDS/latest/meta-data/iam/security-credentials/")"
-CREDS="$(curl -fsS --noproxy '*' -H "X-aws-ec2-metadata-token: $TOKEN" "$IMDS/latest/meta-data/iam/security-credentials/$ROLE")"
+ROLE="$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$TOKEN" | curl -fsS --noproxy '*' -K - "$IMDS/latest/meta-data/iam/security-credentials/")"
+CREDS="$(printf 'header = "X-aws-ec2-metadata-token: %s"\n' "$TOKEN" | curl -fsS --noproxy '*' -K - "$IMDS/latest/meta-data/iam/security-credentials/$ROLE")"
 field() { printf '%s' "$CREDS" | python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 AK="$(field AccessKeyId)"
 SK="$(field SecretAccessKey)"
@@ -32,10 +31,11 @@ ST="$(field Token)"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-curl -fsS --noproxy '*' --retry 5 --retry-all-errors \
-  --aws-sigv4 "aws:amz:$REGION:s3" --user "$AK:$SK" -H "x-amz-security-token: $ST" \
-  -o "$TMP/release.tar.gz" "https://$BUCKET.s3.$REGION.amazonaws.com/$KEY"
+printf 'user = "%s:%s"\nheader = "x-amz-security-token: %s"\n' "$AK" "$SK" "$ST" | \
+  curl -fsS --noproxy '*' --retry 5 --retry-all-errors \
+    --aws-sigv4 "aws:amz:$REGION:s3" -K - \
+    -o "$TMP/release.tar.gz" "https://$BUCKET.s3.$REGION.amazonaws.com/$KEY"
 echo "$SHA256  $TMP/release.tar.gz" | sha256sum -c --quiet -
 
-tar -xzf "$TMP/release.tar.gz" -C "$TMP" --no-same-owner
+tar -xzf "$TMP/release.tar.gz" -C "$TMP" --no-same-owner --no-same-permissions
 "$TMP/merge-train-$VERSION/host/install.sh"

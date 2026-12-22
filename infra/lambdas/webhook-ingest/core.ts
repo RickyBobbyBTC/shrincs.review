@@ -25,6 +25,8 @@ export interface SideRouteConfig {
   platformRepo: string;
   /** The merge-train queue exists (TRAIN_QUEUE_URL is not `disabled`). Off: no `train` route at all (ADR 5098). */
   train?: boolean;
+  /** Forward merge-group `workflow_run` events to hygiene (`VERIFY_MERGE_GROUP_CI`). */
+  verifyMergeGroupCi?: boolean;
 }
 
 export interface NormalizedEvent {
@@ -51,8 +53,72 @@ export interface NormalizedEvent {
   merge_group?: { head_sha: string; head_ref: string; base_sha?: string; base_ref?: string };
   workflow_run?: { id: number; run_number?: number; run_attempt?: number; workflow_id?: number; path: string; head_branch: string; head_sha: string; event: string; status: string; conclusion: string | null };
   check?: { head_sha: string; status: string; conclusion: string | null; app_slug: string | null; name: string | null; pull_requests: number[]; external_id?: string | null };
-  review?: { pr: number; state: string; user_id: number | null; commit_id: string | null };
-  discussion?: { number: number; category: string | null; author_id: number | null };
+  review?: {
+    pr: number;
+    state: string;
+    user_id: number | null;
+    commit_id: string | null;
+    body?: string | null;
+    node_id?: string | null;
+    user_login?: string | null;
+    user_type?: string | null;
+    author_association?: string | null;
+    pr_author_id?: number | null;
+  };
+  discussion?: {
+    number: number;
+    category: string | null;
+    author_id: number | null;
+    body?: string | null;
+    title?: string | null;
+    node_id?: string | null;
+    author_login?: string | null;
+    author_type?: string | null;
+    author_association?: string | null;
+    comment_body?: string | null;
+    comment_node_id?: string | null;
+    comment_author_id?: number | null;
+    comment_author_login?: string | null;
+    comment_author_type?: string | null;
+    comment_author_association?: string | null;
+  };
+  /** `issues.*` payload reduced to what the hygiene App's manual-issue labelling and spam-guard need. */
+  issue?: {
+    number: number;
+    title: string;
+    body: string | null;
+    state?: string | null;
+    labels: string[];
+    author_id: number | null;
+    author_login: string | null;
+    author_type: string | null;
+    author_association?: string | null;
+  };
+  /** `issue_comment.*` payload for real-time spam-guard enforcement (covers both issue and PR comments). */
+  issue_comment?: {
+    id: number;
+    node_id: string | null;
+    body: string;
+    author_id: number | null;
+    author_login: string | null;
+    author_type: string | null;
+    author_association: string | null;
+    issue_number: number;
+    issue_author_id: number | null;
+    is_pr: boolean;
+  };
+  /** `pull_request_review_comment.*` payload for real-time spam-guard enforcement. */
+  pull_request_review_comment?: {
+    id: number;
+    node_id: string | null;
+    body: string;
+    author_id: number | null;
+    author_login: string | null;
+    author_type: string | null;
+    author_association: string | null;
+    pr_number: number;
+    pr_author_id: number | null;
+  };
 }
 
 /**
@@ -98,13 +164,17 @@ export interface IngestDeps {
   botSenderLogins?: ReadonlySet<string>;
   /** Optional override for maximum webhook body bytes (`MAX_BODY_BYTES`). */
   maxBodyBytes?: number;
+  /** Explicit allowlist of trusted PR-broker numeric bot user IDs for `effectivePrAuthor` (SEC-31). */
+  prBrokerBotUserIds?: ReadonlySet<number> | readonly number[];
   /** When set, also route to merge-queue / site-deployer / orchestrator (sideRoutesFor). */
   sideRoutes?: SideRouteConfig;
+  /** Queue routes whose consumer is disabled (`disabled` URL): dropped before any S3 or fan-out work. */
+  disabledRoutes?: ReadonlySet<Route>;
 }
 
 export interface IngestResult {
   status: number;
-  outcome: "accepted" | "duplicate" | "in-progress" | "ignored-bot-label" | "ignored-event" | "bad-signature" | "too-large" | "bad-request";
+  outcome: "accepted" | "duplicate" | "in-progress" | "ignored-bot-label" | "ignored-bot-review" | "ignored-event" | "bad-signature" | "too-large" | "bad-request";
   routes?: Route[];
 }
 
@@ -132,7 +202,12 @@ function num(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
-export function normalize(eventName: string, delivery: string, p: Json): NormalizedEvent {
+export function normalize(
+  eventName: string,
+  delivery: string,
+  p: Json,
+  opts?: { prBrokerBotUserIds?: ReadonlySet<number> | readonly number[] },
+): NormalizedEvent {
   const action = str(p.action);
   const ev: NormalizedEvent = {
     kind: action ? `${eventName}.${action}` : eventName,
@@ -148,6 +223,7 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
       user: { id: num(pr.user?.id), login: str(pr.user?.login), type: str(pr.user?.type) },
       headRepoFullName: headRepo,
       headRepoOwner: { id: num(pr.head?.repo?.owner?.id), login: str(pr.head?.repo?.owner?.login) },
+      ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
     ev.pr = {
       number: num(pr.number) ?? 0,
@@ -191,19 +267,108 @@ export function normalize(eventName: string, delivery: string, p: Json): Normali
     };
   }
   if (eventName === "pull_request_review" && p.review && p.pull_request) {
-    ev.review = { pr: num(p.pull_request.number) ?? 0, state: str(p.review.state) ?? "", user_id: num(p.review.user?.id), commit_id: str(p.review.commit_id) };
+    const body = str(p.review.body);
+    ev.review = {
+      pr: num(p.pull_request.number) ?? 0,
+      state: str(p.review.state) ?? "",
+      user_id: num(p.review.user?.id),
+      commit_id: str(p.review.commit_id),
+      ...(body && body.trim() !== ""
+        ? {
+            body,
+            node_id: str(p.review.node_id),
+            user_login: str(p.review.user?.login),
+            user_type: str(p.review.user?.type),
+            author_association: str(p.review.author_association),
+            pr_author_id: num(p.pull_request.user?.id),
+          }
+        : {}),
+    };
   }
   if ((eventName === "discussion" || eventName === "discussion_comment") && p.discussion) {
-    ev.discussion = { number: num(p.discussion.number) ?? 0, category: str(p.discussion.category?.slug), author_id: num(p.discussion.user?.id) };
+    const d = p.discussion;
+    const c = eventName === "discussion_comment" ? p.comment : undefined;
+    ev.discussion = {
+      number: num(d.number) ?? 0,
+      category: str(d.category?.slug),
+      author_id: num(d.user?.id),
+      body: c ? str(c.body) : str(d.body),
+      title: str(d.title),
+      node_id: str(d.node_id),
+      author_login: str(d.user?.login),
+      author_type: str(d.user?.type),
+      author_association: str(d.author_association),
+      comment_body: c ? str(c.body) : null,
+      comment_node_id: c ? str(c.node_id) : null,
+      comment_author_id: c ? num(c.user?.id) : null,
+      comment_author_login: c ? str(c.user?.login) : null,
+      comment_author_type: c ? str(c.user?.type) : null,
+      comment_author_association: c ? str(c.author_association) : null,
+    };
+  }
+  if (eventName === "issues" && p.issue) {
+    const issue = p.issue;
+    const rawLabels: unknown[] = Array.isArray(issue.labels) ? issue.labels : [];
+    const labels = rawLabels.flatMap((l): string[] => {
+      if (typeof l === "string") return l.trim() === "" ? [] : [l.trim()];
+      const name = l && typeof l === "object" ? str((l as Json).name) : null;
+      return name ? [name] : [];
+    });
+    ev.issue = {
+      number: num(issue.number) ?? 0,
+      title: str(issue.title) ?? "",
+      body: str(issue.body),
+      state: str(issue.state),
+      labels,
+      author_id: num(issue.user?.id),
+      author_login: str(issue.user?.login),
+      author_type: str(issue.user?.type),
+      author_association: str(issue.author_association),
+    };
+  }
+  if (eventName === "issue_comment" && p.comment && p.issue) {
+    const c = p.comment;
+    const issue = p.issue;
+    ev.issue_comment = {
+      id: num(c.id) ?? 0,
+      node_id: str(c.node_id),
+      body: str(c.body) ?? "",
+      author_id: num(c.user?.id),
+      author_login: str(c.user?.login),
+      author_type: str(c.user?.type),
+      author_association: str(c.author_association),
+      issue_number: num(issue.number) ?? 0,
+      issue_author_id: num(issue.user?.id),
+      is_pr: issue.pull_request !== undefined && issue.pull_request !== null,
+    };
+  }
+  if (eventName === "pull_request_review_comment" && p.comment && p.pull_request) {
+    const c = p.comment;
+    const pr = p.pull_request;
+    ev.pull_request_review_comment = {
+      id: num(c.id) ?? 0,
+      node_id: str(c.node_id),
+      body: str(c.body) ?? "",
+      author_id: num(c.user?.id),
+      author_login: str(c.user?.login),
+      author_type: str(c.user?.type),
+      author_association: str(c.author_association),
+      pr_number: num(pr.number) ?? 0,
+      pr_author_id: num(pr.user?.id),
+    };
   }
   return ev;
 }
 
 /** Fan-out table: which internal consumers see which events. */
+const PR_HYGIENE_ACTIONS = new Set(["opened", "reopened", "synchronize", "edited", "ready_for_review", "labeled", "unlabeled", "closed"]);
+
 export function routesFor(eventName: string, action: string | null, p: Json): Route[] {
   switch (eventName) {
     case "pull_request": {
-      const r: Route[] = ["hygiene", "api"];
+      const r: Route[] = [];
+      if (action !== null && PR_HYGIENE_ACTIONS.has(action)) r.push("hygiene");
+      if (action === "closed") r.push("api");
       if (action === "opened" || action === "synchronize" || action === "reopened") r.push("jobs");
       return r;
     }
@@ -212,16 +377,28 @@ export function routesFor(eventName: string, action: string | null, p: Json): Ro
     case "push":
       return typeof p.ref === "string" && p.ref === `refs/heads/${p.repository?.default_branch ?? "main"}` ? ["api", "jobs"] : [];
     case "pull_request_review":
-    case "check_suite":
+      // Include `edited` so hygiene's spam-guard moderates edited review bodies; merge-queue/train ignore `edited`.
+      return action === "submitted" || action === "dismissed" || action === "edited" ? ["hygiene"] : [];
     case "check_run":
+      return action === "completed" &&
+        str(p.check_run?.name) === "record-pr" &&
+        str(p.check_run?.conclusion) === "failure" &&
+        str(p.check_run?.app?.slug) === "github-actions" &&
+        Array.isArray(p.check_run?.pull_requests) &&
+        p.check_run.pull_requests.length > 0
+        ? ["hygiene"]
+        : [];
+    case "check_suite":
     case "workflow_run":
+      return [];
     case "issues":
+      return action === "opened" || action === "edited" || action === "reopened" ? ["hygiene"] : [];
     case "discussion":
     case "discussion_comment":
-      return ["hygiene"];
+      return action === "created" || action === "edited" ? ["hygiene"] : [];
     case "issue_comment":
     case "pull_request_review_comment":
-      return ["hygiene"];
+      return action === "created" || action === "edited" ? ["hygiene"] : [];
     case "installation":
     case "installation_repositories":
       return ["api"];
@@ -240,7 +417,9 @@ const TRAIN_PR_ACTIONS = new Set(["opened", "reopened", "synchronize", "closed",
 export const TRAIN_CHECKS: ReadonlySet<string> = new Set(["shrincs-gate", "record-pr", "ci-merge-group"]);
 export const TRAIN_EVENTS: Readonly<Record<string, (action: string | null, p: Json) => boolean>> = {
   pull_request: (a) => a !== null && TRAIN_PR_ACTIONS.has(a),
-  pull_request_review: (a) => a === "submitted" || a === "dismissed",
+  // A COMMENTED review changes no approval, so it never wakes the train (matches sideRoutesFor's merge-queue rule).
+  pull_request_review: (a, p) => (a === "submitted" || a === "dismissed") &&
+    !(a === "submitted" && str(p.review?.state)?.toLowerCase() === "commented"),
   check_run: (a, p) => a === "completed" && TRAIN_CHECKS.has(str(p.check_run?.name) ?? ""),
   merge_group: () => true,
   // The default branch only: merge-queue branches (gh-readonly-queue/*) and other refs move all the time.
@@ -248,16 +427,27 @@ export const TRAIN_EVENTS: Readonly<Record<string, (action: string | null, p: Js
 };
 
 /** Extra fan-out for main.ts: merge-queue, site-deployer, the orchestrator event queue (ADR 5024) and the train queue (ADR 5098). */
-export function sideRoutesFor(eventName: string, action: string | null, p: Json, cfg: SideRouteConfig): SideRoute[] {
-  const r: SideRoute[] = [];
+export function sideRoutesFor(eventName: string, action: string | null, p: Json, cfg: SideRouteConfig): Route[] {
+  const r: Route[] = [];
   // merge-queue re-evaluates when something that gates enqueueing changes.
   // Only the required `shrincs-gate` run gates enqueueing; informational job checks (`shrincs-job/*`) do not.
   // Mirror the consumer's no-candidate case only when the group gate carries no PRs.
   const groupOnly = str(p.check_run?.external_id) === "merge-group" && !p.check_run?.pull_requests?.length;
   if (eventName === "check_run" && action === "completed" && str(p.check_run?.name) === "shrincs-gate" &&
       str(p.check_run?.conclusion) === "success" && !groupOnly) r.push("merge-queue");
-  if (eventName === "check_suite" && action === "completed") r.push("merge-queue");
-  if (eventName === "pull_request_review" && (action === "submitted" || action === "dismissed")) r.push("merge-queue");
+  // merge-queue only acts on successful github-actions check suites for PR branches (both same-repo PR suites with
+  // pull_requests and fork PR suites whose gate tag is resolved through the live gate). Non-success suites,
+  // shrincs-review-bot suites (redundant with the shrincs-gate check_run wake-up), default-branch runs and
+  // merge-group suites (gh-readonly-queue/*) cannot enqueue a PR and were the bulk of ~56k invocations/day.
+  const suite = p.check_suite;
+  const suiteBranch = str(suite?.head_branch);
+  const suiteDefaultBranch = str(p.repository?.default_branch) ?? "main";
+  const suiteIsNonPr = suiteBranch !== null && (suiteBranch === suiteDefaultBranch || suiteBranch.startsWith("gh-readonly-queue/"));
+  if (eventName === "check_suite" && action === "completed" && str(suite?.app?.slug) === "github-actions" &&
+      str(suite?.conclusion) === "success" && !suiteIsNonPr) r.push("merge-queue");
+  // A COMMENTED review changes no approval, so neither hygiene nor merge-queue has work to do.
+  if (eventName === "pull_request_review" && (action === "submitted" || action === "dismissed") &&
+      !(action === "submitted" && str(p.review?.state)?.toLowerCase() === "commented")) r.push("merge-queue");
   if (eventName === "pull_request" && (action === "ready_for_review" || action === "labeled" || action === "unlabeled")) r.push("merge-queue");
   // site-deployer: a successful push, scheduled or manually dispatched run of the
   // site workflow on the platform repo's main, the only ref the deployer's attestation check accepts.
@@ -265,6 +455,16 @@ export function sideRoutesFor(eventName: string, action: string | null, p: Json,
   if (eventName === "workflow_run" && action === "completed" && w && str(p.repository?.full_name) === cfg.platformRepo &&
       str(w.path) === cfg.siteWorkflowPath && str(w.head_branch) === SITE_BRANCH && SITE_TRIGGERS.includes(str(w.event) ?? "") && str(w.conclusion) === "success") {
     r.push("site-deployer");
+  }
+  // Optional merge-group CI verification: hygiene only consumes in_progress/completed runs of ci-merge-group (VERIFY_MERGE_GROUP_CI).
+  if (
+    cfg.verifyMergeGroupCi === true &&
+    eventName === "workflow_run" &&
+    (action === "completed" || action === "in_progress") &&
+    str(w?.event) === "merge_group" &&
+    (w?.path === undefined || str(w.path) === ".github/workflows/ci.yml")
+  ) {
+    r.push("hygiene");
   }
   // Orchestrator event passes are triggered by new submissions (03 §2.3 C); it debounces itself.
   if (eventName === "pull_request" && (action === "opened" || action === "reopened" || action === "closed")) r.push("orchestrator");
@@ -296,7 +496,11 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   if (!eventName || !delivery || !DELIVERY_ID_RE.test(delivery)) return { status: 400, outcome: "bad-request" };
   let payload: Json;
   try {
-    payload = JSON.parse(req.body) as Json;
+    const parsed: unknown = JSON.parse(req.body);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { status: 400, outcome: "bad-request" };
+    }
+    payload = parsed as Json;
   } catch {
     return { status: 400, outcome: "bad-request" };
   }
@@ -305,8 +509,19 @@ export async function ingest(req: IngestRequest, deps: IngestDeps): Promise<Inge
   if ((action === "labeled" || action === "unlabeled") && isBotSender(payload, deps.botSenderIds, deps.botSenderLogins)) {
     return { status: 202, outcome: "ignored-bot-label" };
   }
-  const routes: Route[] = routesFor(eventName, action, payload);
-  if (deps.sideRoutes) routes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
+  // Bot "commented" reviews never wake hygiene or the train (human commented reviews still reach hygiene's spam-guard).
+  if (
+    eventName === "pull_request_review" && action === "submitted" &&
+    str(payload.review?.state)?.toLowerCase() === "commented" &&
+    isBotSender(payload, deps.botSenderIds, deps.botSenderLogins)
+  ) {
+    return { status: 202, outcome: "ignored-bot-review" };
+  }
+  const allRoutes: Route[] = routesFor(eventName, action, payload);
+  if (deps.sideRoutes) allRoutes.push(...sideRoutesFor(eventName, action, payload, deps.sideRoutes));
+  const routes = allRoutes.filter((route) => !deps.disabledRoutes?.has(route));
+  // No consumer: return before any lock, audit or dedup S3 write.
+  if (routes.length === 0) return { status: 202, outcome: "ignored-event" };
   return Effect.runPromise(deliverWebhook(req.body, delivery, eventName, payload, routes, deps));
 }
 
@@ -359,14 +574,17 @@ const deliverWebhook = Effect.fnUntraced(function* (
   }
   const archived = yield* fanoutIO({ operation: "audit" }, () => deps.putIfAbsent(`audit/${delivery}`, body));
   if (!dd && !archived) return { status: 200, outcome: "duplicate" };
-  if (dd || routes.length) {
-    const ev = normalize(eventName, delivery, payload);
-    for (const route of routes) {
-      if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
-      yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
-      if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
-    }
-    if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
+  const ev = normalize(
+    eventName,
+    delivery,
+    payload,
+    deps.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: deps.prBrokerBotUserIds } : undefined,
+  );
+  for (const route of routes) {
+    if (dd && (yield* fanoutIO({ operation: "route-done", route }, () => dd.routeDone(h, route)))) continue;
+    yield* fanoutIO({ operation: "send", route }, () => deps.send(route, ev));
+    if (dd) yield* fanoutIO({ operation: "mark-route", route }, () => dd.markRoute(h, route));
   }
-  return routes.length === 0 ? { status: 202, outcome: "ignored-event" } : { status: 202, outcome: "accepted", routes };
+  if (dd) yield* fanoutIO({ operation: "finish" }, () => dd.finish(h));
+  return { status: 202, outcome: "accepted", routes };
 }, Effect.scoped, Effect.uninterruptible);

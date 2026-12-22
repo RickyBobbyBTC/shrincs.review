@@ -22,8 +22,9 @@ import FindingTerms from "../../components/FindingTerms.astro";
 import ReadingNote from "../../components/ReadingNote.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { readingNotes } from "../../lib/reading-notes.ts";
-import { NOINDEX_STATES, askedByTask, designationFor, envelopeText, executionAttestationsFor, findings, graveyardOf, implementerEntriesFor, isMisalignmentPendingReview, mirrorForFinding, nodeIndex, personInfo, policy, reviewMatch, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
+import { NOINDEX_STATES, askedByTask, designationFor, envelopeText, executionAttestationsFor, findings, graveyardOf, implementerEntriesFor, isMisalignmentPendingReview, mirrorForFinding, nodeIndex, personInfo, policy, reviewMatch, reviewMatchLabel, subjectsOfFinding, type FindingRow } from "../../lib/data.ts";
 import { partitionShardedRoute, sampleFindingRows } from "../../lib/route-partition.ts";
+import { assertSafeSegment } from "../../lib/safe-path.ts";
 import { SUBJECTS, aboutSentence, isCore } from "../../lib/subject.ts";
 import { blobUrl, discussionSearchUrl, historyUrl } from "../../lib/config.ts";
 import { fitHeadings } from "../../lib/work.ts";
@@ -31,7 +32,10 @@ import { fitHeadings } from "../../lib/work.ts";
 const assumptionList = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" && v.trim() !== "" ? [v] : []);
 
 export const getStaticPaths = (() =>
-  partitionShardedRoute(findings, sampleFindingRows).map((f) => ({ params: { id: f.id }, props: { f } }))) satisfies GetStaticPaths;
+  partitionShardedRoute(findings, sampleFindingRows).map((f) => ({
+    params: { id: assertSafeSegment(f.id, "findings/[id]") },
+    props: { f },
+  }))) satisfies GetStaticPaths;
 
 const { f } = Astro.props as { f: FindingRow };
 const noindex = NOINDEX_STATES.includes(f.state);
@@ -58,6 +62,8 @@ const targetPins = (fm?.targets ?? []).flatMap((t) => ((nodeIndex.get(t)?.data.p
 const allPins: PinRow[] = [...pins, ...targetPins];
 const shares = fm?.co_finder_shares;
 const isHttps = (u: string) => u.startsWith("https://");
+const MIRROR_GITHUB_URL_RE = /^https:\/\/github\.com\/shrincsnet\/review-[A-Za-z0-9._-]+\/(?:issues|pull)\/\d+$/;
+const isMirrorGithubUrl = (u: unknown): u is string => typeof u === "string" && MIRROR_GITHUB_URL_RE.test(u);
 const duplicates = Object.entries(o?.duplicate ?? {});
 // Implementer entries (ADR 0025): on the finding itself, and on its reviews.
 const implEntries = implementerEntriesFor(f.id);
@@ -331,7 +337,7 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
                     <div><dt>Reviewer confidence</dt><dd>{rv.reviewer_confidence}</dd></div>
                     <div><dt>Round</dt><dd>{rv.review_round}{o && rv.review_round !== o.review_round && " (earlier round, not counted now)"}</dd></div>
                     <div><dt>Independence</dt><dd data-independence>{c ? (c.counted ? "counted toward quorum" : `not counted (${c.reason ?? "rule"})`) : "not evaluated"}{c?.human_badge && "; counts as the human expert review"}{rv.human_confirmed && "; confirmed in the browser by the reviewer"}</dd></div>
-                    <div><dt>Matches final outcome</dt><dd>{m}</dd></div>
+                    <div><dt>Matches final outcome</dt><dd>{reviewMatchLabel(m)}</dd></div>
                   </dl>
                   {rv.narrower_claim && <><h4>Narrower claim</h4><Md text={rv.narrower_claim} /></>}
                   <h4>Reasoning</h4>
@@ -385,7 +391,11 @@ const pendingHumanReview = isMisalignmentPendingReview(f);
           <ul class="link-list">
             {mirrorInfo.publications.map((pub) => (
               <li>
-                <a href={pub.github_url} rel="noopener">{pub.mirror_repo} #{pub.github_number}</a> ({pub.kind}, {pub.state}, pinned <code>{pub.pinned_commit.slice(0, 12)}</code>)
+                {isMirrorGithubUrl(pub.github_url) ? (
+                  <a href={pub.github_url} rel="ugc nofollow noopener">{pub.mirror_repo} #{pub.github_number}</a>
+                ) : (
+                  <span class="mono">{pub.mirror_repo} #{pub.github_number}</span>
+                )} ({pub.kind}, {pub.state}, pinned <code>{pub.pinned_commit.slice(0, 12)}</code>)
               </li>
             ))}
           </ul>

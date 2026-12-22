@@ -15,7 +15,8 @@ import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import { HttpPortFailure } from "../lib/http-attempt.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatRecordPrCloseComment, gatePassedCleanly, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
+import { OPEN_PR_LIMIT_LABEL, evaluateGate, formatGateCloseComment, formatGateHoldComment, formatRecordPrCloseComment, gatePassedCleanly, unreservedRecordIds, waitsOnOthers, type Approval, type GateDecision, type GateInput, type LeaseVerification } from "./gate.ts";
+import { isManualIssueAuthor, manualIssueLabelAdditions } from "./issue-labels.ts";
 
 export const CHECK_NAME = "shrincs-gate";
 
@@ -54,7 +55,7 @@ export interface GithubPort {
    */
   queueHeadChanged?(number: number, groupSha: string): Promise<boolean>;
   isMaintainer(userId: number): Promise<boolean>;
-  postCheckRun(run: { name: string; head_sha: string; external_id: string; conclusion: "success" | "failure"; output: { title: string; summary: string } }): Promise<void>;
+  postCheckRun(run: { name: string; head_sha: string; external_id: string; conclusion: "success" | "failure"; details_url?: string; output: { title: string; summary: string } }): Promise<void>;
   setLabels(number: number, change: { add: string[]; remove: string[] }): Promise<void>;
   close(number: number, reason: string): Promise<void>;
   /** Optional structured feedback review comment posted before auto-closing a failing PR. */
@@ -80,6 +81,8 @@ export interface LeaseVerifyResponse {
   /** The lease task's subject and round (absent from an older API: reviews are then not bound to them). */
   subject?: string | null;
   subject_round?: number | null;
+  /** The lease task's targets (issue #51238; absent or empty when the task has no targets or on an older API). */
+  task_targets?: string[];
 }
 
 /** The IDs a PR may use for new records: its lease's and its author's reservations (undefined: the API did not say). */
@@ -96,7 +99,8 @@ export interface TaskApiPort {
   postEvent(ev: Record<string, unknown>): Promise<void>;
   /** Contributor tier and open PR count, from the API's people/prs tables. Throws when unreachable. */
   /** `open_prs_limit`: the per-person limit when a throughput profile raises it (ADR 0020); else the tier default. */
-  person(id: number): Promise<{ tier: Tier; open_prs: number; open_prs_limit?: number }>;
+  /** `open_pr_rank`: optional 1-based FIFO rank of `prNumber` among the author's open PRs (oldest first). */
+  person(id: number, prNumber?: number): Promise<{ tier: Tier; open_prs: number; open_prs_limit?: number; open_pr_rank?: number }>;
   /** Tier and involvement of each approver with this PR's subject (REQ-813). */
   approvers(pr: number, ids: number[], subject?: { author: number; commits: CommitInput[] }): Promise<{ user_id: number; tier: Tier; involved: boolean }[]>;
 }
@@ -114,11 +118,21 @@ export interface HygieneDeps {
    * `validate` on the merged tree, restricted to changed paths (plus tree-wide follow-up rules). The merged tree is
    * `mergeGroupSha` for a merge group, else the PR's current test merge; it throws while GitHub has none yet.
    * `tiers` carries live effective tiers from the Task API so computed T2/T3 authors pass OQ-15 (issue 2890).
+   * `overlay` carries all PR-affected paths (including deletions and rename sources) and completeness so base-tree
+   * overlays never validate against stale deleted/renamed files.
    */
-  validateTree(pr: PrDetails, paths: string[], mergeGroupSha?: string, tiers?: ReadonlyMap<number, Tier>): Promise<Issue[]>;
+  validateTree(
+    pr: PrDetails,
+    paths: string[],
+    mergeGroupSha?: string,
+    tiers?: ReadonlyMap<number, Tier>,
+    overlay?: { overlayPaths?: string[]; filesIncomplete?: boolean },
+  ): Promise<Issue[]>;
   repoUrl: string; // https://github.com/<CONTENT_REPO>, from configuration (ADR 0001)
   /** Clock for the re-evaluation deadline (tests); defaults to Date.now. */
   nowMs?: () => number;
+  /** Optional sleep override for best-effort event retry tests. */
+  sleepMs?: (ms: number) => Promise<void>;
 }
 
 // The PR form parser lives with the other PR rules so the local presubmit check reads a body the same way.
@@ -152,6 +166,36 @@ const commentOrLog = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number,
   );
 });
 
+/** Retry delays for best-effort Task API `postEvent` calls (`pr.opened`, `pr.synchronized`, `pr.checks`, #88279). */
+export const POST_EVENT_RETRY_WAITS_MS = [200, 500] as const;
+
+function isTransientPostEventError(error: unknown): boolean {
+  const { status } = describePortError(error);
+  return status === undefined || status === 429 || status >= 500;
+}
+
+/**
+ * Post an event to the Task API with bounded retries on transient failures (5xx, 429, network/timeout).
+ * Logs a structured warning with HTTP status and attempt count on final failure instead of silently swallowing it (#88279).
+ */
+const postEventBestEffort = Effect.fnUntraced(function* (deps: HygieneDeps, pr: number, ev: Record<string, unknown>): Effect.fn.Return<boolean> {
+  const sleep = deps.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let lastError: unknown;
+  let attempts = 0;
+  for (let i = 0; i <= POST_EVENT_RETRY_WAITS_MS.length; i++) {
+    attempts++;
+    const outcome = yield* Effect.result(port(() => deps.api.postEvent(ev)));
+    if (Result.isSuccess(outcome)) return true;
+    lastError = outcome.failure;
+    if (!isTransientPostEventError(lastError) || i === POST_EVENT_RETRY_WAITS_MS.length) break;
+    yield* Effect.promise(() => sleep(POST_EVENT_RETRY_WAITS_MS[i]!));
+  }
+  yield* Effect.logWarning("hygiene.post_event_failed").pipe(
+    Effect.annotateLogs({ pr, event_type: String(ev.type ?? ""), attempts, ...describePortError(lastError) }),
+  );
+  return false;
+});
+
 /** Loggable fields of a port failure: its tag and HTTP status when it has them, and its message. */
 function describePortError(error: unknown): { error_tag?: string; status?: number; phase?: string; error: string } {
   if (error instanceof HttpPortFailure) return { ...describePortError(error.cause), phase: error.phase };
@@ -175,14 +219,15 @@ const verify = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, co
   const r = verified.success;
   const kind = r.kind as TaskKind | undefined;
   const taskSubject = typeof r.subject === "string" ? r.subject : undefined;
-  if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, reserved_ids: reservedFor(r) };
-  if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject };
-  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject };
+  const taskTargets = Array.isArray(r.task_targets) && r.task_targets.length > 0 ? r.task_targets.filter((t): t is string => typeof t === "string" && t.length > 0) : undefined;
+  if (r.reason === "finding-id-not-reserved") return { status: "active", lease: b.lease, owns_finding_id: false, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
+  if (!r.valid) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
+  if (!branchTaskMatchesLease(b.task, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   // Review form 1 (protocol 6.4) puts a review on a `t/` branch: it is bound to the lease's subject like an `r/` one.
   for (const review of reviewRecordIds(contents)) {
-    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject };
+    if (!reviewMatchesLeaseSubject(review, contents, r)) return { status: "none", lease: b.lease, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}) };
   }
-  return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, reserved_ids: reservedFor(r) };
+  return { status: r.in_grace ? "grace" : "active", lease: b.lease, owns_finding_id: b.finding ? true : undefined, task_kind: kind, task_subject: taskSubject, ...(taskTargets ? { task_targets: taskTargets } : {}), reserved_ids: reservedFor(r) };
 });
 
 /** A task ID a `t/` branch can name (checker/src/pr.ts `BRANCHES`). Synthetic tasks (`<MIS-id>#misalignment`) cannot. */
@@ -243,18 +288,28 @@ const verifyReview = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetai
   return { status: r.in_grace ? "grace" : "active", lease, task_kind: kind, reserved_ids: reservedFor(r) };
 });
 
+/** Lease kinds that issue review records; their reviews must always be bound to a lease subject. */
+const REVIEW_LEASE_KINDS: ReadonlySet<string> = new Set(["finding-review", "object-review", "statement-check", "reproduce"]);
+
 /**
  * A review lease is issued for one subject and round, after the random assignment, cluster and prior-reviewer
  * checks. The review it produces must be of that subject and round: otherwise any review lease could review any
  * finding or object, or raise `review_round` to set aside every earlier review. Second-look rounds are numbered
- * separately from review rounds, so only their subject is checked. Tasks without a subject are not bound.
+ * separately from review rounds, so only their subject is checked. An unbound review-producing lease (or one with
+ * an explicitly empty subject) cannot submit review records; only an older API reply without a subject field stays
+ * unbound.
  */
 export function reviewMatchesLeaseSubject(review: string, contents: Record<string, string>, r: LeaseVerifyResponse): boolean {
-  if (!r.subject) return true;
-  const suffix = /#(?:escalation|second-look)$/.exec(r.subject)?.[0];
-  const subject = suffix ? r.subject.slice(0, -suffix.length) : r.subject;
-  for (const [path, text] of Object.entries(contents)) {
-    if (!path.endsWith(`/${review}.md`)) continue;
+  const records = Object.entries(contents).filter(([path]) => path.endsWith(`/${review}.md`));
+  if (records.length === 0) return true; // no review record in the PR: the tree rules report that
+  const rawSubject = typeof r.subject === "string" ? r.subject.trim() : undefined;
+  if (!rawSubject) {
+    if (r.subject === null || r.subject !== undefined || REVIEW_LEASE_KINDS.has(r.kind ?? "")) return false;
+    return true; // older API reply without a subject field: subject binding not reported
+  }
+  const suffix = /#(?:escalation|second-look)$/.exec(rawSubject)?.[0];
+  const subject = suffix ? rawSubject.slice(0, -suffix.length) : rawSubject;
+  for (const [, text] of records) {
     let data: Record<string, unknown>;
     try {
       data = parseFrontMatter(text).data;
@@ -264,14 +319,21 @@ export function reviewMatchesLeaseSubject(review: string, contents: Record<strin
     if (data.subject !== subject) return false;
     const round = typeof data.review_round === "number" ? data.review_round : 1;
     if (suffix !== "#second-look" && typeof r.subject_round === "number" && round !== r.subject_round) return false;
-    return true;
   }
-  return true; // no review record in the PR: the tree rules report that
+  return true;
 }
 
 const TEXT = /\.(?:md|ya?ml|json|txt|lean|v|toml|csv)$/;
 /** Head and base file reads in flight at once: the same GitHub calls as reading one at a time, sooner. */
 const FILE_READ_CONCURRENCY = 4;
+/**
+ * Cap on base-branch file reads per evaluation, well inside hygiene's 120-call GitHub budget.
+ * A fork PR with hundreds of modified records (PR 54565: 552 findings) spent one call per file, exhausted the
+ * budget before the gate could post a check run, and made the merge-queue missing-gate backstop retry it forever
+ * (247 BudgetExhaustedError failures/day). The unread paths stay absent from `baseContents`, so the gate fails
+ * closed with `gate.base-unreadable` and the PR receives a deterministic failing check instead of looping.
+ */
+export const MAX_BASE_FILE_READS = 40;
 
 /**
  * Evaluate the current PR head without writing checks, labels or intake events. Path rules use the PR's own diff;
@@ -286,7 +348,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   const pr = yield* port(() => gh.getPr(number));
   const [commits, files, rawApprovals, person] = yield* Effect.all([
     port(() => gh.listCommits(number)), port(() => gh.listFiles(number)), port(() => gh.listApprovals(number)),
-    Effect.result(port(() => deps.api.person(pr.author_id))),
+    Effect.result(port(() => deps.api.person(pr.author_id, number))),
   ], { concurrency: "unbounded" });
   const maintainer = yield* port(() => gh.isMaintainer(pr.author_id));
   // An absent account has not passed T1 sign-in. An outage must instead mark the author unverified.
@@ -323,7 +385,8 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
       if (f.status === "modified" && f.path.endsWith(".md") && !f.path.startsWith("people/")) basePaths.add(f.path);
     }
     if (basePaths.size > 0) {
-      const baseTexts = yield* Effect.forEach([...basePaths], (bp) =>
+      const toRead = [...basePaths].slice(0, MAX_BASE_FILE_READS);
+      const baseTexts = yield* Effect.forEach(toRead, (bp) =>
         Effect.map(port(() => gh.readBaseFile!(number, bp)), (bt) => [bp, bt] as const),
       { concurrency: FILE_READ_CONCURRENCY });
       baseContents = {};
@@ -331,7 +394,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
     }
   }
   // ADR 0047 (no backdating): the gate compares a changed governance/bug-credits.yaml with the base copy, for every author.
-  const bugCreditsBase = gh.readBaseFile && files.some((f) => f.path === BUG_CREDITS_PATH && f.status === "modified")
+  const bugCreditsBase = gh.readBaseFile && files.some((f) => f.path === BUG_CREDITS_PATH && (f.status === "modified" || f.status === "renamed"))
     ? yield* port(() => gh.readBaseFile!(number, BUG_CREDITS_PATH))
     : undefined;
   // An amendment is allowed once, before review (ADR-1002): count what the finding already has on the base branch.
@@ -355,12 +418,14 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   // Wait for the lease read even if tree resolution fails: no retry should outlive this evaluation.
   const needsHolderIds = parsedBranch?.kind === "proposal" && deps.api.heldIds !== undefined
     && unreservedRecordIds(files, contents, new Set()).length > 0;
+  const filesIncomplete = pr.changed_files === undefined || files.length < pr.changed_files;
+  const overlayPaths = [...new Set(files.flatMap((f) => (f.previous ? [f.path, f.previous] : [f.path])))];
   const [lease, held, tree] = yield* Effect.all([
     verify(deps, pr, contents),
     needsHolderIds
       ? Effect.result(port(() => deps.api.heldIds!(pr.author_id)))
       : Effect.succeed(undefined),
-    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers))),
+    Effect.result(port(() => deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, tiers, { overlayPaths, filesIncomplete }))),
   ], { concurrency: 3 });
   if (Result.isFailure(tree)) return yield* Effect.fail(tree.failure);
   const treeIssues = tree.success;
@@ -379,7 +444,7 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   const decision = evaluateGate({
     event,
     pr: { number, head_sha: pr.head_sha, branch: pr.head_ref, title: pr.title, body, author_id: pr.author_id, author_login: pr.author_login, draft: pr.draft },
-    commits, files, filesIncomplete: pr.changed_files === undefined || files.length < pr.changed_files,
+    commits, files, filesIncomplete,
     contents, ...(baseContents ? { baseContents } : {}), ...(bugCreditsBase !== undefined ? { bugCreditsBase } : {}), ...(amendmentBase ? { amendmentBase } : {}), form: parsePrForm(body), author: { ...author, maintainer, unverified: authorUnverified || heldIdsUnverified }, lease,
     ...(holderReservedIds !== undefined ? { holder_reserved_ids: holderReservedIds } : {}),
     approvals, treeIssues,
@@ -391,13 +456,26 @@ export const evaluatePrEffect = Effect.fnUntraced(function* (deps: HygieneDeps, 
   return { pr, decision, lease };
 });
 
+const GITHUB_REPO_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9-]+\/[A-Za-z0-9._-]+)\/?$/;
+
+/** Validated PR checks tab URL for `details_url` on PR check runs (never falls back to the App homepage URL). */
+export function prChecksDetailsUrl(repoUrl: string, prNumber: number): string | undefined {
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return undefined;
+  const m = GITHUB_REPO_URL_RE.exec(repoUrl);
+  return m ? `https://github.com/${m[1]}/pull/${prNumber}/checks` : undefined;
+}
+
 /** Check-run text is built only from structured fields (REQ-577): reason codes, rule IDs and paths. */
 export function checkOutput(d: GateDecision): { title: string; summary: string } {
   const lines = [`status: ${d.summary.status}`, `reasons: ${d.summary.reasons.join(", ")}`, `errors: ${d.summary.error_count}`, `flags: ${d.summary.flag_count}`];
   for (const n of d.notes) lines.push(`note: ${n}`);
   for (const i of d.issues.slice(0, 50)) lines.push(`- ${i.rule} ${JSON.stringify(i.path)}`);
   if (d.issues.length > 50) lines.push(`- (+${d.issues.length - 50} more)`);
-  return { title: `${CHECK_NAME}: ${d.conclusion}`, summary: "```\n" + lines.join("\n") + "\n```" };
+  const failureReasons = d.conclusion === "failure" ? d.summary.reasons.filter((r) => r !== "ok") : [];
+  const title = failureReasons.length > 0
+    ? `${CHECK_NAME}: ${d.conclusion} (${failureReasons.join(", ")})`
+    : `${CHECK_NAME}: ${d.conclusion}`;
+  return { title, summary: "```\n" + lines.join("\n") + "\n```" };
 }
 
 /**
@@ -412,7 +490,7 @@ export function authorChecks(d: GateDecision): "passing" | "failing" {
 const intakeEvent = Effect.fnUntraced(function* (deps: HygieneDeps, pr: PrDetails, d: GateDecision) {
   const ev: Record<string, unknown> = {
     type: "pr.opened", pr: pr.number, author: pr.author_id, author_login: pr.author_login,
-    lease: parseBranch(pr.head_ref)?.lease ?? null, checks: authorChecks(d),
+    lease: parseBranch(pr.head_ref)?.lease ?? null, checks: authorChecks(d), head_sha: pr.head_sha,
     pr_url: `${deps.repoUrl}/pull/${pr.number}`,
   };
   const intake = d.intake;
@@ -439,7 +517,17 @@ export interface HygieneResult {
   closed: number[];
   intake: string[];
   /** `queue-tip` skips only check publication; PR moderation still runs. */
-  skipped?: "base-missing" | "queue-tip" | "inactive-group" | "check-event";
+  skipped?:
+    | "base-missing"
+    | "queue-tip"
+    | "inactive-group"
+    | "check-event"
+    | "merge-pending"
+    | "head-changed"
+    | "rate-limited"
+    | "budget-exhausted"
+    | "diff-timeout"
+    | "github-5xx";
   merge_group?: "pending" | "success" | "failure";
   reason?: string;
 }
@@ -453,27 +541,68 @@ export const PR_REEVALUATE = /^pull_request\.(?:opened|reopened|synchronize|edit
 /** At most this many waiting PRs are evaluated again per closed PR, and none is started after the deadline. */
 export const RECHECK_MAX = 5;
 export const RECHECK_DEADLINE_MS = 25_000;
+/**
+ * When a burst of PRs closes together (e.g. a merge-train push), spread concurrent `pull_request.closed`
+ * rechecks deterministically across the oldest `RECHECK_SPREAD_WINDOW` waiting PRs (strictly within the 200-PR
+ * minimum non-T0 open-PR cap) so concurrent invocations wake distinct PRs instead of all stampeding on `waiting[0]`.
+ */
+export const RECHECK_SPREAD_WINDOW = 100;
+
+/**
+ * Selects up to `RECHECK_MAX` waiting PRs to re-evaluate when `closedPrNumber` closes.
+ * Small waiting lists (`<= RECHECK_MAX`) are returned in strict oldest-first order; larger backlogs rotate
+ * deterministically within the oldest `RECHECK_SPREAD_WINDOW` entries using `closedPrNumber`.
+ */
+export function selectWaitingForRecheck(waiting: readonly number[], closedPrNumber?: number): number[] {
+  if (waiting.length <= RECHECK_MAX) return [...waiting];
+  const span = Math.min(waiting.length, RECHECK_SPREAD_WINDOW);
+  const start = closedPrNumber !== undefined && Number.isInteger(closedPrNumber) && closedPrNumber > 0
+    ? closedPrNumber % span
+    : 0;
+  const out: number[] = [];
+  for (let i = 0; i < RECHECK_MAX; i++) {
+    out.push(waiting[(start + i) % span]!);
+  }
+  return out;
+}
+
+const isMergeResultPendingError = (err: unknown): boolean => {
+  const inner = err instanceof HttpPortFailure ? err.cause : err;
+  return inner instanceof Error && inner.name === "MergeResultPendingError";
+};
 
 /**
  * A PR of `authorLogin` was merged or closed, so the author may be back under the open-PR limit: evaluate the
- * author's PRs that wait on it (label `hygiene:open-pr-limit`) again, oldest first. Like a review event this only
- * re-posts `shrincs-gate` and the labels; it never closes a PR and records no intake. Each PR counts the author's
- * open PRs afresh, so the ones still over the limit keep waiting. One failed evaluation does not stop the others.
+ * author's PRs that wait on it (label `hygiene:open-pr-limit`) again, oldest first (staggered across the oldest
+ * `RECHECK_SPREAD_WINDOW` entries when many PRs wait so batch merges do not stampede on index 0). Like a review
+ * event this only re-posts `shrincs-gate` and the labels; it never closes a PR and records no intake. Each PR counts
+ * the author's open PRs afresh, so the ones still over the limit keep waiting. One failed evaluation does not stop
+ * the others; a pending GitHub test merge (`MergeResultPendingError`) is skipped cleanly so one recomputing PR does
+ * not fail the closed-PR invocation or starve the rest.
  */
-const recheckWaiting = Effect.fnUntraced(function* (deps: HygieneDeps, authorLogin: string, res: HygieneResult) {
+const recheckWaiting = Effect.fnUntraced(function* (deps: HygieneDeps, authorLogin: string, closedPrNumber: number | undefined, res: HygieneResult) {
   if (!deps.github.listOpenPrsByAuthor || !authorLogin) return res;
   const now = deps.nowMs ?? Date.now;
   const start = now();
   const waiting = yield* port(() => deps.github.listOpenPrsByAuthor!(authorLogin, OPEN_PR_LIMIT_LABEL));
   let failure: Cause.Cause<unknown> | undefined;
-  for (const n of waiting.slice(0, RECHECK_MAX)) {
+  for (const n of selectWaitingForRecheck(waiting, closedPrNumber)) {
     if (now() - start > RECHECK_DEADLINE_MS) break;
     const result = yield* Effect.exit(handlePrGate(deps, n, RECHECK_KIND));
     if (Exit.isSuccess(result)) {
       res.evaluated.push(...result.value.evaluated);
     } else {
+      const squashed = Cause.squash(result.cause);
       // Out of GitHub calls for this invocation: the rest wait for the next closed PR (or their own next event).
-      if (Cause.squash(result.cause) instanceof BudgetExhaustedError) break;
+      if (squashed instanceof BudgetExhaustedError) break;
+      // GitHub recomputes test merges lazily after main advances (such as right after a train push): skip this PR
+      // cleanly and continue to the remaining waiting PRs rather than failing the whole pull_request.closed invoke.
+      if (isMergeResultPendingError(squashed)) {
+        yield* Effect.logWarning("hygiene.recheck_merge_pending").pipe(
+          Effect.annotateLogs({ pr: n, author: authorLogin }),
+        );
+        continue;
+      }
       failure ??= result.cause;
     }
   }
@@ -494,6 +623,15 @@ export function handleHygiene(event: NormalizedEvent, deps: HygieneDeps): Promis
 
 export const handleHygieneEffect = Effect.fnUntraced(function* (event: NormalizedEvent, deps: HygieneDeps) {
   const res: HygieneResult = { evaluated: [], closed: [], intake: [] };
+  if (event.issue && /^issues\.(?:opened|edited)$/.test(event.kind)) {
+    const n = event.issue.number;
+    if (Number.isInteger(n) && n > 0 &&
+        isManualIssueAuthor({ authorType: event.issue.author_type, authorLogin: event.issue.author_login })) {
+      const add = manualIssueLabelAdditions(event.issue);
+      if (add.length > 0) yield* port(() => deps.github.setLabels(n, { add, remove: [] }));
+    }
+    return res;
+  }
   if (event.review && REVIEW_REEVALUATE.test(event.kind)) {
     // A maintainer approval (or a dismissal) changes the approvals the gate counts: re-post `shrincs-gate` and the
     // labels for the PR's current head. No close and no intake here; those stay on pull_request events.
@@ -510,7 +648,7 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     // One check run on the synthetic merge-group SHA: success only when every PR in the batch passes.
     const groupSha = event.merge_group.head_sha;
     const nums = yield* port(() => deps.github.prsForMergeGroup(groupSha));
-    const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: "unbounded" });
+    const decisions = yield* Effect.forEach(nums, n => evaluatePrEffect(deps, "merge_group", n, groupSha), { concurrency: 3 });
     // A green gate that still carries a wait reason (an unreachable lease or author lookup) must never pass a merge
     // group: holding the check keeps the group from merging until verification recovers.
     const failing = decisions.filter((x) => !gatePassedCleanly(x.decision));
@@ -546,7 +684,7 @@ export const handleHygieneEffect = Effect.fnUntraced(function* (event: Normalize
     }
     return res;
   }
-  if (event.pr && event.kind === "pull_request.closed") return yield* recheckWaiting(deps, event.pr.author_login, res);
+  if (event.pr && event.kind === "pull_request.closed") return yield* recheckWaiting(deps, event.pr.author_login, event.pr.number, res);
   if (!event.pr || !PR_REEVALUATE.test(event.kind)) return res;
   if (event.pr.state !== "open") return res;
   return yield* handlePrGate(deps, event.pr.number, event.kind);
@@ -559,15 +697,25 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   // service, are binding on a queued entry. Never issue a queue success from a PR event.
   const revoke = decision.reasons.some(reason => reason !== "ok" && reason !== "limit-open-prs");
   const reconciliation = yield* Effect.result(port(() => deps.reconcileQueueEligibility?.(pr, revoke) ?? Promise.resolve()));
+  // SEC-08: Apply labels strictly before publishing `shrincs-gate` so a hold label is always applied before
+  // `check_run.completed` can wake downstream consumers (and if applying labels fails, no check run is posted).
+  if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
   // Only the check is SHA-scoped. Defer queue failures until PR-number moderation completes.
   const tip = yield* Effect.result(port(() => deps.isQueueTip(pr.head_sha)));
   if (Result.isSuccess(tip)) {
     if (tip.success) res.skipped = "queue-tip";
     else if (Result.isSuccess(reconciliation) || decision.conclusion === "failure") {
-      yield* port(() => deps.github.postCheckRun({ name: CHECK_NAME, head_sha: pr.head_sha, external_id: `pr:${pr.number}`, conclusion: decision.conclusion, output: checkOutput(decision) }));
+      const detailsUrl = prChecksDetailsUrl(deps.repoUrl, pr.number);
+      yield* port(() => deps.github.postCheckRun({
+        name: CHECK_NAME,
+        head_sha: pr.head_sha,
+        external_id: `pr:${pr.number}`,
+        conclusion: decision.conclusion,
+        ...(detailsUrl ? { details_url: detailsUrl } : {}),
+        output: checkOutput(decision),
+      }));
     }
   }
-  if (decision.labels.add.length || decision.labels.remove.length) yield* port(() => deps.github.setLabels(pr.number, decision.labels));
   const close = decision.close;
   const shouldClose = Boolean(close) && !REVIEW_REEVALUATE.test(kind) && kind !== RECHECK_KIND && kind !== "pull_request.reopened" && !pr.draft;
   if (shouldClose && close) {
@@ -591,7 +739,7 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
     decision.conclusion === "failure" &&
     !pr.draft &&
     !pr.head_ref.startsWith("m/") &&
-    /^pull_request\.(?:opened|synchronize|edited)$/.test(kind) &&
+    /^pull_request\.(?:opened|synchronize|edited|ready_for_review)$/.test(kind) &&
     !waitsOnOthers(decision.reasons)
   ) {
     // Keep fixable PRs open and post structured remediation feedback so contributors can edit or push in place.
@@ -605,6 +753,22 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
       closed: false,
     });
     yield* commentOrLog(deps, pr.number, comment, "feedback");
+  } else if (
+    deps.github.commentOnPr &&
+    decision.conclusion === "failure" &&
+    !pr.draft &&
+    !pr.head_ref.startsWith("m/") &&
+    /^pull_request\.(?:opened|ready_for_review)$/.test(kind) &&
+    waitsOnOthers(decision.reasons)
+  ) {
+    // Post concise structured hold feedback once on open/ready so contributors see why `shrincs-gate` is red
+    // without pushing or opening duplicate PRs (issue #80657; REQ-577 structured-only).
+    const comment = formatGateHoldComment({
+      number: pr.number,
+      headSha: pr.head_sha,
+      decision,
+    });
+    yield* commentOrLog(deps, pr.number, comment, "feedback");
   }
   // Record the PR with the Task API (REQ-1211 intake only once submission-gate passed; never for closed PRs).
   // `pr` was read from GitHub for this run: when it is no longer open (the webhook waited, and the PR was closed or
@@ -614,15 +778,15 @@ const handlePrGate = Effect.fnUntraced(function* (deps: HygieneDeps, number: num
   if (!shouldClose && live && /^pull_request\.(?:opened|reopened|synchronize|edited)$/.test(kind)) {
     const ev = yield* intakeEvent(deps, pr, decision);
     if (kind === "pull_request.synchronize") ev.type = "pr.synchronized";
-    // The reconciler sweeper retries from GitHub state (REQ-741); never fail the check for this.
-    const posted = yield* Effect.isSuccess(port(() => deps.api.postEvent(ev)));
+    // Retry transient Task API failures and log non-2xx instead of silently swallowing (#88279).
+    const posted = yield* postEventBestEffort(deps, pr.number, ev);
     if (posted && ev.submission_gate === "passed") res.intake.push(decision.intake!.finding_id);
-  } else if (!shouldClose && live && kind !== RECHECK_KIND && decision.conclusion === "success") {
-    // Any other run of the gate on an open PR (a review, a label, ready for review) that passes tells the Task API
-    // so. Without this a PR that failed once and passed later, after an approval, stayed
-    // `failing-pr` until its next push and blocked its author's leases (issue 17658). Best effort, like the above.
-    // The open-PR recheck is left out: it runs many PRs against a deadline.
-    yield* Effect.isSuccess(port(() => deps.api.postEvent({ type: "pr.checks", pr: pr.number, conclusion: "success" })));
+  } else if (!shouldClose && live && authorChecks(decision) === "passing") {
+    // Any other run of the gate on an open PR (a review, a label, ready for review, or the bounded open-PR recheck)
+    // that is passing, including wait-only failures such as approval-required, tells the Task API so. Without this a
+    // PR that failed once and later passed or began waiting on approvals stayed `failing-pr` until its next push and
+    // blocked its author's leases (issues 17658, 52123, 88279).
+    yield* postEventBestEffort(deps, pr.number, { type: "pr.checks", pr: pr.number, conclusion: "success", head_sha: pr.head_sha });
   }
   if (Result.isFailure(tip)) return yield* Effect.fail(tip.failure);
   if (Result.isFailure(reconciliation)) return yield* Effect.fail(reconciliation.failure);
