@@ -86,21 +86,34 @@ it("prefers tags, then copies, then current; a failed show does not hide other t
   ]);
 });
 
-it("verifies signed release bytes independently of tags and tries current signatures in order", () => {
-  const bytes = fixture(archive);
-  const signature = fixture(`${archive}.minisig`);
+it("verifies signed release bytes independently of tags, tries current signatures in order, and enforces SEC-14", () => {
+  // Use a permanently signed release under protocol/versions/ so this test stays green during an unsigned
+  // protocol bump PR before sign-protocol-custodial.sh lands protocol/protocol.txt.minisig.
+  const signedRelease = `${releases}protocol-v0.3.10.txt`;
+  const activeBytes = fixture(signedRelease);
+  const activeSignature = fixture(`${signedRelease}.minisig`);
+  const activeVersion = /^Version:\s*(\d+\.\d+\.\d+)/m.exec(activeBytes.toString("utf8"))![1]!;
+  const activeReleaseSig = `${releases}protocol-v${activeVersion}.txt.minisig`;
+  const retiredBytes = fixture(archive);
+  const retiredSignature = fixture(`${archive}.minisig`);
   const files = {
     "protocol/signing-keys.json": fixture("protocol/signing-keys.json"),
-    [current]: bytes, [archive]: bytes, [`${archive}.minisig`]: signature,
-    [`${releases}protocol-v9.0.0.txt`]: Buffer.from("tampered"), [`${releases}protocol-v9.0.0.txt.minisig`]: signature,
+    [current]: activeBytes, [activeReleaseSig]: activeSignature,
+    [archive]: retiredBytes, [`${archive}.minisig`]: retiredSignature,
+    // SEC-14: copying a legitimately signed older release under a bogus version name must not verify as 9.0.0.
+    [`${releases}protocol-v9.0.0.txt`]: retiredBytes, [`${releases}protocol-v9.0.0.txt.minisig`]: retiredSignature,
   };
   const result = build({ ...files, [`${current}.minisig`]: Buffer.from("invalid") }, { "protocol-v0.2.0": "different" });
   expect(result.minisign).toMatchObject({
-    signed: true, signaturePath: `${archive}.minisig`, lastSignedVersion: "0.2.0",
-    signedBy: "C1DA24EE77117EA2", signedByStatus: "retired",
+    signed: true, signaturePath: activeReleaseSig, lastSignedVersion: "0.2.0",
+    signedBy: "EB9481D5488883E6", signedByStatus: "current",
   });
-  expect(build({ ...files, [`${current}.minisig`]: signature }).minisign.signaturePath).toBe(`${current}.minisig`);
-  expect(build({ ...files, [current]: Buffer.concat([bytes, Buffer.from("\n")]) }).minisign).toMatchObject({
+  expect(build({ ...files, [`${current}.minisig`]: activeSignature }).minisign.signaturePath).toBe(`${current}.minisig`);
+  // Active protocol.txt rolled back to a retired-key signature must not verify as signed, while archive 0.2.0 still verifies.
+  expect(build({ ...files, [current]: retiredBytes, [`${current}.minisig`]: retiredSignature }).minisign).toMatchObject({
+    signed: false, signaturePath: null, signedBy: null, signedByStatus: null, lastSignedVersion: "0.2.0",
+  });
+  expect(build({ ...files, [current]: Buffer.concat([activeBytes, Buffer.from("\n")]) }).minisign).toMatchObject({
     signed: false, signaturePath: null, signedBy: null, lastSignedVersion: "0.2.0",
   });
 });

@@ -1,4 +1,4 @@
-//! Startup configuration from the chosen content checkout and the host's environment. Mirrors api/src/api-config.ts.
+//! Startup configuration from the chosen content checkout and the host's environment.
 //!
 //! Two things differ from TypeScript, so that a server started for a test or comparison reaches nothing outside:
 //!
@@ -7,8 +7,8 @@
 //!   A feature that is asked for without its address stops the start.
 //! - **An address that is not on 127.0.0.1 needs `ALLOW_REAL_CLIENTS=1` too** (http_client.rs).
 use crate::{
-    autoreview::auto_review_enabled, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, Validate, boot_content_root, release_info},
-    context::{ApiConfig, ApiSecrets}, http_client::{Base, check_proxy}, issuefiler::issue_filer_enabled, js::{self, Ms},
+    autoreview::{AutoReviewLimits, auto_review_enabled}, aws::{KeySource, Keys}, checker::{loader::read_content, minisign::{MinisignKey, parse_keyring}}, contentsync::{Boot, TarballLimits, Validate, boot_content_root, release_info},
+    context::{ApiConfig, ApiSecrets}, http_client::{Base, check_proxy}, issuefiler::{BrokerReporterMode, issue_filer_enabled}, js::{self, Ms},
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, io::ErrorKind, path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -29,6 +29,9 @@ fn seconds(env: &Env, name: &str) -> Result<Option<f64>, String> {
 }
 fn required(env: &Env, name: &str) -> Result<String, String> {
     env.get(name).filter(|v| !v.is_empty()).cloned().ok_or(format!("missing required environment variable {name}"))
+}
+fn optional(env: &Env, name: &str) -> Option<String> {
+    env.get(name).filter(|v| !v.is_empty()).cloned()
 }
 
 /// The signing keys of protocol/signing-keys.json; none when the file does not exist. `parse_keyring` drops malformed entries, so a
@@ -80,12 +83,14 @@ pub struct SyncSettings {
     pub validate: Validate,
     pub min_gap: Duration,
     pub interval_seconds: Option<f64>,
+    pub tarball_limits: TarballLimits,
 }
 
 pub struct AutoReview {
     pub function: String,
     pub model: String,
     pub max_in_flight: f64,
+    pub limits: AutoReviewLimits,
 }
 
 /// Sign-in App 0.
@@ -112,6 +117,9 @@ pub struct Outside {
     pub read_token: Option<String>,
     pub lambda: Option<LambdaSettings>,
     pub broker: Option<String>,
+    pub broker_reporter_mode: BrokerReporterMode,
+    /// Optional base origin for polling `/data/ssr-assets.json` every 60 s via conditional ETag (ADR 0050).
+    pub ssr_assets_base: Option<Base>,
     /// HTTPS_PROXY, NO_PROXY and their lower-case forms.
     pub proxy: HashMap<String, String>,
 }
@@ -124,6 +132,8 @@ pub struct Settings {
     pub hostname: String,
     pub repo_root: PathBuf,
     pub export_dir: Option<PathBuf>,
+    /// Optional local path to `ssr-assets.json` for `/node/:id/` SSR stylesheet links.
+    pub ssr_assets_path: Option<PathBuf>,
     pub boot: Boot,
     pub content_sync: Option<SyncSettings>,
     pub auto_review: Option<AutoReview>,
@@ -136,6 +146,9 @@ pub struct Settings {
     pub snapshots_aside: bool,
     /// MAX_CONNECTIONS: more wait in the listen queue.
     pub max_connections: usize,
+    /// SQLITE_WAL_AUTOCHECKPOINT: `PRAGMA wal_autocheckpoint` in pages; None leaves SQLite's 1000. With 0 nothing but Litestream
+    /// checkpoints, so the WAL grows without a limit while Litestream is down. That is an operator's decision, never inferred.
+    pub sqlite_wal_autocheckpoint: Option<u32>,
 }
 
 fn outside(env: &Env) -> Result<Outside, String> {
@@ -162,9 +175,30 @@ fn outside(env: &Env) -> Result<Outside, String> {
     if broker.is_some() && (lambda.is_none() || github_api.is_none()) {
         return Err("BROKER_REPORTER_FUNCTION_NAME needs LAMBDA_BASE and GITHUB_API_BASE".into());
     }
+    let broker_reporter_mode = match env.get("BROKER_REPORTER_MODE").map(String::as_str) {
+        None | Some("") | Some("reporter") => BrokerReporterMode::Reporter,
+        Some("installation-token") => BrokerReporterMode::InstallationToken,
+        Some(_) => return Err("invalid environment variable BROKER_REPORTER_MODE".into()),
+    };
+    let ssr_assets_base = if real && env.get("SSR_ASSETS_POLL").is_none_or(|v| v != "0") {
+        env.get("SITE_ORIGIN")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| Base::parse("SITE_ORIGIN", v, real, false).ok())
+    } else {
+        None
+    };
     Ok(Outside {
-        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), proxy,
+        github_api, github_downloads: base("GITHUB_DOWNLOAD_BASE", false)?, sign_in, lambda, broker, broker_reporter_mode, read_token: env.get("GITHUB_APP_READ_TOKEN").filter(|t| !t.is_empty()).cloned(), ssr_assets_base, proxy,
     })
+}
+
+/// Whether the server could start with these settings, without the secrets, which only its unit has.
+pub fn check(env: &Env) -> Result<Settings, String> {
+    let mut env = env.clone();
+    for secret in ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"] {
+        env.entry(secret.into()).or_insert_with(|| "not-known-here".into());
+    }
+    load_api_config(&env, &|_| {})
 }
 
 /// Reads everything once. `log` gets the line that names the content the server starts with.
@@ -201,6 +235,7 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
             validate: Arc::new(move |root| { project.read(root)?; read_keyring(root).map(drop) }),
             min_gap: Duration::try_from_secs_f64(seconds(env, "CONTENT_SYNC_MIN_GAP_SECONDS")?.unwrap_or(300.0).max(0.0)).map_err(|_| "invalid environment variable CONTENT_SYNC_MIN_GAP_SECONDS")?,
             interval_seconds: seconds(env, "CONTENT_SYNC_INTERVAL_SECONDS")?,
+            tarball_limits: TarballLimits::from_env_lookup(|k| env.get(k).cloned()),
         })
     } else { None };
     let auto_review = match auto_review_enabled(&|k| env.get(k).cloned()) {
@@ -210,19 +245,28 @@ pub fn load_api_config(env: &Env, log: &dyn Fn(&str)) -> Result<Settings, String
                 return Err("AUTO_REVIEW_FUNCTION_NAME needs LAMBDA_BASE".into());
             }
             let max = number(env, "AUTO_REVIEW_MAX_IN_FLIGHT", |n| (1.0..=9_007_199_254_740_991.0).contains(&n))?;
-            Some(AutoReview { function: r.function_name, model: r.model, max_in_flight: max.map_or(r.max_in_flight, f64::floor) })
+            Some(AutoReview { function: r.function_name, model: r.model, max_in_flight: max.map_or(r.max_in_flight, f64::floor), limits: r.limits })
         }
     };
     let issue_filer = env.get("ISSUE_FILER").map(String::as_str);
     let issue_filer_absence = if issue_filer_enabled(issue_filer, outside.broker.as_deref()).is_some() { None } else if issue_filer == Some("0") { Some("disabled") } else { Some("unconfigured") };
+    let sqlite_wal_autocheckpoint = number(env, "SQLITE_WAL_AUTOCHECKPOINT", |n| n.fract() == 0.0 && (0.0..=f64::from(i32::MAX)).contains(&n))?.map(|n| n as u32);
     Ok(Settings {
-        secrets: ApiSecrets { internal_hmac_key: required(env, "INTERNAL_HMAC_KEY")?, address_hash_key: required(env, "ADDRESS_HASH_KEY")?, bot_request_key: required(env, "BOT_REQUEST_KEY")? },
+        secrets: ApiSecrets {
+            internal_hmac_key: required(env, "INTERNAL_HMAC_KEY")?,
+            internal_hmac_key_llm: optional(env, "INTERNAL_HMAC_KEY_LLM"),
+            internal_hmac_key_mirror: optional(env, "INTERNAL_HMAC_KEY_MIRROR"),
+            address_hash_key: required(env, "ADDRESS_HASH_KEY")?,
+            bot_request_key: required(env, "BOT_REQUEST_KEY")?,
+        },
         config, db_path, port, repo_root: boot.root.clone(), boot, content_sync, auto_review, issue_filer_absence, outside,
         // TypeScript listens on 0.0.0.0. This is an experiment: another address has to be asked for.
         hostname: env.get("HOST").cloned().unwrap_or_else(|| "127.0.0.1".into()),
         export_dir: env.get("EXPORT_DIR").filter(|d| !d.is_empty()).map(PathBuf::from),
+        ssr_assets_path: env.get("SSR_ASSETS_PATH").filter(|d| !d.is_empty()).map(PathBuf::from),
         fixed_now: env.get("FIXED_NOW").map(|s| js::parse_date(s).ok_or("invalid environment variable FIXED_NOW")).transpose()?,
         snapshots_aside: env.get("READ_WORKERS").is_none_or(|v| v != "0"),
         max_connections: number(env, "MAX_CONNECTIONS", |n| n.fract() == 0.0 && (1.0..=100_000.0).contains(&n))?.map_or(800, |n| n as usize),
+        sqlite_wal_autocheckpoint,
     })
 }

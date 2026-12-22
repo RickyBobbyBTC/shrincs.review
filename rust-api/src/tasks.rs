@@ -1,17 +1,17 @@
-//! Tasks: import, synthesis, live state, answered questions, the public catalog. Mirrors api/src/tasks.ts.
+//! Tasks: import, synthesis, live state, answered questions, the public catalog.
 //! The public catalog goes into task_catalog.rs (part 9).
 use crate::{
     audit::{AuditInput, append_audit}, autoreview::{designation_lookup, enqueue_from_import},
     checker::{
         campaigns::{bypass_window_campaign_ids, campaign_by_id},
-        derive::{ById, CountedReview, DeriveContext, ReviewerInfo, classify_reviews, derive_finding, derive_node_status},
-        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, auto_task_follow_ups, follow_up_leads, follow_up_policy}, ids::GENERATED_TASK_ID_FLOOR, model::{RecordFile, RepoContent},
+        derive::{ById, CountedReview, DeriveContext, FindingOutcome, ReviewerInfo, classify_reviews, derive_finding, derive_node_status, is_amnesty_promoted_graveyard},
+        knowledge_web::record_content_sha256, follow_ups::{FOLLOW_UP_SUBJECT_PREFIX, DerivedLead, FollowUpPolicy, follow_up_leads, follow_up_policy, normalise_text}, ids::{CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR}, model::{RecordFile, RepoContent},
         policy::Policy,
-        schema::is_lead_auto_id,
+        schema::is_lead_auto_id, text::tokens,
     },
-    context::Ctx, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope},
+    context::Ctx, db::{Args, number}, question_match::{QuestionMatchIndex, QuestionScope, question_text_key},
     graveyard_mission::{enroll_graveyard_mission, is_misalignment_task, settle_misalignment_repo_deliverables},
-    implementers::{is_focus_lab_task, is_focus_symposium_task, maybe_spawn_focus_synthesis}, js, latch::OneMaker, linked_accounts::linked_account_not_counted, links,
+    implementers::{FOCUS_SUFFIX, SECOND_LOOK_SUFFIX, is_focus_lab_task, is_focus_symposium_subject, maybe_spawn_focus_synthesis}, js, latch::OneMaker, linked_accounts::{linked_account_not_counted, linked_accounts}, links,
     people::{is_badge, is_conflicted, is_implementer_id, person_row, refresh_all_tiers}, settle::settle_ledger,
     util::{Category, Error, MIN, Ms, Object, Res, fail, format_id, iso, numbers, parse_id_number, parse_json, parse_json_or, strings},
     window::{Windowable, place_new_task, task_window, windowed, with_placement},
@@ -20,6 +20,7 @@ use indexmap::{IndexMap, IndexSet};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use regex::Regex;
 use rusqlite::params;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::{cell::{OnceCell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::{Arc, LazyLock}};
 
@@ -130,8 +131,9 @@ pub fn all_merged_slots(ctx: &Ctx) -> Res<HashMap<String, i64>> {
 
 /// Live task state (§4.1): stored base state plus the automatic open/full/awaiting-outcome/done moves (REQ-402).
 /// A task whose slots are all fulfilled is `awaiting-outcome` while a submitted pull request is still open, and
-/// `done` once every slot's work is merged (REQ-403). A slot whose only pull request was closed unmerged keeps the
-/// task in `awaiting-outcome`: no policy says when such a slot is offered again.
+/// `done` once every slot's work is merged (REQ-403). When a closing pull request closes unmerged with no other
+/// open or merged closing submission, `release_on_close` releases its fulfilled lease so the task returns to `open`
+/// (policy/dispatch.yaml dispatch-5, #61850).
 /// `slots` is the number, or NaN for legacy text; `counts` are read when not given, and `merged` with them.
 pub fn live_state(ctx: &Ctx, id: &str, base_state: &str, slots: f64, counts: Option<SlotCounts>, merged: Option<i64>) -> Res<String> {
     if base_state != "open" || slots == UNBOUNDED {
@@ -248,6 +250,12 @@ pub fn prepare_content_for_import(repo: &RepoContent, policy: &Policy) {
     repo.memo.get(|| AnswerIndex::build(repo));
     repo_task_meta(repo);
     follow_up_texts(repo);
+    prepared_repo_task_files(repo, policy);
+    prepared_follow_ups(repo);
+    prepared_repo_ids(repo);
+    review_subject_authors(repo);
+    crate::autoreview::prepare_content_for_autoreview(repo);
+    crate::settle::prepare_settlement_key(repo, policy);
 }
 
 fn answer_index(ctx: &Ctx) -> Option<Arc<AnswerIndex>> {
@@ -280,6 +288,198 @@ fn follow_up_texts(repo: &RepoContent) -> Arc<FollowUpTexts> {
     ))
 }
 
+/// Authors of the subjects named by the non-finding reviews of a checkout; the finding loop already has its bundle's
+/// authors. Building this for the 52k nodes and graveyard records on every import was pure work inside the writer.
+struct ReviewSubjectAuthors(FxHashMap<String, Vec<i64>>);
+
+fn review_subject_authors(repo: &RepoContent) -> Arc<ReviewSubjectAuthors> {
+    repo.memo.get(|| {
+        let needed: FxHashSet<&str> = repo.reviews.iter().filter_map(|r| r.str("subject")).collect();
+        let mut out: FxHashMap<String, Vec<i64>> = FxHashMap::default();
+        if needed.is_empty() {
+            return ReviewSubjectAuthors(out);
+        }
+        for x in &repo.nodes {
+            let id = x.id();
+            if needed.contains(id) {
+                out.entry(id.to_owned()).or_insert_with(|| x.authors());
+            }
+        }
+        for x in &repo.graveyard {
+            let id = x.id();
+            if needed.contains(id) {
+                out.entry(id.to_owned()).or_insert_with(|| x.authors());
+            }
+        }
+        ReviewSubjectAuthors(out)
+    })
+}
+
+// ---- pure repo/policy preparation for an import ---------------------------------------------------------------
+
+/// A repo task's import fields and stale flag, built before the writer is taken.
+#[derive(Clone)]
+struct PreparedRepoTaskFile {
+    fields: RepoTaskFields,
+    stale: bool,
+}
+
+/// The canonical duplicate-question identity of a task, computed off the writer (question text key and scope key).
+#[derive(Clone, Default)]
+struct PreparedQuestionKey {
+    text_key: Option<String>,
+    scope_key: String,
+}
+
+fn question_scope_key(baseline: &str, targets_json: &str) -> String {
+    let mut targets = strings(Some(&parse_json(Some(targets_json))));
+    targets.retain(|t| !t.is_empty());
+    let mut refs: Vec<&String> = targets.iter().collect();
+    refs.sort_by(|a, b| js::cmp(a, b));
+    refs.dedup();
+    js::stringify(&json!([baseline, refs]))
+}
+
+fn prepared_question_key(title: &str, baseline: &str, targets_json: &str, min_tokens: f64) -> PreparedQuestionKey {
+    let key = question_text_key(title);
+    let text_key = (!key.is_empty() && tokens(&key).len() as f64 >= min_tokens).then_some(key);
+    PreparedQuestionKey { text_key, scope_key: question_scope_key(baseline, targets_json) }
+}
+
+struct PreparedRepoTaskFiles {
+    cap_bits: Option<u64>,
+    min_tokens_bits: u64,
+    files: Vec<PreparedRepoTaskFile>,
+    keys: Vec<PreparedQuestionKey>,
+    keys_by_id: FxHashMap<Box<str>, usize>,
+}
+
+fn repo_cap_bits(policy: &Policy) -> Option<u64> {
+    policy.num(&["dispatch", "bulk_lead_research_priority_cap"]).map(f64::to_bits)
+}
+
+fn repo_min_tokens_bits(policy: &Policy) -> u64 {
+    follow_up_policy(policy).min_tokens.to_bits()
+}
+
+fn cited_pins(f: &RecordFile) -> Vec<Value> {
+    let refs = f.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let mut cited: Vec<Value> = Vec::new();
+    for pin in refs.iter().map(|p| p.get("pin").cloned().unwrap_or_default()) {
+        if !cited.contains(&pin) {
+            cited.push(pin);
+        }
+    }
+    cited
+}
+
+fn task_file_stale(repo: &RepoContent, pins: &Pins<'_>, f: &RecordFile, cited: &[Value]) -> bool {
+    let missing_pin = cited.iter().any(|p| !pins.known(p));
+    let baseline_differs = f.get("baseline").is_some_and(|b| b.as_str() != Some(&repo.baseline_current));
+    let refs = f.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let compatible_carry = !missing_pin && baseline_differs && !refs.is_empty() && refs.iter().all(|r| pins.compatible_with_current(r));
+    missing_pin || (baseline_differs && !compatible_carry)
+}
+
+fn prepared_repo_task_files(repo: &RepoContent, policy: &Policy) -> Arc<PreparedRepoTaskFiles> {
+    let cap_bits = repo_cap_bits(policy);
+    let min_tokens_bits = repo_min_tokens_bits(policy);
+    if let Some(known) = repo.memo.peek::<PreparedRepoTaskFiles>() && known.cap_bits == cap_bits && known.min_tokens_bits == min_tokens_bits {
+        return known;
+    }
+    let cap = policy.num(&["dispatch", "bulk_lead_research_priority_cap"]);
+    let min_tokens = follow_up_policy(policy).min_tokens;
+    let pins = Pins::new(repo);
+    let mut files = Vec::with_capacity(repo.tasks.len());
+    let mut keys = Vec::with_capacity(repo.tasks.len());
+    let mut keys_by_id: FxHashMap<Box<str>, usize> = FxHashMap::default();
+    for (i, f) in repo.tasks.iter().enumerate() {
+        let cited = cited_pins(f);
+        let stale = task_file_stale(repo, &pins, f, &cited);
+        let fields = RepoTaskFields::of_file_with_cap(repo, f, &cited, cap);
+        keys.push(prepared_question_key(&fields.title, &fields.baseline, &fields.targets, min_tokens));
+        keys_by_id.insert(f.id().into(), i);
+        files.push(PreparedRepoTaskFile { fields, stale });
+    }
+    let prepared = PreparedRepoTaskFiles { cap_bits, min_tokens_bits, files, keys, keys_by_id };
+    repo.memo.set(prepared);
+    // `Memo::set::<T>` stores an `Arc<T>` under `T`'s type; pass the value, not an `Arc`, or `peek::<T>` misses.
+    repo.memo.peek::<PreparedRepoTaskFiles>().expect("just set")
+}
+
+fn prepared_repo_task_files_matching(repo: &RepoContent, policy: &Policy) -> Option<Arc<PreparedRepoTaskFiles>> {
+    repo.memo.peek::<PreparedRepoTaskFiles>().filter(|p|
+        p.cap_bits == repo_cap_bits(policy) && p.min_tokens_bits == repo_min_tokens_bits(policy) && p.files.len() == repo.tasks.len())
+}
+
+/// Follow-up origins, lease IDs and target-pin index over the corpus, built once per checkout instead of on every import.
+struct PreparedFollowUps {
+    origins: FxHashMap<String, Origin>,
+    lease_ids: Vec<String>,
+    target_pins: FxHashMap<String, Vec<String>>,
+}
+
+fn nonempty(v: &Option<String>) -> Option<&str> {
+    v.as_deref().filter(|s| !s.is_empty())
+}
+
+fn prepared_follow_ups(repo: &RepoContent) -> Arc<PreparedFollowUps> {
+    repo.memo.get(|| {
+        let derived = follow_up_leads(repo);
+        let all = &derived.0;
+        let needed: FxHashSet<&str> = all.iter().map(|d| d.source.as_str()).collect();
+        let mut origins: FxHashMap<String, Origin> = FxHashMap::default();
+        let mut note = |r: &RecordFile, id: &str, task: Option<&str>| {
+            if needed.contains(id) {
+                origins.insert(id.to_owned(), Origin { task: task.map(str::to_owned), lease: r.str("lease").map(str::to_owned), pins: pin_ids_of(r) });
+            }
+        };
+        for b in &repo.findings {
+            note(&b.finding, b.finding.id(), b.finding.str("task"));
+        }
+        for g in &repo.graveyard {
+            note(g, g.id(), g.str("task").or_else(|| g.str("subject").filter(|s| s.starts_with("TASK-"))));
+        }
+        for c in &repo.coverage {
+            if let Some(id) = c.str("id") {
+                note(c, id, c.str("task"));
+            }
+        }
+        let lease_ids: IndexSet<String> = all.iter()
+            .filter_map(|d| origins.get(d.source.as_str()).filter(|o| nonempty(&o.task).is_none()))
+            .filter_map(|o| nonempty(&o.lease).map(str::to_owned))
+            .collect();
+        let wanted_targets: HashSet<&str> = all.iter().flat_map(|d| d.targets.iter().map(String::as_str)).collect();
+        let target_pins = target_pin_index(repo, &wanted_targets).into_iter().collect();
+        PreparedFollowUps { origins, lease_ids: lease_ids.into_iter().collect(), target_pins }
+    })
+}
+
+/// Max numeric ID per prefix over the records of a checkout.
+struct PreparedRepoIds(Vec<(String, i64)>);
+
+fn prepared_repo_ids(repo: &RepoContent) -> Arc<PreparedRepoIds> {
+    repo.memo.get(|| {
+        let mut max: IndexMap<&str, (usize, i64)> = IndexMap::new();
+        let mut prefixes: Vec<&str> = Vec::new();
+        let bundles = repo.findings.iter().flat_map(|f| std::iter::once(&f.finding).chain(&f.reviews).chain(&f.decisions));
+        let records = repo.tasks.iter().chain(bundles).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.leads).chain(&repo.graveyard).chain(&repo.nodes);
+        for id in records.filter_map(|r| r.str("id")) {
+            let Some(n) = parse_id_number(id) else { continue };
+            let prefix = id.split('-').next().unwrap();
+            let bucket = if prefix == "TASK" && n > GENERATED_TASK_ID_FLOOR { GENERATED_COUNTER } else { prefix };
+            if let Some((_, top)) = max.get_mut(bucket) {
+                *top = (*top).max(n);
+            } else {
+                let i = prefixes.len();
+                prefixes.push(prefix);
+                max.insert(bucket, (i, n));
+            }
+        }
+        PreparedRepoIds(prefixes.into_iter().zip(max.into_values().map(|(_, n)| n)).map(|(p, n)| (p.to_owned(), n)).collect())
+    })
+}
+
 /// Semantic texts used for duplicate-work screening on a task (`#28844`, `#28448`, `#27745`).
 /// Synthetic `LEAD-auto-*` and `ASK-*`/`IMN-*` tasks store placeholder display titles (`"Follow-up: LEAD-auto-..."`,
 /// `"Question: ASK-..."`) for envelope safety, so duplicate checks must compare their underlying follow-up/question text
@@ -305,6 +505,113 @@ pub fn task_duplicate_texts(ctx: &Ctx, t: &TaskRow) -> Res<Vec<String>> {
         }
     }
     Ok(vec![t.title.clone()])
+}
+
+enum DupTexts<'a> {
+    Borrowed(&'a [String]),
+    Owned(Vec<String>),
+}
+impl DupTexts<'_> {
+    fn as_slice(&self) -> &[String] {
+        match self { DupTexts::Borrowed(s) => s, DupTexts::Owned(v) => v }
+    }
+}
+
+crate::row! {
+    /// The answerable-task columns the import's settlement loop reads; scope/deliverable and the rest stay in the table.
+    struct AnswerableTask {
+        id: String, kind: String, title: String, synthetic: i64, subject: Option<String>, baseline: String, targets: String, base_state: String,
+    }
+}
+
+fn lean_is_sourcing(t: &AnswerableTask) -> bool {
+    t.synthetic == 1 && t.subject.as_deref().is_some_and(|s| s.ends_with("#sourcing") || s.ends_with("#misalignment"))
+}
+fn lean_is_digest(t: &AnswerableTask) -> bool {
+    t.synthetic == 1 && t.kind == "graph-curation" && t.subject.as_deref().is_some_and(|s| s.starts_with("DIG-") && s.ends_with(DIGEST_TASK_SUFFIX))
+}
+fn lean_is_focus_symposium(t: &AnswerableTask) -> bool {
+    t.synthetic == 1 && is_focus_symposium_subject(t.subject.as_deref())
+}
+fn lean_is_focus_lab(t: &AnswerableTask) -> bool {
+    t.synthetic == 1 && t.subject.as_deref().is_some_and(|s| s.ends_with(FOCUS_SUFFIX))
+}
+
+fn answerable_texts_for_index<'a>(ctx: &Ctx, t: &AnswerableTask, follow_up: Option<&'a FollowUpTexts>) -> Res<DupTexts<'a>> {
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^((?:ASK|IMN)-[0-9]+)#(?:question|focus)$").unwrap());
+    static BLANK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n").unwrap());
+    if lean_is_digest(t) {
+        return Ok(DupTexts::Owned(Vec::new()));
+    }
+    if let Some(subject) = t.subject.as_deref().filter(|_| t.synthetic == 1 && t.kind == "lead-research") {
+        if is_lead_auto_id(subject) {
+            return Ok(DupTexts::Borrowed(follow_up.and_then(|t| t.0.get(subject)).map_or(&[][..], Vec::as_slice)));
+        }
+        if let Some(entry) = ENTRY.captures(subject) {
+            let body = ctx.db.get::<String>("SELECT body FROM implementer_entries WHERE id = ?", [&entry[1]])?.unwrap_or_default();
+            let parts: Vec<&str> = BLANK_LINE.split(&body).map(js::trim).filter(|s| !s.is_empty()).collect();
+            return Ok(DupTexts::Owned(match parts.split_first() {
+                Some((first, rest)) if !rest.is_empty() => vec![(*first).to_owned(), rest.join(" ")],
+                _ => parts.into_iter().map(str::to_owned).collect(),
+            }));
+        }
+    }
+    Ok(DupTexts::Owned(vec![t.title.clone()]))
+}
+
+/// The local duplicate-question index of one import. Uses the keys prepared for repo task files without recomputing
+/// the normalisation and scope JSON of ~65k open tasks on every import.
+struct DuplicateIndex {
+    min_tokens: f64,
+    by_scope: FxHashMap<String, FxHashMap<String, Vec<String>>>,
+}
+impl DuplicateIndex {
+    fn new(policy: &Policy) -> DuplicateIndex {
+        DuplicateIndex { min_tokens: follow_up_policy(policy).min_tokens, by_scope: FxHashMap::default() }
+    }
+    fn text_key(&self, text: &str) -> Option<String> {
+        Some(question_text_key(text)).filter(|k| !k.is_empty() && tokens(k).len() as f64 >= self.min_tokens)
+    }
+    fn add_prepared(&mut self, id: &str, key: &PreparedQuestionKey) {
+        if let Some(text) = &key.text_key {
+            self.by_scope.entry(key.scope_key.clone()).or_default().entry(text.clone()).or_default().push(id.to_owned());
+        }
+    }
+    fn add_texts(&mut self, id: &str, texts: &[String], scope_key: &str) {
+        let keys: Vec<String> = texts.iter().filter_map(|t| self.text_key(t)).collect();
+        for key in keys {
+            self.by_scope.entry(scope_key.to_owned()).or_default().entry(key).or_default().push(id.to_owned());
+        }
+    }
+    fn find_prepared<'a>(&'a self, key: &PreparedQuestionKey, exclude: Option<&str>) -> Option<&'a str> {
+        let text = key.text_key.as_ref()?;
+        self.by_scope.get(&key.scope_key)?.get(text)?.iter().map(String::as_str).find(|id| exclude != Some(*id))
+    }
+    fn find_texts<'a>(&'a self, texts: &[String], scope_key: &str, exclude: Option<&str>) -> Option<&'a str> {
+        let by_text = self.by_scope.get(scope_key)?;
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        for text in texts.iter().filter_map(|t| self.text_key(t)) {
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let Some(ids) = by_text.get(&text) else { continue };
+            if let Some(hit) = ids.iter().map(String::as_str).find(|id| exclude != Some(*id)) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
+/// The key of one task for `DuplicateIndex`, from its prepared repo fields when they match the row.
+fn task_key_for<'a>(t: &AnswerableTask, prepared: Option<&'a PreparedRepoTaskFiles>) -> Option<&'a PreparedQuestionKey> {
+    let p = prepared?;
+    if t.synthetic != 0 {
+        return None;
+    }
+    let &idx = p.keys_by_id.get(t.id.as_str())?;
+    let f = &p.files.get(idx)?.fields;
+    if f.title == t.title && f.baseline == t.baseline && f.targets == t.targets { Some(&p.keys[idx]) } else { None }
 }
 
 /// Per-kind index of answered `single_answer_kinds` tasks, kept between requests and updated incrementally.
@@ -429,25 +736,11 @@ impl AnsweredDupCache {
     }
 }
 
-/// `warmAnsweredDuplicateCache`: the cache made anew from what the import has read. An answered task that is neither in
-/// `tasks` nor in the repo counts as indexed and is never looked up.
-fn warm_answered_duplicates(ctx: &Ctx, strict_kinds: &[String], tasks: &[TaskRow], answered: &IndexSet<String>) -> Res {
-    let mut cache = AnsweredDupCache { policy_key: answered_policy_key(ctx, strict_kinds), ..Default::default() };
-    let by_id: HashMap<&str, &TaskRow> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    let meta = ctx.repo.as_deref().map(repo_task_meta);
-    let strict = |kind: &str| strict_kinds.iter().any(|k| k == kind);
-    for id in answered {
-        cache.indexed.insert(id.clone());
-        if let Some(t) = by_id.get(id.as_str()) {
-            if strict(&t.kind) && !is_sourcing_task(t) {
-                cache.add(ctx, &t.kind, id, &task_duplicate_texts(ctx, t)?, &QuestionScope::of_row(t));
-            }
-        } else if let Some((kind, title, scope)) = meta.as_ref().and_then(|m| m.0.get(id)).filter(|m| strict(&m.0)) {
-            cache.add(ctx, kind, id, std::slice::from_ref(title), scope);
-        }
-    }
-    *answered_duplicates(ctx).0.lock() = cache;
-    Ok(())
+/// An import replaces the writer's answered-duplicate cache with an empty one; the first answerable read or claim
+/// rebuilds it lazily (`answered_duplicate_index`), off the content-sync writer transaction instead of inside it.
+/// An answered task that is neither in `tasks` nor in the repo counts as indexed and is never looked up there too.
+fn clear_answered_duplicates(ctx: &Ctx) {
+    *answered_duplicates(ctx).0.lock() = AnsweredDupCache::default();
 }
 
 /// `noteAnsweredDuplicate`: one more answered task, when the cache exists.
@@ -553,9 +846,14 @@ pub fn has_pending_answer(ctx: &Ctx, id: &str, kind: &str) -> Res<bool> {
 }
 
 fn has_open_answer(ctx: &Ctx, task: &str) -> Res<bool> {
+    // Issue #75056: an orphan submission (`p.pr IS NULL`) only holds a task in review while its lease is still
+    // active, fulfilled, or released-as-submitted; released (`no-progress`/`invalid-submission`/etc.), revoked, or
+    // expired leases with no verified open PR never trap the task as `answer-in-review`.
     Ok(ctx.db.exists(
         "SELECT 1 AS n FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr
-         WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') = 'open' LIMIT 1", [task],
+         WHERE l.task = ? AND (s.closing = 1 OR s.finding_id IS NOT NULL)
+           AND (p.state = 'open' OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))
+         LIMIT 1", [task],
     )? || ctx.db.exists("SELECT 1 AS n FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ? AND p.state = 'open' LIMIT 1", [task])?)
 }
 
@@ -600,7 +898,9 @@ pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
          FROM submissions s NOT INDEXED
          JOIN leases l ON l.id = s.lease
          LEFT JOIN prs p ON p.pr = s.pr
-         WHERE (s.closing = 1 OR s.finding_id IS NOT NULL) AND COALESCE(p.state, 'open') IN ('open', 'merged')", [],
+         WHERE (s.closing = 1 OR s.finding_id IS NOT NULL)
+           AND (p.state IN ('open', 'merged')
+                OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))))", [],
     )?;
     let linked = ctx.db.all::<(String, String)>("SELECT DISTINCT l.task, p.state FROM prs p JOIN leases l ON l.id = p.lease WHERE p.state IN ('open', 'merged')", [])?;
     for (task, state) in submitted.into_iter().chain(linked) {
@@ -610,7 +910,7 @@ pub fn read_answered_or_pending(ctx: &Ctx) -> Res<AnsweredOrPending> {
 }
 
 /// The tasks that the content answers, for the public task list (`readCatalogWithheldSets`). Unlike `answered_or_pending_task_ids`,
-/// it counts a record that names no task but a lease of this one whoever wrote it: see "Oddities" in PORTING.md.
+/// it counts a record that names no task but a lease of this one whoever wrote it: see "Behavior that may surprise you" in CONTRIBUTING.md.
 pub fn answered_in_catalog(ctx: &Ctx) -> Res<HashSet<String>> {
     let Some(idx) = answer_index(ctx) else { return Ok(HashSet::new()) };
     let mut out: HashSet<String> = idx.by_task.keys().cloned().collect();
@@ -669,7 +969,11 @@ pub fn withheld(ctx: &Ctx, t: &TaskRow, exclude_holder: Option<i64>) -> Res<Opti
     if has_open_answer(ctx, &t.id)? {
         return Ok(Some(Withheld::AnswerInReview));
     }
-    let held = reserved || ctx.db.exists("SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", [&t.id])?;
+    let now = ctx.now_iso();
+    let held = reserved || ctx.db.exists(
+        &format!("SELECT 1 AS x FROM leases l, (SELECT ?1 AS now) clock WHERE l.task = ?2 AND {LIVE_LEASE_SQL} LIMIT 1"),
+        [&now, &t.id],
+    )?;
     Ok(held.then_some(Withheld::InProgress))
 }
 
@@ -684,11 +988,15 @@ pub struct WithheldSets {
 }
 
 pub fn withheld_sets(ctx: &Ctx, pre: AnsweredOrPending) -> Res<WithheldSets> {
-    let mut held: IndexSet<String> = ctx.db.all("SELECT DISTINCT task FROM leases WHERE state = 'active'", [])?.into_iter().collect();
+    let now = ctx.now_iso();
+    let mut held: IndexSet<String> = ctx.db.all(
+        &format!("SELECT DISTINCT l.task FROM leases l, (SELECT ? AS now) clock WHERE {LIVE_LEASE_SQL}"),
+        [&now],
+    )?.into_iter().collect();
     let mut reserved = IndexSet::new();
     let mut reserved_counts = HashMap::new();
     for (task, n) in ctx.db.all::<(String, i64)>(
-        "SELECT task, COUNT(*) AS n FROM lease_reservations WHERE state = 'pending' AND expires_at > ? GROUP BY task", [ctx.now_iso()],
+        "SELECT task, COUNT(*) AS n FROM lease_reservations WHERE state = 'pending' AND expires_at > ? GROUP BY task", [&now],
     )? {
         reserved.insert(task.clone());
         reserved_counts.insert(task.clone(), n);
@@ -736,17 +1044,32 @@ pub fn next_id(ctx: &Ctx, prefix: &str) -> Res<String> {
         repair_task_counters(ctx)?;
         next = counter(ctx, prefix)?;
     }
-    let n = next.unwrap_or(1);
+    let mut n = next.unwrap_or(1);
+    if prefix == "TASK" && n < CONTRIBUTOR_TASK_ID_FLOOR {
+        // Contributor reservations stay in `[CONTRIBUTOR_TASK_ID_FLOOR, GENERATED_TASK_ID_FLOOR]` so they never
+        // collide with maintainer campaign/wave seeders (`1..799_999`, #61180).
+        n = CONTRIBUTOR_TASK_ID_FLOOR;
+    }
     // Every ID up to the floor is in use: refuse, never hand out an ID in the generated range.
     if prefix == "TASK" && n > GENERATED_TASK_ID_FLOOR {
         return fail(Category::LimitReached, "task-id-range-exhausted");
+    }
+    // Explainer IDs use three digits (`EXP-003` .. `EXP-999`).
+    if prefix == "EXP" && n > 999 {
+        return fail(Category::LimitReached, "exp-id-range-exhausted");
     }
     ctx.db.run("INSERT INTO counters (prefix, next) VALUES (?, ?) ON CONFLICT(prefix) DO UPDATE SET next = excluded.next", params![prefix, n + 1])?;
     Ok(format_id(prefix, n))
 }
 
 pub fn bump_counter(ctx: &Ctx, prefix: &str, used: i64) -> Res {
-    // A used task ID moves the counter of the range it is in (repo files and reservations, or generated tasks).
+    // A used task ID moves the counter of the range it is in:
+    // - `> GENERATED_TASK_ID_FLOOR`: API-generated tasks (`TASKGEN`)
+    // - `CONTRIBUTOR_TASK_ID_FLOOR..=GENERATED_TASK_ID_FLOOR`: contributor-reserved tasks (`TASK`)
+    // - `< CONTRIBUTOR_TASK_ID_FLOOR`: curated/campaign repo tasks (disjoint from `TASK` reservations, #61180)
+    if prefix == "TASK" && used < CONTRIBUTOR_TASK_ID_FLOOR {
+        return Ok(());
+    }
     let prefix = if prefix == "TASK" && used > GENERATED_TASK_ID_FLOOR { GENERATED_COUNTER } else { prefix };
     match counter(ctx, prefix)? {
         None => { ctx.db.run("INSERT INTO counters (prefix, next) VALUES (?, ?)", params![prefix, used + 1])?; }
@@ -765,16 +1088,34 @@ fn next_generated_task_id(ctx: &Ctx) -> Res<String> {
     Ok(format_id("TASK", n))
 }
 
-/// Keeps the two task counters in their ranges. A database from before the split, or one where the shared counter was
-/// pushed past the floor (release 372b570, 2026-12-13), has its `TASK` counter above the floor: reservations would then
-/// fail the validator's task.id-range rule. The generated counter takes over from there, and the `TASK` counter goes
-/// back to one past the highest ID in use at or below the floor (task rows and reserved IDs).
+/// Keeps the task counters in their disjoint ranges: curated/campaign (`< CONTRIBUTOR_TASK_ID_FLOOR`),
+/// contributor reservations (`CONTRIBUTOR_TASK_ID_FLOOR..=GENERATED_TASK_ID_FLOOR`), and generated (`> GENERATED_TASK_ID_FLOOR`).
 pub fn repair_task_counters(ctx: &Ctx) -> Res {
-    let mut used = ctx.db.all::<String>("SELECT id FROM tasks WHERE id LIKE 'TASK-%'", [])?;
-    used.extend(ctx.db.all::<String>("SELECT id FROM lease_ids WHERE prefix = 'TASK'", [])?);
+    // Scalar SQL over the primary-key range of TASK-* IDs instead of loading every task and every reserved ID into
+    // memory on each import (95k tasks and a full lease_ids scan before). Matches parse_id_number: six or more digits.
+    let max_task = |table: &str, contributor_band: bool| -> Res<Option<i64>> {
+        let range = if contributor_band {
+            format!("BETWEEN {CONTRIBUTOR_TASK_ID_FLOOR} AND {GENERATED_TASK_ID_FLOOR}")
+        } else {
+            format!("> {GENERATED_TASK_ID_FLOOR}")
+        };
+        let sql = format!(
+            "SELECT MAX(CAST(substr(id, 6) AS INTEGER)) FROM {table}
+             WHERE id >= 'TASK-' AND id < 'TASK.' AND length(substr(id, 6)) >= 6
+               AND substr(id, 6) NOT GLOB '*[^0-9]*' AND CAST(substr(id, 6) AS INTEGER) {range}"
+        );
+        Ok(ctx.db.get::<Option<i64>>(&sql, [])?.flatten())
+    };
+    let max_pair = |contributor_band: bool| -> Res<Option<i64>> {
+        Ok(match (max_task("tasks", contributor_band)?, max_task("lease_ids", contributor_band)?) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+    };
     let next = counter(ctx, "TASK")?;
-    let (low, generated): (Vec<i64>, Vec<i64>) = used.iter().map(|id| parse_id_number(id).unwrap_or(0)).partition(|n| *n <= GENERATED_TASK_ID_FLOOR);
-    if let Some(top) = generated.into_iter().max() {
+    let contributor_top = max_pair(true)?;
+    let generated_top = max_pair(false)?;
+    if let Some(top) = generated_top {
         bump_counter(ctx, GENERATED_COUNTER, top)?;
     }
     // `next` itself is the ID the next reservation gets, so floor + 1 is already out of range (issue 3363).
@@ -782,10 +1123,14 @@ pub fn repair_task_counters(ctx: &Ctx) -> Res {
         if next - 1 > GENERATED_TASK_ID_FLOOR {
             bump_counter(ctx, GENERATED_COUNTER, next - 1)?;
         }
-        ctx.db.run("UPDATE counters SET next = ? WHERE prefix = 'TASK'", [low.into_iter().max().unwrap_or(0) + 1])?;
+        let reset = contributor_top.map_or(CONTRIBUTOR_TASK_ID_FLOOR, |t| t + 1);
+        ctx.db.run("UPDATE counters SET next = ? WHERE prefix = 'TASK'", [reset])?;
+    } else if let Some(top) = contributor_top {
+        bump_counter(ctx, "TASK", top)?;
     }
     Ok(())
 }
+
 
 // ---- escalation and the derivation context ------------------------------------------------------------------------
 
@@ -875,12 +1220,15 @@ impl ReviewTimes {
             GROUP BY i.id, l.id, l.ended_at", [],
         )?;
         for (id, at) in reserved {
-            if let Some(at) = at.filter(|at| !at.is_empty()) {
+            if let Some(at) = at.filter(|at| crate::snapshot::is_snapshot_instant(at)) {
                 latest(&mut out.by_review, id, at);
             }
         }
-        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%'", [])? {
-            latest(&mut out.by_pair, (reviewer, subject.split('#').next().unwrap().to_owned()), at);
+        // Server-recorded times only: repo front-matter `created` values are contributor-supplied.
+        for (reviewer, subject, at) in ctx.db.all::<(i64, String, String)>("SELECT reviewer, subject, at FROM review_history WHERE at LIKE '%T%' AND source != 'repo'", [])? {
+            if crate::snapshot::is_snapshot_instant(&at) {
+                latest(&mut out.by_pair, (reviewer, subject.split('#').next().unwrap().to_owned()), at);
+            }
         }
         Ok(out)
     }
@@ -910,8 +1258,13 @@ pub fn derive_ctx_without_designations(ctx: &Ctx, repo: Option<&Arc<RepoContent>
             let known: &HashMap<String, i64> = once(&known, || Ok(ctx.db.all::<(String, i64)>("SELECT review, person FROM human_confirmations", [])?.into_iter().collect()))?;
             Ok(known.get(review) == Some(&reviewer))
         }) }),
-        active_review_leases: Some({ let ctx = own(); Rc::new(move |finding| {
-            ctx.db.count("SELECT COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE t.subject = ? AND l.state = 'active'", [finding])
+        active_review_leases: Some({ let ctx = own(); let counts: OnceCell<FxHashMap<String, i64>> = OnceCell::new(); Rc::new(move |finding| {
+            // One grouped read for the whole derivation pass instead of one query per finding (tens of thousands
+            // per import). No pass that derives changes leases, so this is the same snapshot memoized_reads took.
+            let counts = once(&counts, || Ok(ctx.db.all::<(String, i64)>(
+                "SELECT t.subject, COUNT(*) AS n FROM leases l JOIN tasks t ON t.id = l.task WHERE l.state = 'active' AND t.subject IS NOT NULL GROUP BY t.subject", [],
+            )?.into_iter().collect()))?;
+            Ok(counts.get(finding).copied().unwrap_or(0))
         }) }),
         // As in TypeScript, the app's own content, also when `repo` is another.
         escalation_closed: Some({ let ctx = own(); Rc::new(move |finding, round| escalation_closed(&ctx, ctx.repo.as_deref(), finding, round)) }),
@@ -1019,18 +1372,47 @@ crate::row! {
     struct ExistingTask {
         id: String, slots: f64, badge_slots: f64, priority: f64, base_state: String, subject_authors: String, baseline: String, pins: String,
     }
+    struct PreloadedSynthRow {
+        id: String, kind: String, subject: String, subject_round: Option<i64>, slots: f64, badge_slots: f64, priority: f64, base_state: String,
+        subject_authors: String, baseline: String, pins: String,
+    }
 }
+
+const EXISTING_SYNTH_SQL: &str = "SELECT id, slots, badge_slots, priority, base_state, subject_authors, baseline, pins FROM tasks WHERE synthetic = 1 AND kind = ? AND subject = ? AND subject_round = ?";
 
 /// Makes the generated task of (kind, subject, round), or brings an existing one up to date. True when it made one.
 pub fn ensure_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &str) -> Res<bool> {
-    let existing = ctx.db.get::<ExistingTask>(
-        "SELECT id, slots, badge_slots, priority, base_state, subject_authors, baseline, pins FROM tasks WHERE synthetic = 1 AND kind = ? AND subject = ? AND subject_round = ?",
-        params![spec.kind, spec.subject, spec.round],
-    )?;
+    ensure_synthetic_with(ctx, spec, request_id, actor, None).map(|(created, _)| created)
+}
+
+/// The same, with an optional preloaded table of existing synthetic tasks `(kind, subject, round) -> row`, kept up to
+/// date in memory across one import so the tens of thousands of per-record lookups become one bulk read.
+fn ensure_synthetic_with(
+    ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &str, cache: Option<&mut FxHashMap<(String, String, i64), ExistingTask>>,
+) -> Res<(bool, ExistingTask)> {
+    let key = cache.as_ref().map(|_| (spec.kind.clone(), spec.subject.clone(), spec.round));
+    let existing = match (cache.as_deref(), key.as_ref()) {
+        (Some(map), Some(key)) => match map.get(key) {
+            Some(t) => Some(t.clone()),
+            None => ctx.db.get::<ExistingTask>(EXISTING_SYNTH_SQL, params![spec.kind, spec.subject, spec.round])?,
+        },
+        _ => ctx.db.get::<ExistingTask>(EXISTING_SYNTH_SQL, params![spec.kind, spec.subject, spec.round])?,
+    };
     if let Some(t) = existing {
-        update_synthetic(ctx, spec, &t, request_id, actor)?;
-        return Ok(false);
+        let updated = update_synthetic(ctx, spec, &t, request_id, actor)?;
+        if let Some(map) = cache && let Some(key) = key {
+            map.insert(key, updated.clone());
+        }
+        return Ok((false, updated));
     }
+    let created = insert_synthetic(ctx, spec, request_id, actor)?;
+    if let Some(map) = cache && let Some(key) = key {
+        map.insert(key, created.clone());
+    }
+    Ok((true, created))
+}
+
+fn insert_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &str) -> Res<ExistingTask> {
     let now = ctx.now();
     let merged = ctx.db.get::<String>("SELECT merged_at FROM merges WHERE subject = ?", [spec.subject.split('#').next()])?;
     let bound = |i: usize| js::number_of(ctx.policy.at(&["quorum", "review_slot_jitter_minutes"]).and_then(|v| v.get(i)));
@@ -1057,17 +1439,19 @@ pub fn ensure_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &s
     let (kind, subject, round) = (&spec.kind, &spec.subject, spec.round);
     let scope = spec.scope.clone().unwrap_or_else(|| format!("Assigned {kind} of {subject} (review round {round}). Follow protocol/templates/{kind}.md."));
     // Active task window (ADR 0041): a generated question enters the backlog when the active set is full.
-    let backlog = place_new_task(ctx, &Windowable { kind, synthetic: true, subject: Some(subject), slots: spec.slots, unwindowed: spec.unwindowed })?;
+    let backlog = place_new_task(ctx, &Windowable { kind, synthetic: true, subject: Some(subject), slots: spec.slots, unwindowed: spec.unwindowed, campaign: spec.campaign.as_deref() })?;
     let deliverable = spec.deliverable.as_deref().unwrap_or(if kind == "finding-review" { "One review file: findings/<FND>/reviews/<REV>.md" } else { "One review file: reviews/<REV>.md" });
     let imported_at = iso(now);
+    let pins_json = json_text(&unique_pin_ids(spec.pins.as_deref().unwrap_or_default()));
+    let authors_json = json_text(&spec.authors);
     ctx.db.run(
         "INSERT INTO tasks (id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, badge_slots, priority,
           points_basis, deliverable, base_state, synthetic, subject, subject_round, subject_authors, subject_severity, available_at, imported_at, backlog,
           campaign, parent_task, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 'by-outcome', ?, 'open', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
-            id, kind, spec.title, scope, spec.scope_by_maintainer, json_text(&spec.targets), spec.baseline, json_text(&unique_pin_ids(spec.pins.as_deref().unwrap_or_default())), spec.track,
-            spec.min_tier, number(spec.slots), number(spec.badge_slots), number(spec.priority.unwrap_or(0.0)), deliverable, subject, round, json_text(&spec.authors), spec.severity,
+            id, kind, spec.title, scope, spec.scope_by_maintainer, json_text(&spec.targets), spec.baseline, &pins_json, spec.track,
+            spec.min_tier, number(spec.slots), number(spec.badge_slots), number(spec.priority.unwrap_or(0.0)), deliverable, subject, round, &authors_json, spec.severity,
             available, imported_at, backlog, spec.campaign, spec.parent_task, spec.follow_up_depth, spec.max_follow_up_depth, spec.follow_up_min, spec.follow_up_max,
         ],
     )?;
@@ -1078,18 +1462,23 @@ pub fn ensure_synthetic(ctx: &Ctx, spec: &SynthSpec, request_id: &str, actor: &s
     if backlog {
         data["backlog"] = true.into();
     }
+    let created = ExistingTask {
+        id: id.clone(), slots: spec.slots, badge_slots: spec.badge_slots, priority: spec.priority.unwrap_or(0.0), base_state: "open".into(),
+        subject_authors: authors_json, baseline: spec.baseline.clone(), pins: pins_json,
+    };
     append_audit(ctx, AuditInput {
         at: imported_at, actor: actor.into(), op: "task.synthesize", object: id, new_state: Some("open".into()), request_id: request_id.into(),
         reason: Some(format!("{kind} for {subject} round {round}")), data, ..Default::default()
     })?;
-    Ok(true)
+    Ok(created)
 }
 
-fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &str, actor: &str) -> Res {
+fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &str, actor: &str) -> Res<ExistingTask> {
     let audit = |op: &'static str, state: Option<&str>, reason: &str, data: Value| append_audit(ctx, AuditInput {
         at: ctx.now_iso(), actor: actor.into(), op, object: t.id.clone(), prior_state: state.map(str::to_owned), new_state: state.map(str::to_owned),
         request_id: request_id.into(), reason: Some(reason.into()), data,
     });
+    let mut updated = t.clone();
     // A subject can gain authors after its task was made: a graph-curation PR adds its curator to the node's authors.
     // Keep the stored list current so the own-work check (eligibleFor, protocol 7.1) sees them. Never drop an author:
     // whoever was an author once stays excluded from reviewing it.
@@ -1097,32 +1486,39 @@ fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &
     let added: Vec<i64> = spec.authors.iter().copied().filter(|a| !authors.contains(a)).collect();
     if !added.is_empty() {
         authors.extend(&added);
-        ctx.db.run("UPDATE tasks SET subject_authors = ? WHERE id = ?", params![json_text(&authors), t.id])?;
+        let next_authors = json_text(&authors);
+        ctx.db.run("UPDATE tasks SET subject_authors = ? WHERE id = ?", params![next_authors, t.id])?;
         audit("task.authors", None, "subject authors changed", json!({ "added": added, "subject_authors": authors }))?;
+        updated.subject_authors = next_authors;
     }
     if t.base_state != "open" {
-        return Ok(());
+        return Ok(updated);
     }
     // The subject moves to a new baseline or new pins after its task was made (a baseline-update PR, issue 948): an
     // open task follows it, so a lease names what the reviewer must check now. A done task keeps what it was reviewed at.
     let pins = spec.pins.as_ref().map_or_else(|| t.pins.clone(), |p| json_text(&unique_pin_ids(p)));
     if t.baseline != spec.baseline || t.pins != pins {
-        ctx.db.run("UPDATE tasks SET baseline = ?, pins = ? WHERE id = ?", params![spec.baseline, pins, t.id])?;
+        ctx.db.run("UPDATE tasks SET baseline = ?, pins = ? WHERE id = ?", params![spec.baseline, &pins, t.id])?;
         let list = |text: &str| parse_json_or(text, json!([]));
         audit("task.rebaseline", Some("open"), "subject baseline or pins changed", json!({
             "baseline": spec.baseline, "pins": list(&pins), "prior": { "baseline": t.baseline, "pins": list(&t.pins) },
         }))?;
+        updated.baseline = spec.baseline.clone();
+        updated.pins = pins;
     }
     // Policy changes (ADR 0032) reach open tasks: more slots (never fewer) and badge reservations dropped.
     if t.slots < spec.slots || t.badge_slots > spec.badge_slots {
         let (slots, badge_slots) = (t.slots.max(spec.slots), t.badge_slots.min(spec.badge_slots));
         ctx.db.run("UPDATE tasks SET slots = ?, badge_slots = ? WHERE id = ?", params![number(slots), number(badge_slots), t.id])?;
         audit("task.reslot", Some("open"), "policy", json!({ "slots": js::num(slots), "badge_slots": js::num(badge_slots) }))?;
+        updated.slots = slots;
+        updated.badge_slots = badge_slots;
     }
     if let Some(priority) = spec.priority.filter(|p| *p != t.priority) {
         ctx.db.run("UPDATE tasks SET priority = ? WHERE id = ?", params![number(priority), t.id])?;
+        updated.priority = priority;
     }
-    Ok(())
+    Ok(updated)
 }
 
 // ---- answered tasks -----------------------------------------------------------------------------------------------
@@ -1130,6 +1526,7 @@ fn update_synthetic(ctx: &Ctx, spec: &SynthSpec, t: &ExistingTask, request_id: &
 /// Reasons of `task.state` audit entries. A rebuild replays them.
 pub const SUBJECT_DECIDED: &str = "subject-decided";
 pub const SUBJECT_UNDECIDED: &str = "subject-undecided";
+pub const SUBJECT_REMOVED: &str = "subject-removed";
 pub const ROUND_SUPERSEDED: &str = "round-superseded";
 pub const FOLLOW_UP_REMOVED: &str = "follow-up-promoted-or-removed";
 pub const FOLLOW_UP_RESTORED: &str = "follow-up-restored";
@@ -1241,7 +1638,7 @@ impl Change<'_> {
     }
 }
 
-/// Gives a generated task a fresh ID in the generated range; its leases, notes and round entries follow it.
+/// Gives a generated task a fresh ID in the generated range; its leases, reservations, notes, mirror pointers, and round entries follow it.
 fn move_generated_task(ctx: &Ctx, t: &TaskRow, now: &str, by: &Change) -> Res {
     let to = next_generated_task_id(ctx)?;
     let leases = ctx.db.all::<String>("SELECT id FROM leases WHERE task = ? ORDER BY id", [&t.id])?;
@@ -1249,9 +1646,11 @@ fn move_generated_task(ctx: &Ctx, t: &TaskRow, now: &str, by: &Change) -> Res {
         "UPDATE tasks SET id = ? WHERE id = ?",
         "UPDATE tasks SET parent_task = ? WHERE parent_task = ?",
         "UPDATE leases SET task = ? WHERE task = ?",
+        "UPDATE lease_reservations SET task = ? WHERE task = ?",
         "UPDATE notes SET task = ? WHERE task = ?",
         "UPDATE implementer_entries SET round_task = ? WHERE round_task = ?",
         "UPDATE misalignments SET task_id = ? WHERE task_id = ?",
+        "UPDATE mirror_feedback SET second_look_task = ? WHERE second_look_task = ?",
     ] {
         ctx.db.run(sql, [&to, &t.id])?;
     }
@@ -1301,18 +1700,9 @@ fn repair_in_place_takeovers(ctx: &Ctx, now: &str, by: &Change) -> Res {
 }
 
 fn seed_counters(ctx: &Ctx, repo: &RepoContent) -> Res {
-    let mut max: IndexMap<&str, (&str, i64)> = IndexMap::new();
-    let bundles = repo.findings.iter().flat_map(|f| std::iter::once(&f.finding).chain(&f.reviews).chain(&f.decisions));
-    let records = repo.tasks.iter().chain(bundles).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.leads).chain(&repo.graveyard).chain(&repo.nodes);
-    for id in records.filter_map(|r| r.str("id")) {
-        let Some(n) = parse_id_number(id) else { continue };
-        let prefix = id.split('-').next().unwrap();
-        let bucket = if prefix == "TASK" && n > GENERATED_TASK_ID_FLOOR { GENERATED_COUNTER } else { prefix };
-        let top = max.entry(bucket).or_insert((prefix, n));
-        top.1 = top.1.max(n);
-    }
-    for (prefix, n) in max.into_values() {
-        bump_counter(ctx, prefix, n)?;
+    let ids = prepared_repo_ids(repo);
+    for (prefix, n) in &ids.0 {
+        bump_counter(ctx, prefix, *n)?;
     }
     repair_task_counters(ctx)
 }
@@ -1382,7 +1772,7 @@ fn given<'a>(r: &'a RecordFile, key: &str) -> Option<&'a Value> {
 
 /// The columns an import sets on a repo task, beside `imported_at`, `available_at` and `backlog`. Compared with the stored
 /// row to see whether the file changed.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct RepoTaskFields {
     kind: String,
     title: String,
@@ -1398,7 +1788,6 @@ struct RepoTaskFields {
     priority: f64,
     points_basis: String,
     deliverable: String,
-    base_state: String,
     path: Option<String>,
     campaign: Option<String>,
     parent_task: Option<String>,
@@ -1409,35 +1798,30 @@ struct RepoTaskFields {
 }
 
 impl RepoTaskFields {
-    fn of_row(t: &TaskRow) -> RepoTaskFields {
-        let t = t.clone();
-        RepoTaskFields {
-            kind: t.kind, title: t.title, scope: t.scope, scope_by_maintainer: t.scope_by_maintainer, targets: t.targets, baseline: t.baseline, pins: t.pins, skill_track: t.skill_track,
-            min_tier: t.min_tier, tools: t.tools, slots: t.slots, priority: t.priority, points_basis: t.points_basis, deliverable: t.deliverable, base_state: t.base_state, path: t.path,
-            campaign: t.campaign, parent_task: t.parent_task, follow_up_depth: t.follow_up_depth, max_follow_up_depth: t.max_follow_up_depth, follow_up_min: t.follow_up_min,
-            follow_up_max: t.follow_up_max,
-        }
-    }
-
-    /// `pins`: the pin IDs it cites. `base`: its state.
-    fn of_file(ctx: &Ctx, repo: &RepoContent, f: &RecordFile, pins: &[Value], base: &str) -> RepoTaskFields {
+    /// `pins`: the pin IDs it cites.
+    fn of_file_with_cap(repo: &RepoContent, f: &RecordFile, pins: &[Value], cap: Option<f64>) -> RepoTaskFields {
         let text = |k: &str| given(f, k).map(|v| js_text(Some(v)));
         let whole = |k: &str| given(f, k).and_then(Value::as_i64);
         let list = |k: &str| given(f, k).map_or_else(|| "[]".into(), js::stringify);
         let maintainer = js::truthy(f.get("scope_author_maintainer"));
         let priority = given(f, "priority").and_then(Value::as_f64).unwrap_or(0.0);
-        let cap = ctx.policy.num(&["dispatch", "bulk_lead_research_priority_cap"]).filter(|_| f.str("kind") == Some("lead-research") && !maintainer);
+        let cap = cap.filter(|_| f.str("kind") == Some("lead-research") && !maintainer);
         RepoTaskFields {
             kind: text("kind").unwrap_or_default(), title: text("title").unwrap_or_default(), scope: text("scope").unwrap_or_default(), scope_by_maintainer: maintainer.into(),
             targets: list("targets"), baseline: text("baseline").unwrap_or_else(|| repo.baseline_current.clone()), pins: json_text(&pins),
             skill_track: text("skill_track").unwrap_or_default(), min_tier: text("min_tier").unwrap_or_default(), tools: list("tools_needed"),
             slots: f.get("slots").and_then(Value::as_f64).unwrap_or(0.0), priority: cap.map_or(priority, |cap| priority.min(cap)), points_basis: js_text(f.get("points_basis")),
-            deliverable: text("deliverable").unwrap_or_default(), base_state: base.into(), path: Some(f.path.clone()), campaign: text("campaign"), parent_task: text("parent"),
+            deliverable: text("deliverable").unwrap_or_default(), path: Some(f.path.clone()), campaign: text("campaign"), parent_task: text("parent"),
             follow_up_depth: whole("follow_up_depth").unwrap_or(0), max_follow_up_depth: whole("max_follow_up_depth"), follow_up_min: whole("follow_up_min"), follow_up_max: whole("follow_up_max"),
         }
     }
 
-    fn insert(&self, ctx: &Ctx, id: &str, now: &str, backlog: bool) -> Res {
+    fn of_file(ctx: &Ctx, repo: &RepoContent, f: &RecordFile, pins: &[Value]) -> RepoTaskFields {
+        let cap = ctx.policy.num(&["dispatch", "bulk_lead_research_priority_cap"]);
+        RepoTaskFields::of_file_with_cap(repo, f, pins, cap)
+    }
+
+    fn insert(&self, ctx: &Ctx, id: &str, now: &str, base: &str, backlog: bool) -> Res {
         ctx.db.run(
             "INSERT INTO tasks (kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis,
               deliverable, base_state, path, imported_at, id, available_at, backlog,
@@ -1445,24 +1829,50 @@ impl RepoTaskFields {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 self.kind, self.title, self.scope, self.scope_by_maintainer, self.targets, self.baseline, self.pins, self.skill_track, self.min_tier, self.tools, number(self.slots),
-                number(self.priority), self.points_basis, self.deliverable, self.base_state, self.path, now, id, now, backlog,
+                number(self.priority), self.points_basis, self.deliverable, base, self.path, now, id, now, backlog,
                 self.campaign, self.parent_task, self.follow_up_depth, self.max_follow_up_depth, self.follow_up_min, self.follow_up_max,
             ],
         ).map(drop)
     }
 
-    fn update(&self, ctx: &Ctx, id: &str, now: &str, backlog: i64) -> Res {
+    fn update(&self, ctx: &Ctx, id: &str, now: &str, base: &str, backlog: i64) -> Res {
         ctx.db.run(
             "UPDATE tasks SET kind=?, title=?, scope=?, scope_by_maintainer=?, targets=?, baseline=?, pins=?, skill_track=?, min_tier=?, tools=?, slots=?,
               priority=?, points_basis=?, deliverable=?, base_state=?, path=?, imported_at=?,
               campaign=?, parent_task=?, follow_up_depth=?, max_follow_up_depth=?, follow_up_min=?, follow_up_max=?, backlog=? WHERE id = ?",
             params![
                 self.kind, self.title, self.scope, self.scope_by_maintainer, self.targets, self.baseline, self.pins, self.skill_track, self.min_tier, self.tools, number(self.slots),
-                number(self.priority), self.points_basis, self.deliverable, self.base_state, self.path, now,
+                number(self.priority), self.points_basis, self.deliverable, base, self.path, now,
                 self.campaign, self.parent_task, self.follow_up_depth, self.max_follow_up_depth, self.follow_up_min, self.follow_up_max, backlog, id,
             ],
         ).map(drop)
     }
+}
+
+/// Compares a stored repo-task row with prepared fields using borrowed row text (no per-row string copies).
+fn repo_task_row_matches(row: &crate::db::Row, f: &RepoTaskFields, base: &str) -> Res<bool> {
+    Ok(row.text(15)?.as_ref() == base
+        && row.text(1)?.as_ref() == f.kind
+        && row.text(2)?.as_ref() == f.title
+        && row.text(3)?.as_ref() == f.scope
+        && row.get::<_, i64>(4)? == f.scope_by_maintainer
+        && row.text(5)?.as_ref() == f.targets
+        && row.text(6)?.as_ref() == f.baseline
+        && row.text(7)?.as_ref() == f.pins
+        && row.text(8)?.as_ref() == f.skill_track
+        && row.text(9)?.as_ref() == f.min_tier
+        && row.text(10)?.as_ref() == f.tools
+        && row.get::<_, f64>(11)? == f.slots
+        && row.get::<_, f64>(12)? == f.priority
+        && row.text(13)?.as_ref() == f.points_basis
+        && row.text(14)?.as_ref() == f.deliverable
+        && row.maybe_text(16)?.as_deref() == f.path.as_deref()
+        && row.maybe_text(18)?.as_deref() == f.campaign.as_deref()
+        && row.maybe_text(19)?.as_deref() == f.parent_task.as_deref()
+        && row.get::<_, i64>(20)? == f.follow_up_depth
+        && row.get::<_, Option<i64>>(21)? == f.max_follow_up_depth
+        && row.get::<_, Option<i64>>(22)? == f.follow_up_min
+        && row.get::<_, Option<i64>>(23)? == f.follow_up_max)
 }
 
 /// Import task definitions and synthesize review slots from a checkout of `main`, then settle answered tasks and the
@@ -1495,44 +1905,103 @@ fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res
     let now = ctx.now_iso();
     let pins = Pins::new(repo);
     seed_counters(ctx, repo)?;
-    let existing: HashMap<String, TaskRow> = ctx.db.all::<TaskRow>("SELECT * FROM tasks", [])?.into_iter().map(|t| (t.id.clone(), t)).collect();
+    let prepared = prepared_repo_task_files_matching(repo, &ctx.policy);
+    // The prepared map already indexes every repo task ID; only an unprepared import builds its own.
+    let repo_index: Option<FxHashMap<&str, usize>> = prepared.is_none().then(|| repo.tasks.iter().enumerate().map(|(i, f)| (f.id(), i)).collect());
+    // Stream the repo-task rows and compare them with borrowed row text: loading 65k rows into owned strings and a
+    // HashMap before reading them was hundreds of milliseconds inside the write transaction on every sync.
+    struct PendingRepoUpdate {
+        base: &'static str,
+        prev_base_state: String,
+        prev_baseline: String,
+        prev_pins: String,
+        prev_scope: String,
+        backlog: i64,
+    }
     let bypass = bypass_window_campaign_ids(&repo.campaigns);
-    let mut seen: HashSet<&str> = HashSet::new();
-    for f in &repo.tasks {
-        let id = f.id();
-        seen.insert(id);
-        let refs = f.get("pins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        let mut cited: Vec<Value> = vec![];
-        for pin in refs.iter().map(|p| p.get("pin").cloned().unwrap_or_default()) {
-            if !cited.contains(&pin) {
-                cited.push(pin);
+    let mut matched = vec![false; repo.tasks.len()];
+    let mut updates: FxHashMap<usize, PendingRepoUpdate> = FxHashMap::default();
+    let mut retired: Vec<(String, String)> = Vec::new();
+    ctx.db.each(
+        "SELECT id, kind, title, scope, scope_by_maintainer, targets, baseline, pins, skill_track, min_tier, tools, slots, priority, points_basis,
+                deliverable, base_state, path, backlog, campaign, parent_task, follow_up_depth, max_follow_up_depth, follow_up_min, follow_up_max
+         FROM tasks WHERE synthetic = 0", [], |row| {
+            let id = row.text(0)?;
+            let base_state = row.text(15)?;
+            let found = match (&prepared, &repo_index) {
+                (Some(p), _) => p.keys_by_id.get(id.as_ref()).copied(),
+                (None, Some(index)) => index.get(id.as_ref()).copied(),
+                (None, None) => None,
+            };
+            if let Some(idx) = found {
+                let f = &repo.tasks[idx];
+                let prepared_file = prepared.as_deref().map(|p| &p.files[idx]);
+                let fallback;
+                let (fields, stale) = if let Some(p) = prepared_file {
+                    (&p.fields, p.stale)
+                } else {
+                    let cited = cited_pins(f);
+                    let stale = task_file_stale(repo, &pins, f, &cited);
+                    fallback = RepoTaskFields::of_file(ctx, repo, f, &cited);
+                    (&fallback, stale)
+                };
+                let base = if js::truthy(f.get("retired")) { "retired" } else if js::truthy(f.get("paused")) { "paused" }
+                    else if base_state.as_ref() == "done" { "done" } else if stale { "stale-baseline" } else { "open" };
+                let backlog: i64 = row.get(17)?;
+                let bypass_window = fields.campaign.as_deref().is_some_and(|c| bypass.contains(c));
+                if (bypass_window && base == "open" && backlog == 1) || !repo_task_row_matches(row, fields, base)? {
+                    updates.insert(idx, PendingRepoUpdate {
+                        base, prev_base_state: base_state.into_owned(), prev_baseline: row.text(6)?.into_owned(),
+                        prev_pins: row.text(7)?.into_owned(), prev_scope: row.text(3)?.into_owned(), backlog,
+                    });
+                }
+                matched[idx] = true;
+            } else if base_state.as_ref() != "retired" {
+                retired.push((id.into_owned(), base_state.into_owned()));
             }
-        }
-        let missing_pin = cited.iter().any(|p| !pins.known(p));
-        let baseline_differs = f.get("baseline").is_some_and(|b| b.as_str() != Some(&repo.baseline_current));
-        let compatible_carry = !missing_pin && baseline_differs && !refs.is_empty() && refs.iter().all(|r| pins.compatible_with_current(r));
-        let stale = missing_pin || (baseline_differs && !compatible_carry);
-        // A repo task whose ID the API already gave to a task it generated (a review or follow-up task). Before the ID
-        // ranges were split, proposals picked IDs ahead of the shared counter, and batches merged out of order met IDs
-        // issued in between (2026-12-13: the import overwrote ten generated tasks, then failed on tasks_subject and
-        // stopped). The repo file gets the ID. The generated task keeps everything else, its leases and notes included,
-        // under a fresh ID in the generated range, so the repo task starts with no leases of its own.
-        let mut prev = existing.get(id);
-        if let Some(t) = prev.filter(|t| t.synthetic == 1) {
-            move_generated_task(ctx, t, &now, by)?;
-            prev = None;
-        }
-        let base = if js::truthy(f.get("retired")) { "retired" } else if js::truthy(f.get("paused")) { "paused" }
-            else if prev.is_some_and(|p| p.base_state == "done") { "done" } else if stale { "stale-baseline" } else { "open" };
-        let fields = RepoTaskFields::of_file(ctx, repo, f, &cited, base);
-        let bypass_window = fields.campaign.as_deref().is_some_and(|c| bypass.contains(c));
-        let Some(prev) = prev else {
+            Ok(())
+        },
+    )?;
+    let mut synthetic_ids: Option<FxHashSet<String>> = None;
+    let mut missed = 0usize;
+    for (idx, f) in repo.tasks.iter().enumerate() {
+        let id = f.id();
+        let prepared_file = prepared.as_deref().map(|p| &p.files[idx]);
+        let fallback;
+        let (fields, stale) = if let Some(p) = prepared_file {
+            (&p.fields, p.stale)
+        } else {
+            let cited = cited_pins(f);
+            let stale = task_file_stale(repo, &pins, f, &cited);
+            fallback = RepoTaskFields::of_file(ctx, repo, f, &cited);
+            (&fallback, stale)
+        };
+        if !matched[idx] {
+            missed += 1;
+            if missed > 32 && synthetic_ids.is_none() {
+                synthetic_ids = Some(ctx.db.all::<String>("SELECT id FROM tasks WHERE synthetic = 1", [])?.into_iter().collect());
+            }
+            // A repo task whose ID the API already gave to a task it generated (a review or follow-up task). Before the ID
+            // ranges were split, proposals picked IDs ahead of the shared counter, and batches merged out of order met IDs
+            // issued in between (2026-12-13: the import overwrote ten generated tasks, then failed on tasks_subject and
+            // stopped). The repo file gets the ID. The generated task keeps everything else, its leases and notes included,
+            // under a fresh ID in the generated range, so the repo task starts with no leases of its own.
+            let collision = match &synthetic_ids {
+                Some(ids) => ids.contains(id),
+                None => ctx.db.exists("SELECT 1 AS x FROM tasks WHERE id = ? AND synthetic = 1", [id])?,
+            };
+            if collision && let Some(t) = ctx.db.get::<TaskRow>("SELECT * FROM tasks WHERE id = ?", [id])? {
+                move_generated_task(ctx, &t, &now, by)?;
+            }
+            let base = if js::truthy(f.get("retired")) { "retired" } else if js::truthy(f.get("paused")) { "paused" }
+                else if stale { "stale-baseline" } else { "open" };
+            let bypass_window = fields.campaign.as_deref().is_some_and(|c| bypass.contains(c));
             // Active task window (ADR 0041): a new task of a windowed kind is active while the active set has room and
             // enters the backlog otherwise, unless its campaign explicitly enables `bypass_active_window`. A task that is
             // not open takes no room: it waits in the backlog if it opens later. Tasks already here are not moved.
-            let fresh = Windowable { kind: &fields.kind, synthetic: false, subject: None, slots: fields.slots, unwindowed: bypass_window };
+            let fresh = Windowable { kind: &fields.kind, synthetic: false, subject: None, slots: fields.slots, unwindowed: bypass_window, campaign: fields.campaign.as_deref() };
             let backlog = if base == "open" { place_new_task(ctx, &fresh)? } else { windowed(&task_window(ctx), &fresh) && !ctx.db.suppressed.get() };
-            fields.insert(ctx, id, &now, backlog)?;
+            fields.insert(ctx, id, &now, base, backlog)?;
             let mut data = json!({ "kind": fields.kind, "slots": js::num(fields.slots), "path": f.path });
             if let Some(c) = fields.campaign.as_ref().filter(|c| !c.is_empty()) {
                 data["campaign"] = c.as_str().into();
@@ -1545,30 +2014,29 @@ fn import_tasks(ctx: &Ctx, repo: &RepoContent, by: &Change, settle: bool) -> Res
             })?;
             res.imported += 1;
             continue;
-        };
-        let promote_bypass = bypass_window && base == "open" && prev.backlog == 1;
-        if promote_bypass || RepoTaskFields::of_row(prev) != fields {
-            fields.update(ctx, id, &now, if promote_bypass { 0 } else { prev.backlog })?;
-            if prev.base_state != base {
-                by.audit_state(ctx, now.clone(), id, &prev.base_state, base, "reimport", Value::Null)?;
-                res.changed += 1;
-            }
-            // Record it in any state: a task changed while paused must not reopen with releases against the old text.
-            if prev.baseline != fields.baseline || prev.pins != fields.pins || prev.scope != fields.scope {
-                append_audit(ctx, AuditInput {
-                    at: now.clone(), actor: by.actor.into(), op: "task.rebaseline", object: id.into(), prior_state: Some(prev.base_state.clone()), new_state: Some(base.into()),
-                    request_id: by.request_id.into(), reason: Some("task baseline, pins or scope changed".into()),
-                    data: json!({ "baseline": fields.baseline, "pins": cited, "prior": { "baseline": prev.baseline, "pins": parse_json_or(&prev.pins, json!([])) } }),
-                })?;
-            }
+        }
+        let Some(update) = updates.remove(&idx) else { continue };
+        let base = update.base;
+        let bypass_window = fields.campaign.as_deref().is_some_and(|c| bypass.contains(c));
+        let promote_bypass = bypass_window && base == "open" && update.backlog == 1;
+        fields.update(ctx, id, &now, base, if promote_bypass { 0 } else { update.backlog })?;
+        if update.prev_base_state != base {
+            by.audit_state(ctx, now.clone(), id, &update.prev_base_state, base, "reimport", Value::Null)?;
+            res.changed += 1;
+        }
+        // Record it in any state: a task changed while paused must not reopen with releases against the old text.
+        if update.prev_baseline != fields.baseline || update.prev_pins != fields.pins || update.prev_scope != fields.scope {
+            let cited = cited_pins(f);
+            append_audit(ctx, AuditInput {
+                at: now.clone(), actor: by.actor.into(), op: "task.rebaseline", object: id.into(), prior_state: Some(update.prev_base_state), new_state: Some(base.into()),
+                request_id: by.request_id.into(), reason: Some("task baseline, pins or scope changed".into()),
+                data: json!({ "baseline": fields.baseline, "pins": cited, "prior": { "baseline": update.prev_baseline, "pins": parse_json_or(&update.prev_pins, json!([])) } }),
+            })?;
         }
     }
-    for (id, state) in ctx.db.all::<(String, String)>("SELECT id, base_state FROM tasks WHERE synthetic = 0 AND base_state != 'retired'", [])? {
-        if seen.contains(id.as_str()) {
-            continue;
-        }
-        ctx.db.run("UPDATE tasks SET base_state = 'retired' WHERE id = ?", [&id])?;
-        by.audit_state(ctx, now.clone(), &id, &state, "retired", "removed-from-main", Value::Null)?;
+    for (id, state) in &retired {
+        ctx.db.run("UPDATE tasks SET base_state = 'retired' WHERE id = ?", [id])?;
+        by.audit_state(ctx, now.clone(), id, state, "retired", "removed-from-main", Value::Null)?;
         res.retired += 1;
     }
     // Standing unsolicited-finding task (REQ-204, REQ-301).
@@ -1679,6 +2147,47 @@ fn pin_ids_of(r: &RecordFile) -> Vec<String> {
     unique_pin_ids(&pins)
 }
 
+fn index_target_record_pins(by_id: &mut FxHashMap<String, Vec<String>>, wanted: &HashSet<&str>, r: &RecordFile) {
+    if wanted.contains(r.id()) && !by_id.contains_key(r.id()) {
+        by_id.insert(r.id().to_owned(), pin_ids_of(r));
+    }
+}
+
+/// The first record for each wanted ID in repo scan order: baseline pins, nodes, findings, then the other records.
+/// One pass over the corpus serves every follow-up task in an import.
+fn target_pin_index(repo: &RepoContent, wanted: &HashSet<&str>) -> FxHashMap<String, Vec<String>> {
+    let mut by_id: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    if wanted.is_empty() {
+        return by_id;
+    }
+    for p in &repo.pins {
+        if wanted.contains(p.id()) {
+            by_id.insert(p.id().to_owned(), vec![p.id().to_owned()]);
+        }
+    }
+    for r in &repo.nodes {
+        index_target_record_pins(&mut by_id, wanted, r);
+    }
+    for b in &repo.findings {
+        index_target_record_pins(&mut by_id, wanted, &b.finding);
+    }
+    for r in repo.graveyard.iter().chain(&repo.leads).chain(&repo.tasks).chain(&repo.reviews).chain(&repo.decisions).chain(&repo.coverage) {
+        index_target_record_pins(&mut by_id, wanted, r);
+    }
+    by_id
+}
+
+/// Pin IDs cited by one task's targets from the shared index, deduplicated in target order.
+fn target_pin_ids(index: &FxHashMap<String, Vec<String>>, targets: &[String]) -> Vec<String> {
+    let mut pins = vec![];
+    for t in targets {
+        if let Some(found) = index.get(t) {
+            pins.extend(found.iter().cloned());
+        }
+    }
+    unique_pin_ids(&pins)
+}
+
 /// The synthetic review kinds whose subject is a graph node, a deliverable or a graveyard record (round 1, subject = its ID).
 const OBJECT_REVIEW_KINDS_SQL: &str = "('object-review','statement-check')";
 
@@ -1696,37 +2205,282 @@ fn counted(reviews: &[CountedReview]) -> Vec<(i64, Option<String>)> {
     reviews.iter().filter(|r| r.counted).map(|r| (r.reviewer, Some(r.verdict.clone()))).collect()
 }
 
-fn record_repo_review(ctx: &Ctx, review: &RecordFile, authors: &[i64], subject: &str) -> Res {
-    let reviewer = review.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64);
-    record_review_history(ctx, reviewer, authors, subject, review.str("created").unwrap_or(""), "repo", None)
+fn without_keys(r: &RecordFile, keys: &[&str]) -> RecordFile {
+    let mut out = r.clone();
+    if let Some(o) = out.data.as_object_mut() {
+        for k in keys {
+            o.shift_remove(*k);
+        }
+    }
+    out
 }
 
-type OpenRounds = HashMap<String, Vec<(String, i64)>>;
+fn merge_desired_match(slot: &mut Option<i64>, candidate: Option<i64>) {
+    match (*slot, candidate) {
+        (Some(1), _) => {}
+        (_, Some(1)) => *slot = Some(1),
+        (Some(0), _) => {}
+        (_, Some(0)) => *slot = Some(0),
+        _ => {}
+    }
+}
+
+/// Align `review_history.matched` for a counted finding review with the ledger's actual `review-mismatched` penalty
+/// rules (`points.ts` / `site/src/lib/review-match.ts:classifyReviewMatch`, #117425): non-penalized verdicts
+/// (`valid` / `valid-narrower` / `duplicate-of` under `trivial_is_free`, `duplicate-of` on `accepted`/`refuted`, and
+/// non-matching verdicts on `duplicate` findings) return `None` (`matched IS NULL`) rather than `Some(0)`.
+fn classify_finding_review_match(ctx: &Ctx, out: &FindingOutcome, review: &CountedReview) -> Option<i64> {
+    let is_support = matches!(review.verdict.as_str(), "valid" | "valid-narrower");
+    let is_refute = matches!(review.verdict.as_str(), "invalid" | "not-reproducible" | "out-of-scope" | "trivial");
+    let penalized = |map_key: &str, sev: &str| ctx.policy.num(&["points", map_key, sev]).unwrap_or(0.0) < 0.0;
+    match out.state.as_str() {
+        "accepted" => {
+            if is_support {
+                Some(1)
+            } else if is_refute {
+                let sev = out.verified_severity.as_deref().unwrap_or(&out.claimed_severity);
+                penalized("review_mismatched_refute", sev).then_some(0)
+            } else {
+                None
+            }
+        }
+        "refuted" | "withdrawn" => {
+            if out.state == "withdrawn" && out.withdrawn_after_refutation != Some(true) {
+                return None;
+            }
+            let trivial_is_free = out.refutation_kind.as_deref() == Some("trivial")
+                && matches!(out.claimed_severity.as_str(), "informational" | "low");
+            if is_refute {
+                Some(1)
+            } else if !trivial_is_free && is_support {
+                penalized("review_mismatched_accept", &out.claimed_severity).then_some(0)
+            } else {
+                None
+            }
+        }
+        "duplicate" => {
+            (review.verdict == "duplicate-of" && out.duplicate_of.is_some() && review.duplicate_of == out.duplicate_of).then_some(1)
+        }
+        _ => None,
+    }
+}
+
+fn classify_object_review_match(accepted: bool, penalize_losing: bool, verdict: &str) -> Option<i64> {
+    let is_support = matches!(verdict, "valid" | "valid-narrower");
+    let is_refute = matches!(verdict, "invalid" | "not-reproducible" | "out-of-scope" | "trivial");
+    if (accepted && is_support) || (!accepted && is_refute) {
+        Some(1)
+    } else if penalize_losing && ((accepted && is_refute) || (!accepted && is_support)) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Review history of one import, keyed `subject -> (reviewer, author) -> (matched, mutable_source)`. On an unchanged
+/// sync every repo review is already recorded and its `matched` state already matches, so both `INSERT OR IGNORE` and
+/// `UPDATE` skip SQL entirely; when an outcome overturns or `points-12` aligns `trivial_is_free` exemptions, rows from
+/// `source IN ('repo', 'lease')` without an independence violation update in place (#117425).
+#[derive(Default)]
+struct ReviewHistoryIndex(FxHashMap<String, FxHashMap<(i64, i64), (Option<i64>, bool)>>);
+
+impl ReviewHistoryIndex {
+    fn load(ctx: &Ctx) -> Res<ReviewHistoryIndex> {
+        let mut index = ReviewHistoryIndex::default();
+        ctx.db.each("SELECT reviewer, author, subject, matched, violation, source FROM review_history", [], |row| {
+            let (reviewer, author, subject, matched, violation, source): (i64, i64, String, Option<i64>, i64, String) = (
+                row.get(0)?, row.get(1)?, row.text(2)?.into_owned(), row.get(3)?, row.get(4)?, row.text(5)?.into_owned(),
+            );
+            let mutable_source = violation == 0 && matches!(source.as_str(), "repo" | "lease");
+            index.0.entry(subject).or_default().insert((reviewer, author), (matched, mutable_source));
+            Ok(())
+        })?;
+        Ok(index)
+    }
+
+    fn record(&mut self, ctx: &Ctx, review: &RecordFile, authors: &[i64], subject: &str) -> Res {
+        let Some(reviewer) = review.get("authors").and_then(|a| a.get(0)).and_then(Value::as_i64) else { return Ok(()) };
+        let at = review.str("created").unwrap_or("");
+        for &author in authors.iter().filter(|a| **a != reviewer) {
+            if self.0.get(subject).is_some_and(|rows| rows.contains_key(&(reviewer, author))) {
+                continue;
+            }
+            ctx.db.run(
+                "INSERT OR IGNORE INTO review_history (reviewer, author, subject, at, matched, source) VALUES (?, ?, ?, ?, ?, ?)",
+                params![reviewer, author, subject, at, None::<i64>, "repo"],
+            )?;
+            self.0.entry(subject.to_owned()).or_default().insert((reviewer, author), (None, true));
+        }
+        Ok(())
+    }
+
+    fn mark(&mut self, ctx: &Ctx, subject: &str, side: Option<&str>, reviews: &[(i64, Option<String>)]) -> Res {
+        let Some(side) = side else { return Ok(()) };
+        let Some(rows) = self.0.get_mut(subject) else { return Ok(()) };
+        for (reviewer, verdict) in reviews {
+            let points_to = match verdict.as_deref() {
+                Some("valid" | "valid-narrower") => "support",
+                Some("invalid" | "not-reproducible" | "out-of-scope" | "trivial") => "refute",
+                Some("duplicate-of") => "duplicate",
+                _ => "",
+            };
+            let value = i64::from(side == points_to);
+            for ((rev, author), (matched, _)) in rows.iter_mut() {
+                if *rev == *reviewer && matched.is_none() {
+                    ctx.db.run(
+                        "UPDATE review_history SET matched = ? WHERE reviewer = ? AND author = ? AND subject = ? AND matched IS NULL",
+                        params![value, reviewer, *author, subject],
+                    )?;
+                    *matched = Some(value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_subject(&mut self, ctx: &Ctx, subject: &str, desired_by_reviewer: &FxHashMap<i64, Option<i64>>) -> Res {
+        let Some(rows) = self.0.get_mut(subject) else { return Ok(()) };
+        for (&(reviewer, author), (matched, mutable_source)) in rows.iter_mut() {
+            let desired = desired_by_reviewer.get(&reviewer).copied().flatten();
+            if *mutable_source {
+                if *matched != desired {
+                    ctx.db.run(
+                        "UPDATE review_history SET matched = ? WHERE reviewer = ? AND author = ? AND subject = ? AND violation = 0 AND source IN ('repo', 'lease')",
+                        params![desired, reviewer, author, subject],
+                    )?;
+                    *matched = desired;
+                }
+            } else if matched.is_none() && let Some(value) = desired {
+                ctx.db.run(
+                    "UPDATE review_history SET matched = ? WHERE reviewer = ? AND author = ? AND subject = ? AND matched IS NULL",
+                    params![value, reviewer, author, subject],
+                )?;
+                *matched = Some(value);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_finding(&mut self, ctx: &Ctx, subject: &str, out: &FindingOutcome) -> Res {
+        if !self.0.contains_key(subject) {
+            return Ok(());
+        }
+        let mut desired: FxHashMap<i64, Option<i64>> = FxHashMap::default();
+        for r in out.reviews.iter().filter(|r| r.counted) {
+            merge_desired_match(desired.entry(r.reviewer).or_default(), classify_finding_review_match(ctx, out, r));
+        }
+        self.sync_subject(ctx, subject, &desired)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_object(
+        &mut self,
+        ctx: &Ctx,
+        record: &RecordFile,
+        status: &str,
+        reviews: &[Arc<RecordFile>],
+        dctx: &DeriveContext,
+        decisions: &[Arc<RecordFile>],
+        amnesty: bool,
+        penalize_mismatch: bool,
+    ) -> Res {
+        let id = record.id();
+        if !self.0.contains_key(id) {
+            return Ok(());
+        }
+        let promoted = amnesty && is_amnesty_promoted_graveyard(record);
+        let settled: Option<(bool, bool)> = match status {
+            "accepted" => Some((true, !promoted && penalize_mismatch)),
+            "rejected" => Some((false, !promoted && penalize_mismatch)),
+            "deprecated" if promoted => {
+                match derive_node_status(&without_keys(record, &["deprecated", "promoted_to_finding"]), reviews, dctx, &[], decisions)? {
+                    "accepted" => Some((true, false)),
+                    "rejected" => Some((false, false)),
+                    _ => None,
+                }
+            }
+            "deprecated" => {
+                (derive_node_status(&without_keys(record, &["deprecated"]), reviews, dctx, &[], decisions)? == "rejected")
+                    .then_some((false, penalize_mismatch))
+            }
+            _ => None,
+        };
+        let mut desired: FxHashMap<i64, Option<i64>> = FxHashMap::default();
+        if let Some((accepted, penalize_losing)) = settled && !reviews.is_empty() {
+            let classified = classify_reviews(id, &record.authors(), reviews, object_round(reviews), dctx)?;
+            for r in classified.iter().filter(|r| r.counted) {
+                merge_desired_match(desired.entry(r.reviewer).or_default(), classify_object_review_match(accepted, penalize_losing, &r.verdict));
+            }
+        }
+        self.sync_subject(ctx, id, &desired)
+    }
+}
+
+type OpenRounds = FxHashMap<String, Vec<(String, i64)>>;
 
 fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
     let mut n = 0;
-    let dctx = derive_ctx(ctx, ctx.repo.as_ref())?;
-    let ensure = |spec: SynthSpec| Ok::<i64, Error>(ensure_synthetic(ctx, &spec, by.request_id, by.actor)?.into());
+    let dctx = memoized_reads(derive_ctx(ctx, ctx.repo.as_ref())?);
+    // One bulk read of the synthetic tasks replaces tens of thousands of per-record equality lookups. The sets of
+    // subjects with an open synthetic task and with a done review task let empty close/reopen lookups skip SQL.
+    let mut synth_cache: FxHashMap<(String, String, i64), ExistingTask> = FxHashMap::default();
+    let mut open_synth_subjects: FxHashSet<String> = FxHashSet::default();
+    let mut done_review_subjects: FxHashSet<String> = FxHashSet::default();
+    let mut open_review_rows: Vec<(String, String, String)> = vec![];
+    for row in ctx.db.all::<PreloadedSynthRow>(
+        "SELECT id, kind, subject, subject_round, slots, badge_slots, priority, base_state, subject_authors, baseline, pins
+         FROM tasks WHERE synthetic = 1 AND subject IS NOT NULL", [],
+    )? {
+        if row.base_state == "open" {
+            open_synth_subjects.insert(row.subject.clone());
+            if matches!(row.kind.as_str(), "finding-review" | "object-review" | "statement-check") {
+                open_review_rows.push((row.id.clone(), row.kind.clone(), row.subject.clone()));
+            }
+        }
+        if row.base_state == "done" && matches!(row.kind.as_str(), "object-review" | "statement-check") {
+            done_review_subjects.insert(row.subject.clone());
+        }
+        if let Some(round) = row.subject_round {
+            synth_cache.insert((row.kind, row.subject, round), ExistingTask {
+                id: row.id, slots: row.slots, badge_slots: row.badge_slots, priority: row.priority, base_state: row.base_state,
+                subject_authors: row.subject_authors, baseline: row.baseline, pins: row.pins,
+            });
+        }
+    }
+    let mut ensure = |spec: SynthSpec| -> Res<i64> {
+        Ok(ensure_synthetic_with(ctx, &spec, by.request_id, by.actor, Some(&mut synth_cache))?.0.into())
+    };
+    let mut review_history = ReviewHistoryIndex::load(ctx)?;
     let quorum = |path: &[&str]| ctx.policy.num(&[&["quorum"], path].concat());
     let spare = quorum(&["spare_review_slots"]).unwrap_or(f64::NAN);
     let baseline = |r: &RecordFile| given(r, "baseline").map_or_else(|| repo.baseline_current.clone(), |b| js_text(Some(b)));
     // One query for every finding (not one per finding): the open review and escalation tasks, by subject.
-    let mut open_rounds = OpenRounds::new();
+    let mut open_rounds = OpenRounds::default();
     for (id, subject, round) in ctx.db.all::<(String, String, i64)>(
         "SELECT id, subject, subject_round FROM tasks WHERE synthetic = 1 AND kind = 'finding-review' AND base_state = 'open' AND subject_round IS NOT NULL ORDER BY id", [],
     )? {
         open_rounds.entry(subject).or_default().push((id, round));
     }
+    let align_review_matches = ctx.policy.at(&["points", "review_match_aligned_with_penalties"]) == Some(&Value::Bool(true));
+    let amnesty = ctx.policy.at(&["strata", "synthesis", "graveyard_upgrade_guardrail_amnesty"]) != Some(&Value::Bool(false));
+    let penalize_object_mismatch = ctx.policy.num(&["points", "review_mismatched_object"]).unwrap_or(0.0) < 0.0;
     let review_priority = ctx.policy.num(&["dispatch", "review_priority"]).unwrap_or(60.0);
     let deprioritized = ctx.policy.num(&["dispatch", "deprioritized_review_priority"]).unwrap_or(10.0);
     for b in &repo.findings {
         let (f, id) = (&b.finding, b.finding.id());
         let authors = f.authors();
         for r in &b.reviews {
-            record_repo_review(ctx, r, &authors, id)?;
+            review_history.record(ctx, r, &authors, id)?;
         }
         let out = derive_finding(b, &dctx)?;
-        mark_matched(ctx, id, matched_side(&out.state), &counted(&out.reviews))?;
+        if align_review_matches {
+            review_history.sync_finding(ctx, id, &out)?;
+        } else {
+            let counted_reviews = counted(&out.reviews);
+            if !counted_reviews.is_empty() {
+                review_history.mark(ctx, id, matched_side(&out.state), &counted_reviews)?;
+            }
+        }
         let severity = f.str("claimed_severity");
         let sev = severity.unwrap_or("undefined");
         // A finding that moved to a later review round: its open tasks of earlier rounds are retired, so no new reviewer
@@ -1752,11 +2506,16 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
             // By subject, never by state: since the index on open tasks (migration v26) SQLite read every open task for each
             // decided finding here, which was four fifths of an import. `+` keeps that index out, `IS NOT NULL` lets the
             // index on subjects in, and the order is the one the index on open tasks gave.
-            _ => for t in ctx.db.all::<String>(
-                "SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id", [id, &format!("{id}{ESCALATION_SUFFIX}")],
-            )? {
-                by.state(ctx, &t, "open", "done", SUBJECT_DECIDED, Value::Null)?;
-            },
+            _ => {
+                let escalation = format!("{id}{ESCALATION_SUFFIX}");
+                if open_synth_subjects.contains(id) || open_synth_subjects.contains(&escalation) {
+                    for t in ctx.db.all::<String>(
+                        "SELECT id FROM tasks WHERE synthetic = 1 AND subject IN (?,?) AND subject IS NOT NULL AND +base_state = 'open' ORDER BY id", [id, &escalation],
+                    )? {
+                        by.state(ctx, &t, "open", "done", SUBJECT_DECIDED, Value::Null)?;
+                    }
+                }
+            }
         }
     }
     // Reviews by subject, and the subjects that have an open review task, read once: the loops below visit every
@@ -1770,30 +2529,33 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
         &format!("SELECT DISTINCT subject FROM tasks WHERE synthetic = 1 AND kind IN {OBJECT_REVIEW_KINDS_SQL} AND base_state = 'open' AND subject IS NOT NULL"), [],
     )?.into_iter().collect();
     let close = |id: &str| if open_subjects.contains(id) { close_subject_review_tasks(ctx, id, by) } else { Ok(()) };
-    let mut subject_authors: HashMap<&str, Vec<i64>> = repo.nodes.iter().map(|x| (x.id(), x.authors())).collect();
-    for x in &repo.graveyard {
-        subject_authors.entry(x.id()).or_insert_with(|| x.authors());
-    }
+    let subject_authors = review_subject_authors(repo);
     for r in &repo.reviews {
         let subject = r.str("subject").unwrap_or("");
-        record_repo_review(ctx, r, subject_authors.get(subject).map_or(&[][..], Vec::as_slice), subject)?;
+        review_history.record(ctx, r, subject_authors.0.get(subject).map_or(&[][..], Vec::as_slice), subject)?;
     }
-    let derived = |r: &RecordFile, reviews: &[Arc<RecordFile>]| -> Res<&'static str> {
+    let derived = |r: &RecordFile, reviews: &[Arc<RecordFile>], review_history: &mut ReviewHistoryIndex| -> Res<&'static str> {
         let status = derive_node_status(r, reviews, &dctx, &[], &repo.decisions)?;
-        let reviews = classify_reviews(r.id(), &r.authors(), reviews, object_round(reviews), &dctx)?;
-        // "duplicate" and "refuted" are states of findings only.
-        mark_matched(ctx, r.id(), matched_side(status).filter(|_| matches!(status, "accepted" | "rejected")), &counted(&reviews))?;
+        if align_review_matches {
+            review_history.sync_object(ctx, r, status, reviews, &dctx, &repo.decisions, amnesty, penalize_object_mismatch)?;
+        } else if !reviews.is_empty() {
+            let reviews = classify_reviews(r.id(), &r.authors(), reviews, object_round(reviews), &dctx)?;
+            // "duplicate" and "refuted" are states of findings only.
+            review_history.mark(ctx, r.id(), matched_side(status).filter(|_| matches!(status, "accepted" | "rejected")), &counted(&reviews))?;
+        }
         Ok(status)
     };
     for node in &repo.nodes {
         let Some(id) = node.str("id") else { continue };
         // Decided (accepted or rejected, by reviews or by the automatic designation, ADR 0035) or deprecated: no review
         // task is made, and one made while the node was a draft is closed, as for a decided finding above.
-        if derived(node, reviews_of(id))? != "draft" {
+        if derived(node, reviews_of(id), &mut review_history)? != "draft" {
             close(id)?;
             continue;
         }
-        reopen_subject_review_tasks(ctx, id, by)?;
+        if done_review_subjects.contains(id) {
+            reopen_subject_review_tasks(ctx, id, by)?;
+        }
         let prefix = id.split('-').next().unwrap();
         let proof = prefix == "PRF";
         let track = match prefix { "PRF" => "formal-methods", "TVS" | "ADP" => "engineering", "EXP" => "writing", _ => "general" };
@@ -1814,18 +2576,43 @@ fn synthesize(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64> {
         let reviews = reviews_of(id);
         // Matched exactly as for a node (owner decision 2026-12-12, ADR 0032): the verdict agrees with the record's
         // derived status, so these reviews count for T3 and are paid `review_matched_object` (`matchedObjectReviews`).
-        derived(g, reviews)?;
+        derived(g, reviews, &mut review_history)?;
         if required <= 0.0 || reviews.len() as f64 >= required {
             close(id)?;
             continue;
         }
-        reopen_subject_review_tasks(ctx, id, by)?;
+        if done_review_subjects.contains(id) {
+            reopen_subject_review_tasks(ctx, id, by)?;
+        }
         n += ensure(SynthSpec {
             kind: "object-review".into(), subject: id.into(), title: format!("Object review of {id}"), slots: required + spare, min_tier: "T1".into(), track: "general".into(),
             authors: g.authors(), targets: vec![id.into()], baseline: baseline(g), pins: Some(pin_ids_of(g)), ..Default::default()
         })?;
     }
-    Ok(n + synthesize_follow_ups(ctx, repo, by)?)
+    // Issue #111654: retire any open synthetic review task whose subject record is no longer present in `repo`
+    // (e.g. a deleted finding, node, or graveyard record) so it stops being claimable and signals active leases to stop.
+    if !open_review_rows.is_empty() {
+        let finding_ids: FxHashSet<&str> = repo.findings.iter().map(|b| b.finding.id()).collect();
+        let object_ids: FxHashSet<&str> = repo.nodes.iter().filter_map(|n| n.str("id")).chain(repo.graveyard.iter().map(|g| g.id())).collect();
+        open_review_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        for (id, kind, subject) in open_review_rows {
+            let missing = if kind == "finding-review" {
+                let base = subject
+                    .strip_suffix(ESCALATION_SUFFIX)
+                    .or_else(|| subject.strip_suffix(SECOND_LOOK_SUFFIX))
+                    .unwrap_or(subject.as_str());
+                !base.contains('#') && !finding_ids.contains(base)
+            } else {
+                // Suffixed subjects (e.g. `#second-look`, `#question`, `#focus`) are not plain node/graveyard review tasks.
+                !subject.contains('#') && !object_ids.contains(subject.as_str())
+            };
+            if missing {
+                by.state(ctx, &id, "open", "retired", SUBJECT_REMOVED, json!({ "subject": subject }))?;
+            }
+        }
+    }
+    let f = synthesize_follow_ups(ctx, repo, by)?;
+    Ok(n + f)
 }
 
 /// Retire the open `finding-review` and escalation tasks of a finding whose round is before `current` (issue 1563).
@@ -1883,6 +2670,14 @@ crate::row! {
     struct ParentLineage {
         id: String, campaign: Option<String>, follow_up_depth: i64, max_follow_up_depth: Option<i64>, pins: String, skill_track: String,
     }
+    struct FollowUpExistingRow {
+        id: String, kind: String, subject: String, slots: f64, badge_slots: f64, priority: f64, base_state: String, subject_authors: String, baseline: String, pins: String,
+    }
+}
+
+struct FollowUpExisting {
+    kind: String,
+    task: ExistingTask,
 }
 
 struct FollowUpMeta<'a> {
@@ -1891,6 +2686,31 @@ struct FollowUpMeta<'a> {
     child_depth: i64,
     max_depth: Option<i64>,
     pins: Vec<String>,
+}
+
+/// `auto_task_follow_ups` over borrowed leads: same selection, without cloning every selected lead.
+fn selected_follow_ups<'a>(leads: &'a [DerivedLead], p: &FollowUpPolicy, bypass_daily_cap: &HashSet<String>, exclude: &HashSet<String>) -> Vec<&'a DerivedLead> {
+    if !p.auto_task {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut per_day: HashMap<(Option<i64>, String), i64> = HashMap::new();
+    let mut out = Vec::new();
+    for d in leads.iter().filter(|d| d.state == "proposed" && !exclude.contains(&d.id)) {
+        let key = Some(normalise_text(&d.question)).filter(|k| !k.is_empty()).unwrap_or_else(|| normalise_text(&d.title));
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        if !bypass_daily_cap.contains(&d.id) {
+            let n = per_day.entry((d.credited.first().copied(), js::slice(&d.created, 0, 10).into_owned())).or_default();
+            if *n as f64 >= p.auto_tasks_per_person_per_day {
+                continue;
+            }
+            *n += 1;
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// ADR 0033: every open follow-up (proposed, not promoted, deduped, rate-limited by `auto_task_follow_ups`) becomes a
@@ -1904,56 +2724,60 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
     let fan_out = |c: &'_ Value, k: &str| c.get("fan_out").and_then(|f| f.get(k)).cloned();
     let whole = |v: Option<Value>| js::integer(v.as_ref());
 
-    // Map every carrying record (finding, graveyard, coverage) to its originating task/lease and pins
-    // so depth-bounded follow-up fan-out and campaign budgets are enforced deterministically.
-    let mut origins: HashMap<&str, Origin> = HashMap::new();
-    let mut note = |r: &RecordFile, id, task: Option<&str>| {
-        origins.insert(id, Origin { task: task.map(str::to_owned), lease: r.str("lease").map(str::to_owned), pins: pin_ids_of(r) });
-    };
-    for b in &repo.findings {
-        note(&b.finding, b.finding.id(), b.finding.str("task"));
-    }
-    for g in &repo.graveyard {
-        note(g, g.id(), g.str("task").or_else(|| g.str("subject").filter(|s| s.starts_with("TASK-"))));
-    }
-    for c in &repo.coverage {
-        if let Some(id) = c.str("id") {
-            note(c, id, c.str("task"));
-        }
-    }
-    // An empty ID is none, as everywhere below.
+    // Map every carrying record (finding, graveyard, coverage) to its originating task/lease and pins. The map, lease
+    // IDs and target-pin index depend only on the checkout and were built before the writer was taken.
+    let prepared = prepared_follow_ups(repo);
+    let origins = &prepared.origins;
     let some = |s: &'_ Option<String>| s.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
 
     // Resolve lease -> task for carriers that cite a lease without an explicit task ID.
-    let lease_ids: IndexSet<String> = all.iter().filter_map(|d| origins.get(d.source.as_str()).filter(|o| some(&o.task).is_none())).filter_map(|o| some(&o.lease)).collect();
-    let mut lease_to_task: HashMap<String, String> = HashMap::new();
+    let lease_ids = &prepared.lease_ids;
+    let mut lease_to_task: FxHashMap<String, String> = FxHashMap::default();
     if !lease_ids.is_empty() {
-        let mut a = Args::default();
-        let sql = format!("SELECT id, task FROM leases WHERE id IN {}", a.list(lease_ids));
-        lease_to_task.extend(ctx.db.all::<(String, String)>(&sql, a.params())?);
+        let ids = js::stringify(&json!(lease_ids));
+        lease_to_task.extend(ctx.db.all::<(String, String)>(
+            "SELECT id, task FROM leases WHERE id IN (SELECT value FROM json_each(?))", [ids],
+        )?);
     }
     let task_of = |source: &str| {
         let o = origins.get(source)?;
-        some(&o.task).or_else(|| lease_to_task.get(&some(&o.lease)?).cloned()).filter(|t| !t.is_empty())
+        some(&o.task).or_else(|| lease_to_task.get(nonempty(&o.lease)?).cloned()).filter(|t| !t.is_empty())
     };
 
     // Load lineage metadata for every referenced parent task in one batched query.
     let parent_ids: IndexSet<String> = all.iter().filter_map(|d| task_of(&d.source)).collect();
-    let mut parents: HashMap<String, ParentLineage> = HashMap::new();
+    let mut parents: FxHashMap<String, ParentLineage> = FxHashMap::default();
     if !parent_ids.is_empty() {
-        let mut a = Args::default();
-        let sql = format!("SELECT id, campaign, follow_up_depth, max_follow_up_depth, pins, skill_track FROM tasks WHERE id IN {}", a.list(parent_ids));
-        parents.extend(ctx.db.all::<ParentLineage>(&sql, a.params())?.into_iter().map(|p| (p.id.clone(), p)));
+        let ids = js::stringify(&json!(parent_ids));
+        parents.extend(ctx.db.all::<ParentLineage>(
+            "SELECT id, campaign, follow_up_depth, max_follow_up_depth, pins, skill_track FROM tasks WHERE id IN (SELECT value FROM json_each(?))", [ids],
+        )?.into_iter().map(|p| (p.id.clone(), p)));
     }
-    let mut campaign_counts: HashMap<String, i64> =
+    let mut campaign_counts: FxHashMap<String, i64> =
         ctx.db.all::<(String, i64)>("SELECT campaign, COUNT(*) AS n FROM tasks WHERE campaign IS NOT NULL GROUP BY campaign", [])?.into_iter().collect();
     let like = format!("{FOLLOW_UP_SUBJECT_PREFIX}%");
-    // Subject -> (id, kind, base_state).
-    let existing_tasks: HashMap<String, (String, String, String)> = ctx.db.all::<(String, String, String, String)>(
-        "SELECT id, kind, base_state, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ? AND subject_round = 1", [&like],
-    )?.into_iter().map(|(id, kind, state, subject)| (subject, (id, kind, state))).collect();
+    let mut upper_bytes = FOLLOW_UP_SUBJECT_PREFIX.as_bytes().to_vec();
+    if let Some(last) = upper_bytes.last_mut() {
+        *last += 1;
+    }
+    let upper = String::from_utf8(upper_bytes).unwrap_or_default();
+    // Subject -> its existing generated task, with the columns update_synthetic compares: avoids one SELECT per lead.
+    let existing_rows = ctx.db.all::<FollowUpExistingRow>(
+        "SELECT id, kind, subject, slots, badge_slots, priority, base_state, subject_authors, baseline, pins
+         FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject >= ? AND subject < ? AND subject_round = 1",
+        params![FOLLOW_UP_SUBJECT_PREFIX, &upper],
+    )?;
+    let existing_tasks: FxHashMap<String, FollowUpExisting> = existing_rows.into_iter().map(|r| (r.subject, FollowUpExisting {
+        kind: r.kind,
+        task: ExistingTask {
+            id: r.id, slots: r.slots, badge_slots: r.badge_slots, priority: r.priority, base_state: r.base_state, subject_authors: r.subject_authors,
+            baseline: r.baseline, pins: r.pins,
+        },
+    })).collect();
 
-    let mut metas: HashMap<&str, FollowUpMeta> = HashMap::new();
+    let target_pins = &prepared.target_pins;
+
+    let mut metas: FxHashMap<&str, FollowUpMeta> = FxHashMap::default();
     let (mut exclude, mut bypass_daily_cap) = (HashSet::new(), HashSet::new());
     for d in all {
         let parent = task_of(&d.source).and_then(|t| parents.get(&t));
@@ -1970,13 +2794,17 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
             bypass_daily_cap.insert(d.id.clone());
         }
         let parent_pins = parent.map(|p| unique_pin_ids(&strings(Some(&parse_json(Some(&p.pins)))))).unwrap_or_default();
-        let pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
+        let inherited_pins = if parent_pins.is_empty() { origins.get(d.source.as_str()).map(|o| o.pins.clone()).unwrap_or_default() } else { parent_pins };
+        // Target pins name the source under review; inherited parent pins stay as context after them.
+        let mut pins = target_pin_ids(target_pins, &d.targets);
+        pins.extend(inherited_pins);
+        let pins = unique_pin_ids(&pins);
         metas.insert(&d.id, FollowUpMeta { campaign, parent, child_depth: parent_depth + 1, max_depth, pins });
     }
 
-    let mut keep: HashSet<String> = HashSet::new();
+    let mut keep: FxHashSet<&str> = FxHashSet::default();
     let mut n = 0;
-    for d in auto_task_follow_ups(all, &pol, &bypass_daily_cap, &exclude)? {
+    for d in selected_follow_ups(all, &pol, &bypass_daily_cap, &exclude) {
         // Every lead that is not excluded has an entry.
         let meta = &metas[d.id.as_str()];
         let camp = meta.campaign;
@@ -1987,11 +2815,30 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
         {
             continue;
         }
-        keep.insert(d.id.clone());
+        keep.insert(d.id.as_str());
 
         let terminal = meta.max_depth.is_some_and(|m| meta.child_depth >= m);
         let slots = match camp { Some(c) => js::number_of(fan_out(c, "child_slots").as_ref()), None => pol.auto_task_slots };
         let bypass_window = camp.is_some_and(|c| c.pointer("/dispatch/bypass_active_window") == Some(&Value::Bool(true)));
+        if let Some(e) = existing {
+            // Existing lead tasks only need the few fields update_synthetic compares; no scope/title formatting.
+            let spec = SynthSpec {
+                kind: "lead-research".into(), subject: d.id.clone(), slots, authors: d.credited.clone(), baseline: repo.baseline_current.clone(),
+                pins: Some(meta.pins.clone()).filter(|p| !p.is_empty()),
+                priority: camp.and_then(|c| fan_out(c, "child_priority")).and_then(|p| p.as_f64()), ..Default::default()
+            };
+            update_synthetic(ctx, &spec, &e.task, by.request_id, by.actor)?;
+            let Some(e) = (e.task.base_state == "done").then_some(e) else { continue };
+            let (id, kind) = (e.task.id.as_str(), e.kind.as_str());
+            let removed = last_state_change(ctx, id)?.is_some_and(|c| c.0.as_deref() == Some(FOLLOW_UP_REMOVED));
+            if removed && answer_of(ctx, id, kind)?.is_none() {
+                let backlog = place_new_task(ctx, &Windowable { kind: "lead-research", synthetic: true, subject: Some(&d.id), slots, unwindowed: bypass_window, campaign: camp_id.as_deref() })?;
+                ctx.db.run("UPDATE tasks SET base_state = 'open', slots = ?, backlog = ? WHERE id = ?", params![number(slots.max(1.0)), backlog, id])?;
+                by.audit_state(ctx, ctx.now_iso(), id, "done", "open", FOLLOW_UP_RESTORED, json!({ "subject": d.id, "backlog": backlog }))?;
+                n += 1;
+            }
+            continue;
+        }
         let last = if terminal { " Terminal follow-up ticket: do NOT open further follow_ups." } else { "" };
         let scope = match &camp_id {
             Some(c) => format!(
@@ -2003,7 +2850,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
                 d.id, d.source,
             ),
         };
-        let created = ensure_synthetic(ctx, &SynthSpec {
+        let spec = SynthSpec {
             kind: "lead-research".into(), subject: d.id.clone(), title: format!("Follow-up: {}", d.id), slots,
             min_tier: camp.map_or("T1", |c| c.pointer("/seeding/min_tier").and_then(Value::as_str).unwrap_or("")).into(), track: "general".into(), authors: d.credited.clone(),
             severity: d.severity_guess.clone(), targets: d.targets.clone(), baseline: repo.baseline_current.clone(), pins: Some(meta.pins.clone()).filter(|p| !p.is_empty()),
@@ -2015,7 +2862,8 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
             } else {
                 "A finding (findings/<FND>/finding.md) or a null result (graveyard/GRV-<id>.md) answering the question"
             }.into()), ..Default::default()
-        }, by.request_id, by.actor)?;
+        };
+        let created = ensure_synthetic(ctx, &spec, by.request_id, by.actor)?;
         if created {
             if let Some(id) = camp_id {
                 *campaign_counts.entry(id).or_default() += 1;
@@ -2023,10 +2871,11 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
             n += 1;
             continue;
         }
-        let Some((id, kind, _)) = existing.filter(|t| t.2 == "done") else { continue };
+        let Some(existing) = existing.filter(|t| t.task.base_state == "done") else { continue };
+        let (id, kind) = (existing.task.id.as_str(), existing.kind.as_str());
         let removed = last_state_change(ctx, id)?.is_some_and(|c| c.0.as_deref() == Some(FOLLOW_UP_REMOVED));
         if removed && answer_of(ctx, id, kind)?.is_none() {
-            let backlog = place_new_task(ctx, &Windowable { kind: "lead-research", synthetic: true, subject: Some(&d.id), slots, unwindowed: bypass_window })?;
+            let backlog = place_new_task(ctx, &Windowable { kind: "lead-research", synthetic: true, subject: Some(&d.id), slots, unwindowed: bypass_window, campaign: camp_id.as_deref() })?;
             ctx.db.run("UPDATE tasks SET base_state = 'open', slots = ?, backlog = ? WHERE id = ?", params![number(slots.max(1.0)), backlog, id])?;
             by.audit_state(ctx, ctx.now_iso(), id, "done", "open", FOLLOW_UP_RESTORED, json!({ "subject": d.id, "backlog": backlog }))?;
             n += 1;
@@ -2034,7 +2883,7 @@ fn synthesize_follow_ups(ctx: &Ctx, repo: &RepoContent, by: &Change) -> Res<i64>
     }
     let open = ctx.db.all::<(String, String)>("SELECT id, subject FROM tasks WHERE synthetic = 1 AND kind = 'lead-research' AND subject LIKE ? AND base_state = 'open'", [&like])?;
     for (id, subject) in open {
-        if !keep.contains(&subject) {
+        if !keep.contains(subject.as_str()) {
             by.state(ctx, &id, "open", "done", FOLLOW_UP_REMOVED, json!({ "subject": subject }))?;
         }
     }
@@ -2080,11 +2929,17 @@ fn unlinked_retire_rule(ctx: &Ctx, t: &TaskRow) -> Res<Option<(usize, Vec<String
     let rows = ctx.db.all::<(String, i64)>(
         "SELECT id, holder FROM leases WHERE task = ? AND state = 'released' AND release_reason = 'already-reported' AND COALESCE(ended_at, '') > ? ORDER BY issued_at, id", [&t.id, &reopened],
     )?;
-    let people: HashSet<i64> = rows.iter().map(|r| r.1).collect();
-    if (people.len() as i64) < target || ctx.db.exists("SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", [&t.id])? || has_open_answer(ctx, &t.id)? {
+    // SEC-15 / SEC-29: Count distinct non-cluster / non-linked independent people so sybil accounts in a flagged cluster
+    // cannot pool `already-reported` releases to retire open unanswered questions.
+    let independent = if rows.is_empty() {
+        0
+    } else {
+        linked_accounts(ctx, ctx.repo.as_deref())?.independent_count(rows.iter().map(|r| r.1))
+    };
+    if (independent as i64) < target || ctx.db.exists("SELECT 1 AS x FROM leases WHERE task = ? AND state = 'active' LIMIT 1", [&t.id])? || has_open_answer(ctx, &t.id)? {
         return Ok(None);
     }
-    Ok(Some((people.len(), rows.into_iter().map(|r| r.0).collect())))
+    Ok(Some((independent, rows.into_iter().map(|r| r.0).collect())))
 }
 
 crate::row! {
@@ -2214,17 +3069,23 @@ fn settle_answered_tasks(ctx: &Ctx, by: &Change) -> Res {
     let strict = single_answer_kinds(ctx);
     let kinds: IndexSet<String> = ANSWERABLE_KINDS.iter().map(|k| (*k).to_owned()).chain(strict.iter().cloned()).collect();
     let AnsweredOrPending { answered, pending } = answered_or_pending_task_ids(ctx)?;
-    let last_op: HashMap<String, String> =
+    let last_op: FxHashMap<String, String> =
         ctx.db.all::<(String, String)>("SELECT object, op FROM audit WHERE op IN ('task.answered', 'task.unanswered') ORDER BY seq", [])?.into_iter().collect();
     let mut a = Args::default();
-    let sql = format!("SELECT * FROM tasks WHERE kind IN {} AND base_state IN ('open', 'done') ORDER BY id", a.list(kinds));
-    let mut tasks = ctx.db.all::<TaskRow>(&sql, a.params())?;
+    let sql = format!(
+        "SELECT id, kind, title, synthetic, subject, baseline, targets, base_state FROM tasks WHERE kind IN {} AND base_state IN ('open', 'done') ORDER BY id",
+        a.list(kinds)
+    );
+    let mut tasks = ctx.db.all::<AnswerableTask>(&sql, a.params())?;
+    let prepared_files = ctx.repo.as_deref().and_then(|repo| prepared_repo_task_files_matching(repo, &ctx.policy));
+    let prepared_files = prepared_files.as_deref();
     let record = |op: &'static str, id: &str, state: &str, data: Value| append_audit(ctx, AuditInput {
         at: ctx.now_iso(), actor: by.actor.into(), op, object: id.into(), new_state: Some(state.into()), request_id: by.request_id.into(), data, ..Default::default()
     });
     for t in &mut tasks {
-        if t.base_state == "open" && is_focus_lab_task(t) {
-            if maybe_spawn_focus_synthesis(ctx, t, by.request_id, by.actor)?.is_some() {
+        if t.base_state == "open" && lean_is_focus_lab(t) {
+            let Some(full) = task_row(ctx, &t.id)? else { continue };
+            if maybe_spawn_focus_synthesis(ctx, &full, by.request_id, by.actor)?.is_some() {
                 t.base_state = "done".into();
             }
             continue;
@@ -2268,29 +3129,53 @@ fn settle_answered_tasks(ctx: &Ctx, by: &Change) -> Res {
     // Exact duplicate-question retirement for single_answer_kinds, strictly scoped by task kind, baseline, targets
     // and exact question text (operators, punctuation and case preserved). Deliverables of one kind never retire tasks of
     // another kind, and record prose or title similarity is never evidence here.
-    let mut index: HashMap<&str, QuestionMatchIndex> = strict.iter().map(|k| (k.as_str(), QuestionMatchIndex::new(&ctx.policy))).collect();
-    for t in tasks.iter().filter(|t| answered.contains(&t.id) && !is_sourcing_task(t) && !is_focus_symposium_task(t)) {
+    let mut index: FxHashMap<&str, DuplicateIndex> = strict.iter().map(|k| (k.as_str(), DuplicateIndex::new(&ctx.policy))).collect();
+    let follow_up = ctx.repo.as_deref().map(follow_up_texts);
+    for t in tasks.iter().filter(|t| answered.contains(&t.id) && !lean_is_sourcing(t) && !lean_is_focus_symposium(t)) {
         if let Some(idx) = index.get_mut(t.kind.as_str()) {
-            idx.add(&t.id, &task_duplicate_texts(ctx, t)?, &QuestionScope::of_row(t));
+            if let Some(key) = task_key_for(t, prepared_files) {
+                idx.add_prepared(&t.id, key);
+            } else {
+                let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+                let scope = question_scope_key(&t.baseline, &t.targets);
+                idx.add_texts(&t.id, texts.as_slice(), &scope);
+            }
         }
     }
-    let held: HashSet<String> = ctx.db.all::<String>("SELECT DISTINCT task FROM leases WHERE state = 'active'", [])?.into_iter().collect();
+    let held: FxHashSet<String> = ctx.db.all::<String>("SELECT DISTINCT task FROM leases WHERE state = 'active'", [])?.into_iter().collect();
     // Old duplicate retirements must stay closed when a later digest round already exists.
-    for t in tasks.iter_mut().filter(|t| !answered.contains(&t.id) && !is_sourcing_task(t) && !is_digest_task(t) && !is_focus_symposium_task(t)) {
+    for t in tasks.iter_mut().filter(|t| !answered.contains(&t.id) && !lean_is_sourcing(t) && !lean_is_digest(t) && !lean_is_focus_symposium(t)) {
         let Some(idx) = index.get(t.kind.as_str()) else { continue };
         if t.base_state == "done" {
-            if last_answered_retire_rule(ctx, &t.id)?.as_deref() == Some(DUPLICATE_ANSWERED) && idx.find(&task_duplicate_texts(ctx, t)?, &QuestionScope::of_row(t), Some(&t.id)).is_none() {
-                settle_answered(ctx, &t.id, by.request_id, by.actor, Some(None))?;
+            if last_answered_retire_rule(ctx, &t.id)?.as_deref() == Some(DUPLICATE_ANSWERED) {
+                let hit = if let Some(key) = task_key_for(t, prepared_files) {
+                    idx.find_prepared(key, Some(&t.id)).is_some()
+                } else {
+                    let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+                    let scope = question_scope_key(&t.baseline, &t.targets);
+                    idx.find_texts(texts.as_slice(), &scope, Some(&t.id)).is_some()
+                };
+                if !hit {
+                    settle_answered(ctx, &t.id, by.request_id, by.actor, Some(None))?;
+                }
             }
             continue;
         }
         if t.base_state != "open" || held.contains(&t.id) || pending.contains(&t.id) {
             continue;
         }
-        if let Some(hit) = idx.find(&task_duplicate_texts(ctx, t)?, &QuestionScope::of_row(t), Some(&t.id)) {
+        let hit = if let Some(key) = task_key_for(t, prepared_files) {
+            idx.find_prepared(key, Some(&t.id)).map(str::to_owned)
+        } else {
+            let texts = answerable_texts_for_index(ctx, t, follow_up.as_deref())?;
+            let scope = question_scope_key(&t.baseline, &t.targets);
+            idx.find_texts(texts.as_slice(), &scope, Some(&t.id)).map(str::to_owned)
+        };
+        if let Some(hit) = hit {
             by.state(ctx, &t.id, "open", "done", ANSWERED_RETIRED, json!({ "rule": DUPLICATE_ANSWERED, "matched_id": hit }))?;
             t.base_state = "done".into();
         }
     }
-    warm_answered_duplicates(ctx, &strict, &tasks, &answered)
+    clear_answered_duplicates(ctx);
+    Ok(())
 }

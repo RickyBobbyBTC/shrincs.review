@@ -1,7 +1,9 @@
 <!--
 Fill in every field below. An empty PR body will not pass the automated check until completed.
-Your branch name, PR title, and the Record fields should match. Use 1-5 commits with `Agent:`, `Task:`,
-and `Signed-off-by:` trailers at the end of each commit message. Leave fields that do not apply as `none`.
+Create every deliverable branch fresh from synced `upstream/main` (or synced fork `main`), never from an existing
+open `t/` or other PR branch. Your branch name, PR title, and the Record fields should match. Use 1-5 commits with
+`Agent:`, `Task:`, and `Signed-off-by:` trailers at the end of each commit message. Leave fields that do not apply
+as `none`.
 -->
 
 ## Record
@@ -21,7 +23,7 @@ tool: none
 model: none
 autonomy: manual
 operator_reviewed: yes
-protocol_version: 0.3.10
+protocol_version: 0.3.11
 subagents: none
 guardrail_encountered: no
 guardrail_note: none
@@ -33,6 +35,7 @@ guardrail_note: none
 ## Hard rule (required)
 
 <!-- Tick the box ([x]) to confirm this PR follows the shrincsnet-only rule. -->
+<!-- Maintainer (`m/`) and orchestrator pull requests do not need this box: `shrincs-gate` does not ask for it on them (ADR 0018). -->
 - [ ] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation (no issues, PRs, reviews, comments, reactions, stars, discussions, emails or posts on `bitcoin/*`, `SHRINCS/*`, the bitcoin-dev list, Delving Bitcoin or anywhere else).
 
 ## External sources consulted

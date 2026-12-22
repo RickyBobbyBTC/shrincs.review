@@ -14,12 +14,17 @@ describe("ID formats (01 §3)", () => {
     expect(isValidId("CON-wots-chain")).toBe(true);
     expect(isValidId("PIN-R0-bip-impl")).toBe(true);
     expect(isValidId("EXP-01-intro")).toBe(true);
+    expect(isValidId("EXP-003-intro")).toBe(true);
+    expect(isValidId("EXP-999-intro")).toBe(true);
   });
   it("rejects short numbers, uppercase slugs and bad pins", () => {
     expect(isValidId("FND-123")).toBe(false);
     expect(isValidId("CON-Wots")).toBe(false);
     expect(isValidId("PIN-0-bip")).toBe(false);
     expect(isValidId("EXP-intro")).toBe(false);
+    expect(isValidId("EXP-1-intro")).toBe(false);
+    expect(isValidId("EXP-0003-intro")).toBe(false);
+    expect(isValidId("EXP-003-Intro")).toBe(false);
     expect(typeOfId("XYZ-1")).toBeUndefined();
   });
 });
@@ -270,6 +275,7 @@ describe("deliverable nodes", () => {
     expect(rules("adapter", "crosstest/adapters/ADP-000001/ADP-000001.md", adp)).toEqual([]);
     expect(rules("adapter", "crosstest/adapters/ADP-000002/ADP-000001.md", adp)).toContain("id.file-name");
     expect(rules("explainer", "explainer/modules/EXP-01-intro.md", common("EXP-01-intro", "explainer"))).toEqual([]);
+    expect(rules("explainer", "explainer/modules/EXP-003-intro.md", common("EXP-003-intro", "explainer"))).toEqual([]);
     const qst = { ...common("QST-000001", "question"), discussion_url: "https://github.com/o/r/discussions/1", asker: 5 };
     expect(rules("question", "graph/questions/QST-000001.md", qst)).toEqual([]);
     const cov = { id: "COV-LSE-000001", task: "TASK-000001", lease: "LSE-000001", targets: ["SPC-a"], authors: [1], created: "2026-12-01" };
@@ -378,6 +384,11 @@ describe("witness.json manifest validation (shrincs-witness/1)", () => {
     }
   });
 
+  it.each(["a\tb.py", "a b.py", "sub//file", "sub/./file", "/file"])("rejects entry %j just like the runner", (entry) => {
+    const result = validateWitnessManifest(JSON.stringify({ ...validManifest, entry }), path);
+    expect(result.issues.map((i) => i.rule)).toContain("witness.entry-path");
+  });
+
   it("rejects path traversal, missing entries, unknown pins, timeout > 600, and unknown keys", () => {
     const trav = validateWitnessManifest(JSON.stringify({ ...validManifest, entry: "../finding.md" }), path, { evidenceFiles, validPins });
     expect(trav.issues.map((i) => i.rule)).toContain("witness.entry-path");
@@ -396,5 +407,46 @@ describe("witness.json manifest validation (shrincs-witness/1)", () => {
 
     const badExit = validateWitnessManifest(JSON.stringify({ ...validManifest, expected_exit: 300 }), path, { evidenceFiles, validPins });
     expect(badExit.issues.map((i) => i.rule)).toContain("witness.expected-exit");
+  });
+});
+
+describe("patron_funding front-matter attribution (ADR 5101)", () => {
+  const validPatron = {
+    provider: "numes",
+    patrons: [
+      { patron_id: "PAT-000001", share_bps: 6000, handle: "alice" },
+      { patron_id: "PAT-000002", share_bps: 4000 },
+    ],
+  };
+
+  it("accepts valid single-patron and co-funded patron_funding on constructive records", () => {
+    expect(rules("finding", "findings/FND-000001/finding.md", { ...findingData("FND-000001"), patron_funding: validPatron })).toEqual([]);
+  });
+
+  it("rejects share_bps not summing to 10000 and duplicate patron_ids", () => {
+    expect(
+      rules("finding", "findings/FND-000001/finding.md", {
+        ...findingData("FND-000001"),
+        patron_funding: { provider: "maple", patrons: [{ patron_id: "PAT-000001", share_bps: 9000 }] },
+      }),
+    ).toContain("patron_funding.shares-sum");
+
+    expect(
+      rules("finding", "findings/FND-000001/finding.md", {
+        ...findingData("FND-000001"),
+        patron_funding: {
+          provider: "numes",
+          patrons: [
+            { patron_id: "PAT-000001", share_bps: 5000 },
+            { patron_id: "PAT-000001", share_bps: 5000 },
+          ],
+        },
+      }),
+    ).toContain("patron_funding.duplicate-patron");
+  });
+
+  it("forbids patron_funding on quorum review records with a hard error (anti-quorum invariant)", () => {
+    const r = reviewRec("FND-000001", 2, "valid");
+    expect(rules("review", r.path, { ...r.data, patron_funding: validPatron })).toContain("patron_funding.disallowed-kind");
   });
 });

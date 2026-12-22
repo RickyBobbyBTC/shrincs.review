@@ -3,7 +3,6 @@ import { defineConfig } from "vitest/config";
 
 const ALL_INCLUDES = [
   "checker/test/**/*.test.ts",
-  "api/test/**/*.test.ts",
   "site/test/**/*.test.ts",
   "scripts/test/**/*.test.ts",
   "infra/lambdas/test/**/*.test.ts",
@@ -13,32 +12,32 @@ const ALL_INCLUDES = [
   "infra/mirror-patcher/test/**/*.test.ts",
 ];
 
-// Suites that mock modules, stub globals, mutate process.env, or spawn child `bun server.ts` processes
-// run in their own isolated worker context (and after `fast`/`real-repo` so child servers don't stack on warm heaps).
+// Suites that mock modules, stub globals or mutate process.env run in their own isolated worker context, after `fast`.
 const ISOLATED_SUITES = [
-  "api/test/hono-golden.test.ts",
-  "api/test/http-diagnostics.test.ts",
-  "api/test/github.test.ts",
-  "api/test/hardening.test.ts",
-  "api/test/server-lifecycle.test.ts",
-  "api/test/server-runtime.test.ts",
   "infra/lambdas/test/hygiene-file-reads.test.ts",
   "site/test/prizes.test.ts",
   "site/test/graph-data.test.ts",
   "site/test/results-txt.test.ts",
-  "scripts/test/real-repo-cache.test.ts",
   "scripts/test/upstream-drift.test.ts",
 ];
 
-// Suites that call `makeEnv({ root: REAL_ROOT })` run sequentially in a single worker so the parsed real-repo
-// snapshot is loaded once instead of duplicated across every Vitest worker heap.
-const REAL_REPO_SUITES = [
-  "api/test/directed-questions.test.ts",
-  "api/test/knowledge-web-api.test.ts",
-  "api/test/launch-policy.test.ts",
-  "api/test/mcp.test.ts",
-  "api/test/real-repo.test.ts",
+// These suites inspect live records or run git grep over the entire checkout. Keep them
+// on a full tree even when CI uses sparse checkout for the fixture-based tests.
+const LIVE_SUITES = [
+  "checker/test/task-pin-data-cleanout.test.ts",
+  "scripts/test/site-snapshot-fallback.test.ts",
+  "scripts/test/seed.test.ts",
+  "scripts/test/baseline-r1.test.ts",
+  "scripts/test/baseline-r3.test.ts",
+  "scripts/test/baseline-r4.test.ts",
+  "scripts/test/neutral-project.test.ts",
+  "site/test/reading-notes.test.ts",
+  "site/test/report-example.test.ts",
 ];
+
+// These subprocess-heavy integration suites dominate ordinary file-count shards.
+const PROCESS_SUITES = ["infra/tests/runner-bake.test.ts", "infra/train/test/train.test.ts"];
+const INTEGRATION_SUITES = ["infra/lambdas/test/hygiene-main.test.ts", "infra/tests/phase4.test.ts"];
 
 function resolveMaxWorkers(): number {
   const override = Number(process.env.SHRINCS_VITEST_MAX_WORKERS);
@@ -49,22 +48,21 @@ function resolveMaxWorkers(): number {
 }
 
 const IS_BUN = Boolean(process.versions.bun);
+const VITEST_CACHE_DIR = process.env.SHRINCS_VITEST_CACHE_DIR?.trim() || undefined;
+const VITEST_FS_MODULE_CACHE_PATH =
+  process.env.VITEST_FS_MODULE_CACHE_PATH?.trim() ||
+  (VITEST_CACHE_DIR ? `${VITEST_CACHE_DIR}/fs-module-cache` : undefined);
 
 // Keep forked worker heaps tightly bounded so V8 runs incremental GC instead of hoarding hundreds of MB
 // of dead objects across `isolate: false` suites. Distinct `groupOrder` values prevent projects from overlapping.
 const WORKER_EXEC_ARGV = IS_BUN
   ? ["--smol"]
   : ["--max-old-space-size=512", "--max-semi-space-size=8"];
-const REAL_REPO_EXEC_ARGV = IS_BUN
-  ? ["--smol"]
-  : [
-      process.env.SHRINCS_FULL_REAL_REPO_TESTS === "1" ? "--max-old-space-size=2048" : "--max-old-space-size=256",
-      "--max-semi-space-size=4",
-    ];
 
 export default defineConfig({
+  ...(VITEST_CACHE_DIR ? { cacheDir: VITEST_CACHE_DIR } : {}),
   test: {
-    globalSetup: ["scripts/test/vitest-global-setup.ts"],
+    ...(VITEST_FS_MODULE_CACHE_PATH ? { fsModuleCachePath: VITEST_FS_MODULE_CACHE_PATH } : {}),
     maxWorkers: resolveMaxWorkers(),
     testTimeout: 120_000,
     projects: [
@@ -77,21 +75,40 @@ export default defineConfig({
           sequence: { groupOrder: 0 },
           execArgv: WORKER_EXEC_ARGV,
           include: ALL_INCLUDES,
-          exclude: [...ISOLATED_SUITES, ...REAL_REPO_SUITES],
+          exclude: [...ISOLATED_SUITES, ...LIVE_SUITES, ...PROCESS_SUITES, ...INTEGRATION_SUITES],
         },
       },
       {
         extends: true,
         test: {
-          name: "real-repo",
+          name: "integration",
           pool: "forks",
           isolate: false,
-          maxWorkers: 1,
-          fileParallelism: false,
-          execArgv: REAL_REPO_EXEC_ARGV,
-          sequence: { groupOrder: 1 },
-          globalSetup: ["scripts/test/vitest-real-repo-setup.ts"],
-          include: REAL_REPO_SUITES,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: INTEGRATION_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "process",
+          pool: "forks",
+          isolate: false,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: PROCESS_SUITES,
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "live",
+          pool: "forks",
+          isolate: false,
+          sequence: { groupOrder: 0 },
+          execArgv: WORKER_EXEC_ARGV,
+          include: LIVE_SUITES,
         },
       },
       {
@@ -100,7 +117,7 @@ export default defineConfig({
           name: "isolated",
           pool: "forks",
           isolate: true,
-          sequence: { groupOrder: 2 },
+          sequence: { groupOrder: 1 },
           execArgv: WORKER_EXEC_ARGV,
           include: ISOLATED_SUITES,
         },

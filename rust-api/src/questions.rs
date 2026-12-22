@@ -4,10 +4,10 @@
 //! approves it (the task opens) or rejects it. Both paths use the same machinery as implementer focus
 //! (`implementers::store_ask`): add-only storage, content and bidi lints, the untrusted envelope on every read, the public
 //! audit entry, the synthetic task, asker-cannot-claim and the daily cap. Credit follows ADR 0033: `follow_up_credit` only when
-//! someone else's finding from the task is accepted. Mirrors api/src/questions.ts.
+//! someone else's finding from the task is accepted.
 use crate::{
     audit::{AuditInput, append_audit},
-    checker::{envelope::{envelope, new_boundary}, follow_ups::{derive_follow_ups, follow_up_policy, similar}},
+    checker::{envelope::{envelope, new_boundary}, follow_ups::{follow_up_leads, follow_up_policy, similar}},
     context::Ctx,
     db::Args,
     implementers::{AskInput, AskKind, EntryRow, ask_policy, asks_today, contributor_text, is_implementer, open_ask_task, store_ask},
@@ -103,25 +103,133 @@ fn targets_of(v: Option<&Value>) -> Res<Vec<String>> {
     }
 }
 
+fn is_net_node_target(t: &str) -> bool {
+    t == "IMP-net-node"
+        || t.starts_with("COD-net-node-")
+        || t.starts_with("SPC-net-node-")
+        || (t.starts_with("PIN-R") && t.ends_with("-net-node"))
+}
+
+fn pin_manifest_contains(paths: &Object, path: &str) -> bool {
+    paths.contains_key(path) || paths.keys().any(|k| k.ends_with('/') && path.starts_with(k.as_str()))
+}
+
+/// Reject questions targeting `IMP-net-node` / `COD-net-node-*` (and not targeting an external/other pin whose
+/// manifest contains the path) when `title` or `question` cites an explicit `src/<path>` file absent from the active
+/// `PIN-R*-net-node` manifest (#104324).
+pub fn check_net_node_question_paths(ctx: &Ctx, title: &str, question: &str, targets: &[String]) -> Res {
+    if !targets.iter().any(|t| is_net_node_target(t)) {
+        return Ok(());
+    }
+    let Some(repo) = ctx.repo.as_deref() else { return Ok(()) };
+    let base = if repo.baseline_current.is_empty() { "R4" } else { repo.baseline_current.as_str() };
+    let wanted_id = format!("PIN-{base}-net-node");
+    let net_pin = repo
+        .pins
+        .iter()
+        .find(|p| p.id() == wanted_id)
+        .or_else(|| repo.pins.iter().find(|p| p.str("key") == Some("net-node")));
+    let Some(net_pin) = net_pin else { return Ok(()) };
+    let Some(net_paths) = net_pin.get("paths").and_then(Value::as_object).filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let net_pin_id = net_pin.id();
+
+    static SRC_PATH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[^A-Za-z0-9_/-])(?:\./)?(src/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z0-9]{1,8})").unwrap()
+    });
+
+    let non_net_targets: Vec<&str> = targets.iter().map(String::as_str).filter(|t| !is_net_node_target(t)).collect();
+    let other_pin_covers = |cited_path: &str| -> bool {
+        if non_net_targets.is_empty() {
+            return false;
+        }
+        for &t in &non_net_targets {
+            for p in &repo.pins {
+                let Some(paths) = p.get("paths").and_then(Value::as_object).filter(|m| !m.is_empty()) else { continue };
+                let Some(key) = p.str("key") else { continue };
+                let matches_target = p.id() == t
+                    || t.strip_prefix("IMP-") == Some(key)
+                    || t.strip_prefix("COD-").or_else(|| t.strip_prefix("SPC-")).is_some_and(|rest| {
+                        rest == key || (rest.starts_with(key) && rest.as_bytes().get(key.len()) == Some(&b'-'))
+                    });
+                if matches_target && pin_manifest_contains(paths, cited_path) {
+                    return true;
+                }
+            }
+            if let Some(node) = repo.nodes.iter().find(|n| n.id() == t)
+                && let Some(arr) = node.get("pins").and_then(Value::as_array)
+            {
+                for entry in arr {
+                    if entry.get("path").and_then(Value::as_str) == Some(cited_path) {
+                        return true;
+                    }
+                    if let Some(pid) = entry.get("pin").and_then(Value::as_str)
+                        && let Some(p) = repo.pins.iter().find(|p| p.id() == pid)
+                        && let Some(paths) = p.get("paths").and_then(Value::as_object).filter(|m| !m.is_empty())
+                        && pin_manifest_contains(paths, cited_path)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    for text in [title, question] {
+        for cap in SRC_PATH_RE.captures_iter(text) {
+            let cited = &cap[1];
+            if !pin_manifest_contains(net_paths, cited) && !other_pin_covers(cited) {
+                return invalid(format!(
+                    "out-of-scope-path: {cited} is absent from {net_pin_id} (unmodified Bitcoin Core paths outside {net_pin_id} scope cannot produce admissible net-node deliverables)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn duplicate_in_entries(ctx: &Ctx, title: &str, question: &str, except: Option<&str>, after_rowid: Option<i64>) -> Res<Option<String>> {
+    let p = follow_up_policy(&ctx.policy);
+    let hit = |texts: [&str; 2]| texts.iter().any(|t| similar(t, title, &p) || similar(t, question, &p));
+    let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
+    let entries = match after_rowid {
+        Some(rowid) => ctx.db.all::<EntryRow>("SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') AND rowid > ? ORDER BY at, id", [rowid])?,
+        None => ctx.db.all::<EntryRow>("SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])?,
+    };
+    for e in entries {
+        if Some(e.id.as_str()) == except || rejected.contains(&e.id) {
+            continue;
+        }
+        let (t, q) = split(&e.body);
+        if !hit([t, q]) {
+            continue;
+        }
+        if closed(task_state_of(ctx, e.round_task.as_deref())?.as_ref().map(|t| t.0.as_str())) {
+            continue;
+        }
+        return Ok(Some(e.id));
+    }
+    Ok(None)
+}
+
+fn duplicate_in_follow_ups(ctx: &Ctx, title: &str, question: &str) -> Option<String> {
+    let repo = ctx.repo.as_deref()?;
+    let p = follow_up_policy(&ctx.policy);
+    let hit = |texts: [&str; 2]| texts.iter().any(|t| similar(t, title, &p) || similar(t, question, &p));
+    follow_up_leads(repo).0.iter().find(|d| d.state == "proposed" && hit([&d.title, &d.question])).map(|d| d.id.clone())
+}
+
 /// The open question or follow-up this one nearly repeats, if any: the follow-up rule (ADR 0016; `follow_ups.similarity`
 /// and `min_tokens`) against open questions (ASK-, those waiting in the review queue included), implementer focus
 /// questions (IMN-) and open follow-ups (LEAD-auto-). Rejected questions and `except` (the question itself, when a
 /// queued one is approved) are not compared.
 pub fn duplicate_of(ctx: &Ctx, title: &str, question: &str, except: Option<&str>) -> Res<Option<String>> {
-    let p = follow_up_policy(&ctx.policy);
-    let hit = |texts: [&str; 2]| texts.iter().any(|t| similar(t, title, &p) || similar(t, question, &p));
-    let rejected: HashSet<String> = ctx.db.all::<String>("SELECT question FROM question_reviews WHERE decision = 'rejected'", [])?.into_iter().collect();
-    for e in ctx.db.all::<EntryRow>("SELECT * FROM implementer_entries WHERE kind IN ('question', 'focus') ORDER BY at, id", [])? {
-        if Some(e.id.as_str()) == except || rejected.contains(&e.id) || closed(task_state_of(ctx, e.round_task.as_deref())?.as_ref().map(|t| t.0.as_str())) {
-            continue;
-        }
-        let (t, q) = split(&e.body);
-        if hit([t, q]) {
-            return Ok(Some(e.id));
-        }
+    if let Some(id) = duplicate_in_entries(ctx, title, question, except, None)? {
+        return Ok(Some(id));
     }
-    let leads = ctx.repo.as_ref().map(|r| derive_follow_ups(r)).unwrap_or_default();
-    Ok(leads.into_iter().find(|d| d.state == "proposed" && hit([&d.title, &d.question])).map(|d| d.id))
+    Ok(duplicate_in_follow_ups(ctx, title, question))
 }
 
 fn seconds_to_next_utc_day(now: i64) -> f64 {
@@ -151,21 +259,14 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
     let question = contributor_text(ctx, body.get("question"), "question", None, Some(QUESTION_MAX))?;
     let why = match body.get("why").filter(|w| !w.is_null() && w.as_str() != Some("")) { Some(w) => Some(contributor_text(ctx, Some(w), "why", None, Some(WHY_MAX))?), None => None };
     let targets = targets_of(body.get("targets"))?;
+    check_net_node_question_paths(ctx, &title, &question, &targets)?;
     let pol = ask_policy(ctx, AskKind::Question);
     if !pol.auto_task {
         return fail(Category::NotEligible, "questions-closed: policy/rates.yaml questions.auto_task is off");
     }
-    ctx.db.tx(|| {
-        let src = match body.get("lease").filter(|l| !l.is_null()) { Some(l) => Some(sourcing_lease_for(ctx, person, l)?), None => None };
-        if let Some(src) = &src {
-            check_sourced_question(ctx, src, &title, &question, &targets)?;
-            require_sourcing_room(ctx, src)?;
-        }
-        // Implementers and maintainers ask without a daily cap and never wait in the queue (owner decision 2026-12-13).
-        let free = is_implementer(ctx, person)? || is_maintainer(ctx, person);
-        let qp = queue_policy(ctx);
-        let queued = src.is_none() && !free && qp.review_tiers.iter().any(|t| t == effective_tier(ctx, &asker));
-        let limit = |reason: String, retry: f64| -> Res<Value> { Err(ApiError::new(Category::LimitReached, reason).retry(retry).into()) };
+    // Read-only precheck outside BEGIN IMMEDIATE (using the memoized follow_up_leads) so duplicate scans never hold the write lock.
+    let limit = |reason: String, retry: f64| -> Res<()> { Err(ApiError::new(Category::LimitReached, reason).retry(retry).into()) };
+    let check_limits = |queued: bool, sourced: bool, free: bool, qp: &QueuePolicy| -> Res<()> {
         if queued {
             if queued_today(ctx, person)? as f64 >= qp.queue_per_person_per_day {
                 return limit(
@@ -178,22 +279,58 @@ pub fn ask_question(ctx: &Ctx, person: i64, body: &Object, request_id: &str) -> 
                     format!("question-queue-full: {} questions are waiting for review (policy/rates.yaml questions.queue_max_pending); try again later", number_text(qp.queue_max_pending)), 3600.0,
                 );
             }
-        } else if src.is_none() && !free && asks_today(ctx, AskKind::Question, person)? as f64 >= pol.daily_cap() {
+        } else if !sourced && !free && asks_today(ctx, AskKind::Question, person)? as f64 >= pol.daily_cap() {
             return limit(
                 format!("questions-per-day: at most {} questions per person per UTC day (policy/rates.yaml questions)", number_text(pol.daily_cap())), seconds_to_next_utc_day(ctx.now()),
             );
         }
-        let mut dup = duplicate_of(ctx, &title, &question, None)?;
+        Ok(())
+    };
+    let dup_error = |dup: String, sourced: bool| -> Error {
+        let why = if sourced {
+            "existing work already asks or answers this (follow_ups.similarity); it is not counted toward the batch"
+        } else {
+            "an open question or follow-up already asks this (follow_ups.similarity); add to that one instead"
+        };
+        ApiError::new(Category::InvalidInput, format!("duplicate-of {dup}: {why}")).status(409).into()
+    };
+    let lease_val = body.get("lease").filter(|l| !l.is_null());
+    let src_pre = match lease_val { Some(l) => Some(sourcing_lease_for(ctx, person, l)?), None => None };
+    if let Some(src) = &src_pre {
+        check_sourced_question(ctx, src, &title, &question, &targets)?;
+        require_sourcing_room(ctx, src)?;
+    }
+    // Implementers and maintainers ask without a daily cap and never wait in the queue (owner decision 2026-12-13).
+    let free = is_implementer(ctx, person)? || is_maintainer(ctx, person);
+    let qp = queue_policy(ctx);
+    let queued = src_pre.is_none() && !free && qp.review_tiers.iter().any(|t| t == effective_tier(ctx, &asker));
+    check_limits(queued, src_pre.is_some(), free, &qp)?;
+    let entries_before = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
+    let tasks_before = if src_pre.is_some() { ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM tasks", [])? } else { 0 };
+    let mut dup = duplicate_of(ctx, &title, &question, None)?;
+    if dup.is_none() && src_pre.is_some() {
+        dup = sourced_duplicate_of(ctx, &title, &question)?;
+    }
+    if let Some(dup) = dup {
+        return Err(dup_error(dup, src_pre.is_some()));
+    }
+    ctx.db.tx(|| {
+        let src = match lease_val { Some(l) => Some(sourcing_lease_for(ctx, person, l)?), None => None };
+        if let Some(src) = &src {
+            require_sourcing_room(ctx, src)?;
+        }
+        let queued = src.is_none() && !free && qp.review_tiers.iter().any(|t| t == effective_tier(ctx, &asker));
+        check_limits(queued, src.is_some(), free, &qp)?;
+        let entries_now = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
+        let mut dup = if entries_now > entries_before { duplicate_in_entries(ctx, &title, &question, None, Some(entries_before))? } else { None };
         if dup.is_none() && src.is_some() {
-            dup = sourced_duplicate_of(ctx, &title, &question)?;
+            let tasks_now = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM tasks", [])?;
+            if entries_now > entries_before || tasks_now > tasks_before {
+                dup = sourced_duplicate_of(ctx, &title, &question)?;
+            }
         }
         if let Some(dup) = dup {
-            let why = if src.is_some() {
-                "existing work already asks or answers this (follow_ups.similarity); it is not counted toward the batch"
-            } else {
-                "an open question or follow-up already asks this (follow_ups.similarity); add to that one instead"
-            };
-            return Err(ApiError::new(Category::InvalidInput, format!("duplicate-of {dup}: {why}")).status(409).into());
+            return Err(dup_error(dup, src.is_some()));
         }
         let subject = src.as_ref().map_or_else(|| "general".into(), |s| format!("{SOURCED_SUBJECT_PREFIX}{}", s.lease.id));
         let entry = store_ask(ctx, AskKind::Question, person, AskInput { title, question, why, targets, subject }, !queued, request_id)?;
@@ -439,6 +576,20 @@ fn review_one(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id: &str)
         return invalid("decision: approve | reject");
     };
     let note = match d.get("note").filter(|n| !n.is_null() && n.as_str() != Some("")) { Some(n) => Some(contributor_text(ctx, Some(n), "note", None, Some(NOTE_MAX))?), None => None };
+    let force = d.get("force") == Some(&Value::Bool(true));
+    let mut prechecked_entries_before: Option<i64> = None;
+    if approve && !force {
+        let decision = ctx.db.get::<String>("SELECT decision FROM question_reviews WHERE question = ?", [id])?;
+        let entry = ctx.db.get::<EntryRow>("SELECT * FROM implementer_entries WHERE id = ? AND kind = 'question'", [id])?;
+        if let (Some(dec), Some(e)) = (decision, entry) && dec == "pending" {
+            let before = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
+            let (title, question) = split(&e.body);
+            if let Some(dup) = duplicate_of(ctx, title, question, Some(id))? {
+                return invalid(format!("duplicate-of {dup}: reject it with reason \"duplicate\", or approve with \"force\": true"));
+            }
+            prechecked_entries_before = Some(before);
+        }
+    }
     ctx.db.tx(|| {
         let decision = ctx.db.get::<String>("SELECT decision FROM question_reviews WHERE question = ?", [id])?;
         let entry = ctx.db.get::<EntryRow>("SELECT * FROM implementer_entries WHERE id = ? AND kind = 'question'", [id])?;
@@ -458,9 +609,16 @@ fn review_one(ctx: &Ctx, maintainer: i64, id: &str, d: &Value, request_id: &str)
             })?;
             return Ok(json!({ "id": id, "decision": "rejected", "reason": reason }));
         }
-        if d.get("force") != Some(&Value::Bool(true)) {
+        if !force {
             let (title, question) = split(&e.body);
-            if let Some(dup) = duplicate_of(ctx, title, question, Some(id))? {
+            let dup = match prechecked_entries_before {
+                Some(before) => {
+                    let now_max = ctx.db.count("SELECT COALESCE(MAX(rowid), 0) FROM implementer_entries", [])?;
+                    if now_max > before { duplicate_in_entries(ctx, title, question, Some(id), Some(before))? } else { None }
+                }
+                None => duplicate_of(ctx, title, question, Some(id))?,
+            };
+            if let Some(dup) = dup {
                 return invalid(format!("duplicate-of {dup}: reject it with reason \"duplicate\", or approve with \"force\": true"));
             }
         }
@@ -483,7 +641,8 @@ pub fn how_to_ask(ctx: &Ctx) -> Res<Value> {
         "who": format!("any signed-in person. T1 or above, maintainers and implementers: the task opens at once. {tiers}: the question waits in the review queue (GET /api/v1/questions/queue) until a maintainer approves it"),
         "body": {
             "title": format!("required, one line, at most {TITLE_MAX} characters"), "question": format!("required, at most {QUESTION_MAX} characters"),
-            "why": format!("optional, at most {WHY_MAX} characters"), "targets": "optional list of record IDs",
+            "why": format!("optional, at most {WHY_MAX} characters"),
+            "targets": format!("optional list of up to {TARGETS_MAX} record IDs; under a question-sourcing lease, required and must include the lease's area target ID"),
             "lease": "only under a question-sourcing lease (ADR 0040): your lease ID; the question then counts toward that batch, not toward your daily limit",
         },
         "limits": {

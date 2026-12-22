@@ -1,6 +1,6 @@
 //! Derived status (REQ-311, REQ-411, REQ-5101, REQ-1108): rules over merged records and policy. Mirrors checker/src/derive.ts.
 use super::{
-    auto_review::{Designation, designation_advisory, designation_requires_confirmation, designation_state}, governance::{active_exception, active_implementers}, model::{FindingBundle, RecordFile, RepoContent, SEVERITIES, TIERS},
+    auto_review::{Designation, designation_advisory, designation_requires_confirmation, designation_state}, governance::{active_exception, conflicted_accounts}, model::{FindingBundle, RecordFile, RepoContent, SEVERITIES, TIERS},
     policy::Policy, text::locale_cmp,
 };
 use crate::{js::{self, DAY, Ms}, util::{Error, Object, Res, tier_rank}};
@@ -318,6 +318,38 @@ fn support_at<'a>(supporting: &[&'a CountedReview], s: &str) -> Vec<&'a CountedR
     supporting.iter().copied().filter(|r| rank(r.level.as_deref().unwrap_or("informational")) >= rank(s)).collect()
 }
 
+/// All counted reviews point the same way (all support, all refute, or all duplicate the same finding).
+fn unanimous_counted_reviews(reviews: &[CountedReview]) -> bool {
+    let counted: Vec<&CountedReview> = reviews.iter().filter(|r| r.counted).collect();
+    let Some(first) = counted.first() else { return false };
+    if supports(&first.verdict) {
+        counted.iter().all(|r| supports(&r.verdict))
+    } else if refutes(&first.verdict) {
+        counted.iter().all(|r| refutes(&r.verdict))
+    } else if first.verdict == "duplicate-of" && first.duplicate_of.as_deref().is_some_and(|o| !o.is_empty()) {
+        counted.iter().all(|r| r.verdict == "duplicate-of" && r.duplicate_of == first.duplicate_of)
+    } else {
+        false
+    }
+}
+
+fn needs_info_fallback_hours(dctx: &DeriveContext) -> f64 {
+    let hours = dctx.policy.number(&["quorum", "needs_info_fallback_hours"], 24.0);
+    if hours.is_finite() && hours > 0.0 { hours } else { 0.0 }
+}
+
+/// A `needs-info` designation falls back to the normal counted-review quorum rule after this many hours.
+fn needs_info_fallback_elapsed(des: &Designation, dctx: &DeriveContext) -> bool {
+    let hours = needs_info_fallback_hours(dctx);
+    if hours <= 0.0 {
+        return false;
+    }
+    match (js::parse_date(&des.at), Some(dctx.now)) {
+        (Some(at), Some(now)) => (now - at) as f64 >= hours * 3_600_000.0,
+        _ => false,
+    }
+}
+
 fn human(reviews: &[&CountedReview]) -> bool {
     reviews.iter().any(|r| r.human_badge)
 }
@@ -436,14 +468,17 @@ fn evaluate_round(finding: &str, claimed: &str, round: i64, reviews: &[&CountedR
     if count(&t.r) >= q(claimed) && meets_ratio(r_n, total, sm("refute_ratio")) {
         return Ok(escalated("refuted", format!("step 4: supermajority {r_n}/{total} refute")));
     }
-    let mut best = ("", 0);
+    let mut best: (&str, &[&CountedReview]) = ("", &[]);
     for (id, v) in &t.d {
-        if v.len() > best.1 || (v.len() == best.1 && js::cmp(id, best.0).is_lt()) {
-            best = (id, v.len());
+        if v.len() > best.1.len() || (v.len() == best.1.len() && js::cmp(id, best.0).is_lt()) {
+            best = (*id, v.as_slice());
         }
     }
-    if best.1 as f64 >= sm("duplicate_min") && meets_ratio(best.1, total, sm("duplicate_ratio")) {
-        return Ok(Decided { duplicate_of: Some(best.0.into()), ..escalated("duplicate", format!("step 4: supermajority {}/{total} name {}", best.1, best.0)) });
+    let high = badge_at(claimed);
+    let requires = policy.strings(&["quorum", "duplicate", "high_critical_requires"]);
+    let qualified = !high || best.1.iter().any(|r| requires.iter().any(|req| if req == "badge" { r.badge } else { tier_at_least(&r.tier, req) }));
+    if best.1.len() as f64 >= sm("duplicate_min") && meets_ratio(best.1.len(), total, sm("duplicate_ratio")) && qualified {
+        return Ok(Decided { duplicate_of: Some(best.0.into()), ..escalated("duplicate", format!("step 4: supermajority {}/{total} name {}", best.1.len(), best.0)) });
     }
     Ok(escalated("maintainer-decision", "step 4: no supermajority after escalation; a maintainer DEC- decides (REQ-208)".into()))
 }
@@ -556,9 +591,24 @@ pub fn derive_finding(bundle: &FindingBundle, dctx: &DeriveContext) -> Res<Findi
         let reviews_decided = terminal(by_reviews.state);
         let by_reviews_state = by_reviews.state;
         let severity = des.severity.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" ({s})")).unwrap_or_default();
+        // ADR 0035 amendment (issue #43896): a needs-info designation that has waited its fallback window no longer
+        // stalls a finding whose counted reviews are unanimous and reach the normal quorum rule.
+        let fallback = if !reviews_decided && des.verdict == "needs-info" && needs_info_fallback_elapsed(des, dctx) && unanimous_counted_reviews(&reviews) {
+            let normal = evaluate_round(f.id(), claimed, round, &all, dctx)?;
+            terminal(normal.state).then_some(normal)
+        } else {
+            None
+        };
         if reviews_decided {
             decided = by_reviews;
             refutation_reviews = in_window.iter().copied().filter(|r| r.counted && refutes(&r.verdict)).collect();
+        } else if let Some(normal) = fallback {
+            let hours = needs_info_fallback_hours(dctx);
+            decided = Decided {
+                explanation: format!("{}; automatic designation needs-info fell back to the normal quorum rule after {} hours with unanimous counted reviews", normal.explanation, js::number_text(hours)),
+                ..normal
+            };
+            refutation_reviews = reviews.iter().filter(|r| r.counted && refutes(&r.verdict)).collect();
         } else if let Some(state) = dstate {
             decided = Decided {
                 state,
@@ -708,6 +758,9 @@ pub struct NodeDecision {
     /// A `NodeStatus`.
     pub status: &'static str,
     pub at: Option<String>,
+    /// The decision record's ID and kind.
+    pub id: String,
+    pub kind: String,
 }
 
 /// Latest non-credit maintainer decision on a node or graveyard record, if any.
@@ -715,7 +768,9 @@ pub fn node_decision_outcome(node: &str, decisions: &[Arc<RecordFile>]) -> Optio
     let mut decided = None;
     for d in in_order(&with_subject(decisions, node)) {
         let (kind, outcome) = (d.str("kind"), d.str("outcome"));
-        let set = |status| Some(NodeDecision { status, at: d.str("created").map(str::to_owned) });
+        let set = |status| Some(NodeDecision {
+            status, at: d.str("created").map(str::to_owned), id: d.id().to_owned(), kind: kind.unwrap_or("").to_owned(),
+        });
         if kind == Some("credit") {
             continue;
         }
@@ -1017,13 +1072,15 @@ pub fn supersessions(repo: &RepoContent, dctx: Option<&DeriveContext>) -> Res<In
     // A record may only supersede work its own authors share: otherwise any accepted record could gain a `supersedes`
     // link in a later edit (no re-review) and deprecate other contributors' accepted records, reversing their points.
     let targets: HashSet<&str> = declaring.iter().flat_map(|n| supersedes(n)).collect();
-    let authors: HashMap<&str, Vec<i64>> = records().filter_map(|r| Some((r.str("id").filter(|id| targets.contains(id))?, raw_authors(r)))).collect();
+    let listed = |r: &RecordFile| r.get("authors").and_then(Value::as_array).cloned().unwrap_or_default();
+    let authors: HashMap<&str, Vec<Value>> = records().filter_map(|r| Some((r.str("id").filter(|id| targets.contains(id))?, listed(r)))).collect();
     // "Share" means the superseding record's first author, the one the gate ties to the pull request author, is an
     // author of the target. Later entries of `authors` are written by the submitter with no consent from the people
     // named, so listing a target's author there must not unlock deprecating that person's record.
     let shares_author = |n: &RecordFile, target: &str| match authors.get(target) {
         None => true,
-        Some(of) => raw_authors(n).first().is_some_and(|submitter| of.contains(submitter)),
+        // The values as they are: two that are no person are not the same one.
+        Some(of) => listed(n).first().is_some_and(|submitter| of.contains(submitter)),
     };
     for n in declaring {
         if accepted.as_ref().is_some_and(|a| !a.contains(n.id())) {
@@ -1092,7 +1149,8 @@ pub fn default_context(policy: Arc<Policy>, repo: &RepoContent) -> DeriveContext
     let badges: HashSet<i64> = g.badges.iter().filter(|b| !js::truthy(b.rest.get("revoked"))).map(|b| b.id).collect();
     // Tier by exception (ADR 0019), in force on `now`; everyone else defaults to T1.
     // Implementers on the roster are conflicted for every SHRINCS finding (ADR 0025): no quorum, no review slots.
-    let conflicted: HashSet<i64> = g.conflicts.iter().filter_map(|c| c.id).chain(active_implementers(&g, now).map(|e| e.id)).collect();
+    // Declared `second account of @login` switches (#39518) are conflicted only if the referenced `@login` is conflicted.
+    let (conflicted, _) = conflicted_accounts(&g, now);
     let people = move |id: i64| Ok(ReviewerInfo {
         tier: active_exception(&g, id, now).map_or("T1", |e| &e.tier).to_owned(), badge: badges.contains(&id), conflicted: conflicted.contains(&id),
     });

@@ -1,27 +1,29 @@
-//! MCP tools for shrincs.review (ADR 0029). Mirrors api/src/mcp/tools.ts. Read-only: no tool here writes anything, anywhere.
+//! MCP tools for shrincs.review (ADR 0029). Read-only: no tool here writes anything, anywhere.
 //! Input is validated strictly against each tool's JSON schema (unknown properties rejected); output is JSON text,
 //! size-capped and paginated. Names, descriptions and schemas are in listing.json, written from the TypeScript lists.
-use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
+use super::{corpus::{Corpus, ENTRY_KINDS, Entry, Live, MAX_QUERY_TOKENS, Prepared, corpus, identifier_query, pin_of, question_tasks, target_of}, related_records::rank_related_records, views::{brief, full}};
 use crate::checker::loader::read_content;
 use crate::mirror_feedback::{mirror_learning_index, mirror_view_for_finding};
 use crate::{
     bugreport::OBJECT_PROTOTYPE,
     checker::{
-        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web, lineage_tree, synthetic_task_lineage_tree},
+        envelope::{envelope, new_boundary}, finding_scope::{FindingScopeOpts, check_finding_record_scope, check_finding_record_scope_with_base}, finding_web::{FindingWebOptions, LineageTreeNode, SyntheticTask, build_finding_web_with_index, enveloped_misalignment_origin, lineage_tree, synthetic_task_lineage_tree},
         follow_ups::{check_follow_up_task_bounds, follow_up_policy, follow_up_task_bounds, normalise_text},
         frontmatter::parse_front_matter_marked, ids::{is_url, node_type, type_of_id}, issues::{Issue, Level, err, flag},
-        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::link_allowed, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
-        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing, pr::{BranchInfo, check_graveyard_task_required, check_record_task_binding, parse_branch}, schema::{node_kind_of, validate_marked_record}, text::{locale_cmp, neutralize, tokens},
+        knowledge_web::{TopicCluster, compare_source_pin, is_current_topic, research_source_preview}, links::{from_allowed, link_allowed}, lint_content::lint_content, lint_quotes::lint_quotes, locus::strip_pin,
+        model::STRATA, pins::{build_pin_map, check_node_pin_citations}, plain_writing::check_plain_writing,
+        pr::{BranchInfo, ParsedBranch, check_graveyard_task_required, check_pr_title_and_form, check_record_task_binding_with_targets, parse_branch_full},
+        schema::{is_witness_path, node_kind_of, validate_marked_record, validate_witness_manifest}, text::{locale_cmp, neutralize, tokens},
         validate::{extract_mentioned_prior_ids, prefix_of_record_id, record_target_anchors, requires_guardrail_disclosure, requires_prior_work_citation, seq_of_record_id},
     },
-    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks}, js,
+    context::Ctx, implementers::{EntryFilter, entries_with, subject_view}, issue_map::{CallerFilterInput, SearchOpenTasksOptions, build_open_tasks_map, check_task_claimability, search_open_tasks, tool_requirements}, js,
     snapshot::{last_signed_protocol_version, protocol_info, status_object}, task_catalog::{all_tasks_public, task_public}, tasks::task_row,
     util::{Error, Object, Res, parse_json_or, strings},
 };
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{borrow::Cow, cell::RefCell, cmp::Ordering, path::Path, sync::LazyLock};
+use std::{borrow::Cow, cell::RefCell, cmp::Ordering, collections::HashSet, path::Path, sync::LazyLock};
 
 /// Hard cap on one tool result's JSON text.
 pub const MAX_RESULT_BYTES: usize = 200_000;
@@ -259,8 +261,8 @@ fn search(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
     let raw = js::trim(a["query"].as_str().unwrap_or(""));
     let words = tokens(raw);
     let names_id = raw.split_once('-').is_some_and(|(prefix, _)| !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphabetic()));
-    if words.is_empty() && !names_id {
-        return refuse("query: needs at least one word of three or more characters, or a record ID");
+    if words.is_empty() && !names_id && identifier_query(raw).is_none() {
+        return refuse("query: needs at least one word of three or more characters, a record ID, or an identifier/symbol");
     }
     let kinds = list(a, "kinds");
     let fits = |e: &Live| {
@@ -526,7 +528,11 @@ fn list_tasks(ctx: &Ctx, a: &Object, boundary: &str) -> Res<Value> {
         if js::truthy(t.get("withheld")) {
             copy(&mut out, &["withheld"]);
         }
-        copy(&mut out, &["baseline", "priority", "skill_track", "tools_needed", "slots", "active", "fulfilled", "min_tier"]);
+        copy(&mut out, &["baseline", "priority", "skill_track"]);
+        if let Some(tools) = t.get("tools_needed") {
+            out.insert("tools_needed".into(), json!(tool_requirements(ctx, &strings(Some(tools)), id, None, trusted, boundary)));
+        }
+        copy(&mut out, &["slots", "active", "fulfilled", "min_tier"]);
         let tier = tiers.iter().position(|x| t["min_tier"] == x.as_str());
         out.insert("eligible_tiers".into(), tier.map_or_else(|| json!([t["min_tier"]]), |i| json!(tiers[i..])));
         copy(&mut out, &["targets", "points_basis"]);
@@ -880,10 +886,16 @@ pub fn kind_for_path(path: &str) -> Option<&'static str> {
 }
 
 /// A finding or null result that came before: new work on the same target has to cite one.
-fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str) -> Option<Issue> {
+fn prior_work_issue(c: &Corpus, kind: &str, path: &str, data: &Value, body: &str, submission_day: &str) -> Option<Issue> {
     let field = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
     let (id, lease) = (field("id"), field("lease"));
-    let date = js::slice(field("created"), 0, 10);
+    let rec_date = js::slice(field("created"), 0, 10);
+    // #55940: Prevent backdating `created` past already-merged prior work by flooring at the server UTC day.
+    let date: Cow<'_, str> = if !submission_day.is_empty() && (rec_date.is_empty() || js::cmp(submission_day, &rec_date).is_gt()) {
+        Cow::Borrowed(submission_day)
+    } else {
+        rec_date
+    };
     let (prefix, seq) = (prefix_of_record_id(id), seq_of_record_id(id));
     let anchors = record_target_anchors(data);
     let (mut older, mut same_day): (IndexSet<&str>, IndexSet<&str>) = Default::default();
@@ -959,6 +971,9 @@ fn check_draft_link_types(ctx: &Ctx, c: &Corpus, path: &str, kind: &str, draft_i
         }
         if link == "about" && target.strip_prefix("IMN-").is_some_and(|n| n.len() >= 6 && n.bytes().all(|b| b.is_ascii_digit())) {
             // Implementer focus entries (`IMN-NNNNNN`) live in the Task API database rather than git.
+            if !from_allowed(rule, source) {
+                issues.push(err(path, "link.type-mismatch", format!("{at}: {link} does not allow {source} → implementer-focus")));
+            }
             continue;
         }
         let Some(dest) = c.get(target).and_then(|e| node_type(&e.typ)).or_else(|| type_of_id(target)) else { continue };
@@ -977,20 +992,100 @@ fn check_draft_link_types(ctx: &Ctx, c: &Corpus, path: &str, kind: &str, draft_i
     issues
 }
 
+const RECORD_CREATED_SLACK_MS: i64 = 3 * 86_400_000;
+const RECORD_CREATED_FUTURE_MS: i64 = 14 * 3_600_000;
+const WITHDRAWAL_BACKDATE_MS: i64 = 86_400_000;
+const WITHDRAWAL_BACKDATE_ISO_MS: i64 = 2 * 3_600_000;
+
 /// Optional branch or task context for PR-diff front-matter binding checks (graveyard.task-required, record.task-mismatch).
-fn draft_branch_context(a: &Object) -> ToolResult<Option<BranchInfo>> {
+fn draft_branch_context(a: &Object) -> ToolResult<(Option<ParsedBranch>, Option<BranchInfo>)> {
     let task = text(a, "task");
     let Some(name) = text(a, "branch") else {
-        return Ok(task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()) }));
+        let info = task.map(|t| BranchInfo { kind: if t == "unsolicited-finding" { "finding" } else { "deliverable" }, task: Some(t.to_owned()), lease: None });
+        return Ok((None, info));
     };
-    let Some(branch) = parse_branch(name) else { return refuse("branch: not a recognised PR branch (protocol 7.2)") };
-    match task.filter(|t| branch.task.as_deref() != Some(*t)) {
-        Some(t) => refuse(format!("task: {t} does not match branch task {}", branch.task.as_deref().unwrap_or("none"))),
-        None => Ok(Some(branch)),
+    let Some(parsed) = parse_branch_full(name) else { return refuse("branch: not a recognised PR branch (protocol 7.2)") };
+    match task.filter(|t| parsed.info.task.as_deref() != Some(*t)) {
+        Some(t) => refuse(format!("task: {t} does not match branch task {}", parsed.info.task.as_deref().unwrap_or("none"))),
+        None => {
+            let info = parsed.info.clone();
+            Ok((Some(parsed), Some(info)))
+        }
     }
 }
 
-fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option<&BranchInfo>) -> Res<Vec<Issue>> {
+fn is_path_on_main(ctx: &Ctx, path: &str) -> bool {
+    ctx.repo.as_ref().is_some_and(|repo| {
+        repo.findings.iter().any(|b| {
+            b.finding.path == path
+                || b.reviews.iter().any(|r| r.path == path)
+                || b.decisions.iter().any(|d| d.path == path)
+                || b.withdrawal.as_ref().is_some_and(|w| w.path == path)
+        }) || repo.reviews.iter()
+            .chain(&repo.decisions)
+            .chain(&repo.leads)
+            .chain(&repo.graveyard)
+            .chain(&repo.coverage)
+            .chain(&repo.nodes)
+            .chain(&repo.tasks)
+            .chain(&repo.pins)
+            .chain(&repo.people)
+            .any(|r| r.path == path)
+    })
+}
+
+fn lint_draft_record_content(data: &Value, body: &str, path: &str, policy: &crate::checker::policy::Policy) -> Res<Vec<Issue>> {
+    const FRONTMATTER_TEXT_FIELDS: &[&str] = &[
+        "title", "summary", "claim", "severity_argument", "evidence", "prior_art",
+        "what_was_tried", "where_it_broke", "scope", "narrower_claim", "guardrail_note", "rationale",
+    ];
+    let mut out = lint_content(body, path, policy)?;
+    for key in FRONTMATTER_TEXT_FIELDS {
+        if let Some(s) = data.get(*key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.extend(lint_content(s, path, policy)?.into_iter().map(|mut x| {
+                x.message = format!("frontmatter.{key}: {}", x.message);
+                x
+            }));
+        }
+    }
+    if let Some(assumptions) = data.get("assumptions").and_then(Value::as_array) {
+        for (i, entry) in assumptions.iter().enumerate() {
+            if let Some(s) = entry.as_str().filter(|s| !s.is_empty()) {
+                out.extend(lint_content(s, path, policy)?.into_iter().map(|mut x| {
+                    x.message = format!("frontmatter.assumptions[{i}]: {}", x.message);
+                    x
+                }));
+            }
+        }
+    }
+    if let Some(receipts) = data.get("evidence_receipts").and_then(Value::as_array) {
+        for (i, entry) in receipts.iter().enumerate() {
+            let parts: Vec<&str> = ["claim", "limitations"].iter().filter_map(|k| entry.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()).collect();
+            if !parts.is_empty() {
+                let text = parts.join("\n");
+                out.extend(lint_content(&text, path, policy)?.into_iter().map(|mut x| {
+                    x.message = format!("evidence_receipts[{i}]: {}", x.message);
+                    x
+                }));
+            }
+        }
+    }
+    if let Some(follow_ups) = data.get("follow_ups").and_then(Value::as_array) {
+        for (i, entry) in follow_ups.iter().enumerate() {
+            let parts: Vec<&str> = ["title", "question", "why"].iter().filter_map(|k| entry.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()).collect();
+            if !parts.is_empty() {
+                let text = parts.join("\n");
+                out.extend(lint_content(&text, path, policy)?.into_iter().map(|mut x| {
+                    x.message = format!("follow_ups[{i}]: {}", x.message);
+                    x
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option<&BranchInfo>, evidence_files: Option<&[String]>) -> Res<Vec<Issue>> {
     static RECORD_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Z]+-").unwrap());
     let (data, body, non_finite) = match parse_front_matter_marked(content, path) {
         Ok(parsed) => parsed,
@@ -1003,18 +1098,78 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     if kind != "withdrawal" && requires_guardrail_disclosure(agent, data.get("created")) && agent.is_some_and(|a| !a.get("guardrail_encountered").is_some_and(Value::is_boolean)) {
         issues.push(err(path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
+    let on_main = is_path_on_main(ctx, path);
+    if !on_main
+        && !branch.is_some_and(|b| matches!(b.kind, "maintainer" | "orchestrator"))
+        && let Some(created_str) = string("created")
+        && let Some(created_ms) = js::parse_date(created_str)
+    {
+        let now_ms = ctx.now();
+        if now_ms - created_ms > RECORD_CREATED_SLACK_MS {
+            issues.push(err(path, "gate.created-stale", "new record created date must be within 3 days of submission"));
+        } else if created_ms > now_ms + RECORD_CREATED_FUTURE_MS {
+            issues.push(err(path, "gate.created-future", "new record created date may not be in the future"));
+        } else if kind == "withdrawal"
+            && created_ms < now_ms - if created_str.contains('T') { WITHDRAWAL_BACKDATE_ISO_MS } else { WITHDRAWAL_BACKDATE_MS }
+        {
+            issues.push(err(path, "gate.withdrawal-backdated", "withdrawal created date must be today (UTC)"));
+        }
+    }
     if kind == "finding" {
         let created = data.get("created").filter(|c| !c.is_null()).map(|c| js::string_of(Some(c))).or_else(|| non_finite.field("created").map(js::number_text)).unwrap_or_default();
         issues.extend(check_plain_writing(path, &created, string("title").unwrap_or(""), &body));
-        let amendment = ctx.repo.as_ref().is_some_and(|r| r.findings.iter().any(|b| b.finding.path == path));
-        issues.extend(check_finding_record_scope(path, &data, FindingScopeOpts {
+    }
+    let mut resolved_task_id = branch
+        .and_then(|b| b.task.as_deref())
+        .filter(|s| !s.is_empty())
+        .or_else(|| string("task").filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+    if resolved_task_id.is_none()
+        && let Some(lease) = string("lease").filter(|l| l.starts_with("LSE-"))
+    {
+        resolved_task_id = ctx.db.get::<String>("SELECT task FROM leases WHERE id = ?", [lease])?;
+    }
+    let (resolved_task_subject, resolved_task_targets): (Option<String>, Vec<String>) = match resolved_task_id.as_deref() {
+        Some(tid) => match ctx.db.get::<(Option<String>, String)>("SELECT subject, targets FROM tasks WHERE id = ?", [tid])? {
+            Some((subj, targets_json)) => (subj, strings(Some(&crate::util::parse_json(Some(&targets_json))))),
+            None => {
+                let from_repo = ctx.repo.as_ref().and_then(|r| r.tasks.iter().find(|t| t.id() == tid)).map(|t| (t.str("subject").map(str::to_owned), t.strings("targets")));
+                from_repo.unwrap_or((None, vec![]))
+            }
+        },
+        None => (None, vec![]),
+    };
+    if matches!(kind, "finding" | "graveyard") {
+        let base_finding = (kind == "finding")
+            .then(|| ctx.repo.as_ref()?.findings.iter().find(|b| b.finding.path == path).map(|b| &b.finding.data))
+            .flatten();
+        let scope_opts = FindingScopeOpts {
             branch,
             body: Some(&body),
             policy: Some(&ctx.policy),
-            amendment,
-        })?);
+            amendment: base_finding.is_some(),
+            task_subject: resolved_task_subject.as_deref(),
+        };
+        if let Some(base_data) = base_finding {
+            issues.extend(check_finding_record_scope_with_base(path, &data, base_data, scope_opts)?);
+        } else {
+            issues.extend(check_finding_record_scope(path, &data, scope_opts)?);
+        }
     }
-    issues.extend(lint_content(&body, path, &ctx.policy)?);
+    issues.extend(lint_draft_record_content(&data, &body, path, &ctx.policy)?);
+    if let Some(files) = evidence_files && matches!(kind, "finding" | "review") {
+        let existing_evidence: &[String] = ctx.repo.as_ref()
+            .and_then(|repo| repo.findings.iter().find(|b| path.starts_with(&format!("{}/", b.dir))))
+            .map_or(&[][..], |b| &b.evidence);
+        for (i, receipt) in data.get("evidence_receipts").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            if let Some(ep) = receipt.get("evidence_path").and_then(Value::as_str)
+                && !files.iter().any(|f| f == ep)
+                && !existing_evidence.iter().any(|f| f == ep)
+            {
+                issues.push(err(path, "receipt.missing-file", format!("evidence_receipts[{i}].evidence_path is missing from this finding")));
+            }
+        }
+    }
     if let Some(repo) = &ctx.repo {
         issues.extend(check_follow_up_task_bounds(path, kind, &data, &follow_up_task_bounds(&repo.tasks)));
     }
@@ -1035,9 +1190,47 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
         )));
     }
     issues.extend(check_draft_link_types(ctx, &c, path, kind, string("id").unwrap_or(""), links));
+    let enforce_task_targets = ctx.policy.on(&["dispatch", "mcp_validate_draft_task_targets"]);
+    let binding_targets: &[String] = if enforce_task_targets { &resolved_task_targets } else { &[] };
     if let Some(branch) = branch {
         issues.extend(check_graveyard_task_required(branch, path, &data));
-        issues.extend(check_record_task_binding(branch, path, &data));
+        // The gate binds only newly added records. Amendments retain the original task and lease.
+        if !on_main {
+            issues.extend(check_record_task_binding_with_targets(branch, path, &data, binding_targets));
+        }
+    } else {
+        if !on_main
+            && enforce_task_targets
+            && matches!(kind, "finding" | "graveyard" | "coverage")
+            && let Some(tid) = resolved_task_id.as_deref()
+            && !resolved_task_targets.is_empty()
+        {
+            let inferred_kind = if kind == "finding" { "finding" } else { "deliverable" };
+            let inferred = BranchInfo {
+                kind: inferred_kind,
+                task: Some(tid.to_owned()),
+                lease: string("lease").filter(|l| l.starts_with("LSE-")).map(str::to_owned),
+            };
+            issues.extend(check_record_task_binding_with_targets(&inferred, path, &data, &resolved_task_targets));
+        }
+        if kind == "graveyard" {
+            // #48540: When branch and task are omitted, resolve front-matter lease -> task from the public leases table
+            // so graveyard.task-required on TASK-900000+ is caught before PR submission.
+            let resolved_task: Option<(String, String)> = match string("lease").filter(|l| l.starts_with("LSE-")) {
+                Some(lease) => ctx.db.get::<String>("SELECT task FROM leases WHERE id = ?", [lease])?.map(|t| (t, lease.to_owned())),
+                None => None,
+            };
+            if let Some((task, lease)) = resolved_task {
+                let inferred = BranchInfo { kind: "deliverable", task: Some(task), lease: Some(lease) };
+                issues.extend(check_graveyard_task_required(&inferred, path, &data));
+            } else if string("task").unwrap_or("").is_empty() {
+                issues.push(flag(
+                    path,
+                    "graveyard.task-unchecked",
+                    "graveyard.task-required was not checked because neither branch, task, nor a resolvable lease was provided; on TASK-900000+ branches shrincs-gate requires front-matter `task: <TASK-id>`",
+                ));
+            }
+        }
     }
     let id = string("id").filter(|id| !id.is_empty()).unwrap_or(path);
     let subject = string("subject").unwrap_or("");
@@ -1052,8 +1245,18 @@ fn draft_issues(ctx: &Ctx, kind: &str, path: &str, content: &str, branch: Option
     if kind == "graveyard" && !subject.is_empty() && !links.iter().any(|l| (l["type"] == "about" || l["type"] == "refutes") && l["target"] == subject) {
         issues.push(err(path, "link.required", format!("graveyard {id} must have a refutes or about link to its subject (§11.4)")));
     }
-    if matches!(kind, "finding" | "graveyard") && requires_prior_work_citation(agent, data.get("created")) {
-        issues.extend(prior_work_issue(&c, kind, path, &data, &body));
+    if matches!(kind, "finding" | "graveyard") {
+        let now_iso = ctx.now_iso();
+        let submission_day = js::slice(&now_iso, 0, 10);
+        let raw_created = data.get("created").and_then(Value::as_str).map(|s| js::slice(s, 0, 10)).unwrap_or_default();
+        let effective_created = if !submission_day.is_empty() && (raw_created.is_empty() || js::cmp(&submission_day, &raw_created).is_gt()) {
+            Value::String(submission_day.to_string())
+        } else {
+            data.get("created").cloned().unwrap_or(Value::Null)
+        };
+        if requires_prior_work_citation(agent, Some(&effective_created)) {
+            issues.extend(prior_work_issue(&c, kind, path, &data, &body, &submission_day));
+        }
     }
     Ok(issues)
 }
@@ -1072,16 +1275,42 @@ fn validate_draft(ctx: &Ctx, a: &Object) -> ToolResult<Value> {
     if js::byte_len(content) > DRAFT_MAX_BYTES {
         return refuse(format!("content: larger than {DRAFT_MAX_BYTES} bytes"));
     }
-    let Some(kind) = kind_for_path(path) else {
-        return refuse("path: not a record path (e.g. findings/FND-000123/finding.md, findings/coverage/COV-LSE-000123.md, leads/LEAD-000001.md)");
+    let pr_title = text(a, "pr_title");
+    let pr_body = text(a, "pr_body");
+    if pr_body.is_some_and(|b| js::byte_len(b) > DRAFT_MAX_BYTES) {
+        return refuse(format!("pr_body: larger than {DRAFT_MAX_BYTES} bytes"));
+    }
+    let evidence_files = list(a, "evidence_files");
+    let (parsed_branch, branch_info) = draft_branch_context(a)?;
+    let (kind, mut issues) = if is_witness_path(path) {
+        let valid_pins: Option<HashSet<String>> = ctx.repo.as_ref().map(|r| r.pins.iter().map(|p| p.id().to_owned()).collect());
+        ("witness", validate_witness_manifest(content, path, evidence_files.as_deref(), valid_pins.as_ref()))
+    } else {
+        let Some(kind) = kind_for_path(path) else {
+            return refuse("path: not a record path (e.g. findings/FND-000123/finding.md, findings/FND-000123/evidence/witness.json, findings/coverage/COV-LSE-000123.md, leads/LEAD-000001.md)");
+        };
+        (kind, draft_issues(ctx, kind, path, content, branch_info.as_ref(), evidence_files.as_deref())?)
     };
-    let branch = draft_branch_context(a)?;
-    let issues = draft_issues(ctx, kind, path, content, branch.as_ref())?;
+    if pr_title.is_some() || pr_body.is_some() {
+        let task_kind: Option<String> = match branch_info.as_ref().and_then(|b| b.task.as_deref()) {
+            Some(tid) if tid.starts_with("TASK-") => task_row(ctx, tid)?.map(|r| r.kind),
+            _ => None,
+        };
+        let upstream_orgs = ctx.policy.strings(&["contentLint", "upstream_orgs"]);
+        issues.extend(check_pr_title_and_form(
+            parsed_branch.as_ref(),
+            branch_info.as_ref(),
+            pr_title,
+            pr_body,
+            &upstream_orgs,
+            task_kind.as_deref(),
+        ));
+    }
     let errors = issues.iter().filter(|i| i.level == Level::Error).count();
     Ok(json!({
         "kind": kind, "path": path, "side_effects": "none: nothing was stored, sent or logged", "ok": errors == 0, "errors": errors,
         "issues": issues.iter().take(200).map(|i| json!({ "level": i.level.text(), "rule": i.rule, "message": i.message })).collect::<Vec<_>>(),
-        "note": "Single-record checks only (schema, front matter, plain writing, pin citations, content and quote lints, link types and targets, required graveyard subject link, task-bound follow-up min/max against the current tasks, and branch/task binding when branch or task is given). The PR gate also runs repo-wide rules (cycles, duplicate links, per-PR follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
+        "note": "Single-record and PR-text checks (schema, front matter, created-date freshness, plain writing, pin citations, content lint on body/front matter/receipts/follow-ups, quote lint, link types and targets, required graveyard subject link, witness.json schema/pins/entries, receipt.missing-file when evidence_files is given, branch/task/lease binding, and PR title/body F4+F5 notification lint and form agreement when pr_title or pr_body is given). The PR gate also runs repo-wide rules (cycles, duplicate links, per-PR follow-up caps, paths per task kind): bun run validate locally (protocol 6.8).",
     }))
 }
 
@@ -1191,8 +1420,32 @@ fn topic_synthesis(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
         found.into_iter().map(|(_, t)| t).collect()
     };
     let is_current = |t: &TopicCluster| is_current_topic(t, &c.atlas.records);
+    let target = (text(a, "topic").is_none()).then(|| text(a, "target")).flatten();
+    let target_stratum = target.and_then(|tgt| c.atlas.records.get(tgt)).map(|r| r.stratum);
+    let primary_anchor = |t: &TopicCluster| {
+        target.is_some_and(|tgt| {
+            t.anchors.first().map(String::as_str) == Some(tgt)
+                || (t.authored && t.anchors.iter().any(|a| a == tgt))
+        })
+    };
+    let same_stratum = |t: &TopicCluster| target_stratum.is_some_and(|s| t.stratum == s);
     // A search keeps its order among current topics and among the others.
-    matches.sort_by(|x, y| is_current(y).cmp(&is_current(x)).then_with(|| if text(a, "query").is_some() { Ordering::Equal } else { by_score(x, y) }));
+    // A target lookup prefers current topics, then primary-anchor and same-stratum linkage ahead of score (#63972).
+    matches.sort_by(|x, y| {
+        is_current(y).cmp(&is_current(x)).then_with(|| {
+            if query.is_some() {
+                Ordering::Equal
+            } else if target.is_some() {
+                primary_anchor(y)
+                    .cmp(&primary_anchor(x))
+                    .then_with(|| same_stratum(y).cmp(&same_stratum(x)))
+                    .then_with(|| by_score(x, y))
+                    .then_with(|| locale_cmp(&x.id, &y.id))
+            } else {
+                by_score(x, y).then_with(|| locale_cmp(&x.id, &y.id))
+            }
+        })
+    });
     let top = matches[0];
     let current = is_current(top);
     let per_section = number(a, "per_section").unwrap_or(8) as usize;
@@ -1246,7 +1499,8 @@ fn finding_web(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value> {
         include_in_review: a.get("include_in_review") == Some(&Value::Bool(true)), max_findings: number(a, "max_findings"), max_invariants: number(a, "max_invariants"),
         max_open_questions: number(a, "max_open_questions"), site_origin: &ctx.config.site_origin, resolve_question_tasks: Some(&tasks),
     };
-    let mut web = build_finding_web(ctx, &corpus(ctx)?.atlas, opts, boundary).map_err(ToolError::InvalidParams)?;
+    let c = corpus(ctx)?;
+    let mut web = build_finding_web_with_index(ctx, &c.atlas, &c.finding_web_index(), opts, boundary).map_err(ToolError::InvalidParams)?;
     let learning = mirror_learning_index(ctx)?;
     for f in web.get_mut("findings").and_then(Value::as_array_mut).into_iter().flatten() {
         if let Some(said) = f["id"].as_str().and_then(|id| learning.by_finding.get(id)) {
@@ -1295,18 +1549,23 @@ fn lineage_tree_tool(ctx: &Ctx, a: &Object, boundary: &str) -> ToolResult<Value>
         let r = &*tree.root;
         let mut out = json!({ "id": r.id, "record_kind": r.kind, "stratum": r.stratum, "state": r.state, "severity": r.severity, "amnesty_promoted_to": r.amnesty_promoted_to });
         if let Some(origin) = &r.misalignment_origin {
-            out["misalignment_origin"] = origin.clone();
+            out["misalignment_origin"] = enveloped_misalignment_origin(ctx, origin, &r.id, r.authors.first().copied(), boundary);
         }
-        with(out.as_object().cloned().unwrap_or_default(), json!({
+        let mut out = with(out.as_object().cloned().unwrap_or_default(), json!({
             "title": title(r), "matching_topics": tree.matching_topics, "ancestors": nodes(&tree.ancestors), "descendants": nodes(&tree.descendants),
-        }))
+        }));
+        if !tree.siblings.is_empty() {
+            out["siblings"] = json!(nodes(&tree.siblings));
+        }
+        out
     };
     let fits = |v: &Value| js::byte_len(&js::stringify(v)) <= MAX_RESULT_BYTES;
     let full = build(depth);
     if fits(&full) {
         return Ok(full);
     }
-    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice));
+    let nodes_count = |v: &Value| 1 + count_nodes(v["ancestors"].as_array().map_or(&[][..], Vec::as_slice)) + count_nodes(v["descendants"].as_array().map_or(&[][..], Vec::as_slice))
+        + count_nodes(v["siblings"].as_array().map_or(&[][..], Vec::as_slice));
     let total_nodes = nodes_count(&full);
     for effective in (0..depth).rev() {
         let view = build(effective);
@@ -1332,7 +1591,8 @@ fn search_open_issues(ctx: &Ctx, a: &Object, boundary: &str, caller: &ToolCaller
     let s = |k: &str| owned(a, k);
     search_open_tasks(ctx, &SearchOpenTasksOptions {
         caller: caller_filter(a, caller), q: s("query"), area: s("area"), stratum: None, sublayer: s("sublayer"), topic: s("topic"), target: s("target"), pin: s("pin"), kind: s("kind"),
-        track: s("track"), tool: s("tool"), status: s("status"), available_only: None, eligible_only: a.get("eligible_only").and_then(Value::as_bool), limit: a.get("limit").and_then(Value::as_f64),
+        track: s("track"), tool: s("tool"), status: s("status"), available_only: None, eligible_only: a.get("eligible_only").and_then(Value::as_bool),
+        current_profile_only: a.get("current_profile_only").and_then(Value::as_bool), limit: a.get("limit").and_then(Value::as_f64),
         cursor: s("cursor"), boundary: Some(boundary.to_owned()),
     })
 }

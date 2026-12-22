@@ -44,13 +44,13 @@ pub fn watch(app: &App, writer: &Shared, also: impl Fn(&str) + Send + 'static) {
     let end = { let ended = ended.clone(); move || { ended.fetch_add(1, Ordering::Relaxed); } };
     let mut writer = writer.lock();
     let hooked = writer.commit_hook(Some({ let end = end.clone(); move || { end(); false } })).and_then(|_| writer.rollback_hook(Some(end)));
-    let hooked = hooked.and_then(|_| writer.update_hook(Some(move |action: Action, _: &str, table: &str, rowid: i64| {
+    let hooked = hooked.and_then(|_| writer.update_hook(Some(move |_action: Action, _: &str, table: &str, rowid: i64| {
         also(table);
         let row = match table {
             "prs" => Row::Pr(rowid),
             "submissions" => Row::Submission(rowid),
-            // Nothing that matters here changes in a lease, but for `move_generated_task`, which calls `forget`.
-            "leases" if action != Action::SQLITE_UPDATE => Row::Lease(rowid),
+            // Lease state changes can alter whether an orphan (`prs` absent) submission holds a task in review (#75056).
+            "leases" => Row::Lease(rowid),
             _ => return,
         };
         changed.lock().insert(row, ended.load(Ordering::Relaxed));
@@ -130,7 +130,12 @@ impl Kept {
         }
         for task in tasks {
             let states = ctx.db.all::<String>(
-                "SELECT COALESCE(p.state, 'open') FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL)
+                "SELECT CASE
+                   WHEN p.state = 'merged' THEN 'merged'
+                   WHEN p.state = 'open' OR (p.pr IS NULL AND (l.state IN ('active', 'fulfilled') OR (l.state = 'released' AND COALESCE(l.release_reason, 'submitted') = 'submitted'))) THEN 'open'
+                   ELSE 'closed'
+                 END
+                 FROM leases l JOIN submissions s ON s.lease = l.id LEFT JOIN prs p ON p.pr = s.pr WHERE l.task = ?1 AND (s.closing = 1 OR s.finding_id IS NOT NULL)
                  UNION SELECT p.state FROM leases l JOIN prs p ON p.lease = l.id WHERE l.task = ?1", [&task],
             )?;
             let has = |state: &str| states.iter().any(|s| s == state);

@@ -170,13 +170,23 @@ export interface RecordFile<F = Record<string, unknown>> {
 
 export const EVIDENCE_METHODS = ["source", "derivation", "runner", "proof"] as const;
 export const EVIDENCE_RESULTS = ["supports", "contradicts", "inconclusive"] as const;
+export type EvidenceMethod = (typeof EVIDENCE_METHODS)[number];
+export type EvidenceResult = (typeof EVIDENCE_RESULTS)[number];
+
+/** Per-method receipt polarity counts. Only methods with at least one receipt appear in `ResearchEvidence.method_results`. */
+export interface EvidenceMethodResultCounts {
+  supports: number;
+  contradicts: number;
+  inconclusive: number;
+}
+export type EvidenceMethodResults = Partial<Record<EvidenceMethod, EvidenceMethodResultCounts>>;
 
 /** Contributor observations. These never establish a verdict, reproduction or proof verification. */
 export interface EvidenceReceipt {
   claim: string;
   pin_index: number; // Zero-based index in this record's pins.
-  method: (typeof EVIDENCE_METHODS)[number];
-  result: (typeof EVIDENCE_RESULTS)[number];
+  method: EvidenceMethod;
+  result: EvidenceResult;
   limitations: string;
   evidence_path?: string; // Repository-relative file in the associated finding's evidence directory.
 }
@@ -345,6 +355,7 @@ export interface GraveyardFrontMatter extends CommonFrontMatter {
   what_was_tried: string;
   where_it_broke: string;
   reusable_parts?: string;
+  evidence_receipts?: EvidenceReceipt[];
   lease?: string;
   task?: string;
   /** Finding ID when the owner's separate model track upgrades a null-result under full guardrail amnesty. */
@@ -575,6 +586,8 @@ export interface PointsPolicy {
   scale_refutation_penalty_by_mission?: boolean;
   /** Bonus centipoints to supporting reviewers who accurately narrowed/calibrated an overclaimed finding (points-8). Optional. */
   review_calibration_bonus?: number;
+  /** Align `review_history.matched` with penalty exemptions (`trivial_is_free`, `duplicate-of`) and refresh on outcome overturns (points-12, #117425). Optional. */
+  review_match_aligned_with_penalties?: boolean;
   /** Per matched review of a curated node or deliverable (owner decision 2026-12-12). Absent or 0 = not paid. */
   review_matched_object?: number;
   /** Higher per-review credit for reviewing high-effort deliverables (TVS/ADP/EXP/DIG/TOP). Optional. */
@@ -611,6 +624,16 @@ export interface PointsPolicy {
   null_result_target_decay?: NullResultDecayTier[];
   /** Per-author, per-anchor-target saturation decay on accepted informational & low findings (points-9). Optional. */
   low_finding_target_decay?: LowFindingDecayTier[];
+  /** Per-person, per-UTC-acceptance-day cap on accepted `informational` findings (points-12, #102289). Optional. */
+  informational_finding_daily_cap?: number;
+  /** Optional `YYYY-MM-DD` UTC acceptance-day cutoff before which `informational_finding_daily_cap` does not apply (points-12). */
+  informational_finding_daily_cap_since?: string;
+  /** Matched API-only `#misalignment` verification payout to winning-side verifiers (`points-12`, `dispatch-16`). Optional. */
+  misalignment_verify_matched?: number;
+  /** Withhold finder/follow-up/origin/breadth payouts on meta-graveyard prose/record findings (`points-12`, #102289). Optional. */
+  exclude_meta_graveyard_findings?: boolean;
+  /** Withhold `null-result-accepted`/`failed-refutation-accepted` payouts on `#misalignment` verification receipts (`points-12`, #68744). Optional. */
+  exclude_misalignment_receipt_graveyard?: boolean;
   /** ADR 0043 (points-6): lease released with reason `guardrail`. */
   guardrail_release?: number;
   deliverable_range: [number, number];

@@ -45,11 +45,23 @@ function deps(responses: (string | Error)[]): ResolveDeps & { calls: string[]; s
 const input = (over: Partial<ResolveInput> = {}): ResolveInput => ({ url: URL_OK, allowEmpty: false, contentHasTasks: true, lastGood, ...over });
 
 describe("API_SNAPSHOT_URL shape", () => {
-  it("accepts the production URL and fails the 2026-12-12 typo", () => {
+  it("accepts the production URL and /api/v1/snapshot/site and fails the 2026-12-12 typo", () => {
     expect(snapshotUrlProblem(URL_OK)).toBeUndefined();
     expect(snapshotUrlProblem("https://staging.shrincs.review/api/v1/snapshot")).toBeUndefined();
+    expect(snapshotUrlProblem("https://shrincs.review/api/v1/snapshot/site")).toBeUndefined();
+    expect(snapshotUrlProblem("https://staging.shrincs.review/api/v1/snapshot/site")).toBeUndefined();
     expect(snapshotUrlProblem("https://shrincs.review/api/v1/snapshotClick")).toMatch(/must end in \/api\/v1\/snapshot/);
-    for (const bad of ["http://shrincs.review/api/v1/snapshot", "https://shrincs.review/api/v1/snapshot/", "https://shrincs.review/api/v1/snapshot?x=1", "https://shrincs.review/api/v1/status", "shrincs.review/api/v1/snapshot"]) {
+    for (const bad of [
+      "http://shrincs.review/api/v1/snapshot",
+      "http://shrincs.review/api/v1/snapshot/site",
+      "https://shrincs.review/api/v1/snapshot/",
+      "https://shrincs.review/api/v1/snapshot/site/",
+      "https://shrincs.review/api/v1/snapshot?x=1",
+      "https://shrincs.review/api/v1/snapshot/site?x=1",
+      "https://shrincs.review/api/v1/snapshot/other",
+      "https://shrincs.review/api/v1/status",
+      "shrincs.review/api/v1/snapshot",
+    ]) {
       expect(snapshotUrlProblem(bad), bad).toBeDefined();
     }
   });
@@ -71,6 +83,19 @@ describe("snapshot shape check", () => {
     expect(snapshotProblems({ ...rest, schema: "x" }, ctx, now)).toEqual([expect.stringMatching(/schema/), "status is missing", "people is missing"]);
     expect(snapshotProblems({ ...fresh, generated_at: "yesterday" }, ctx, now)).toEqual(["generated_at is missing or not a time"]);
   });
+  it("accepts legacy absence, empty and valid review_recorded_at maps and rejects malformed ones", () => {
+    expect(snapshotProblems(fresh, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: {} }, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": "2026-12-15T14:00:00Z" } }, ctx, now)).toEqual([]);
+    for (const bad of [[], null, "REV-000912", 1]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: bad }, ctx, now)).toEqual(["review_recorded_at is not an object"]);
+    }
+    for (const bad of ["2026-12-15", "2026-12-15T14:00:00", "yesterday", 14, null]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": bad } }, ctx, now)).toEqual([
+        expect.stringContaining("REV-000912"),
+      ]);
+    }
+  });
   it("requires tasks and people once the project has any", () => {
     expect(snapshotProblems({ ...fresh, tasks: [] }, ctx, now)).toEqual(["tasks is empty but the project has tasks"]);
     expect(snapshotProblems({ ...fresh, tasks: [] }, { contentHasTasks: false, previous: { tasks: 3, people: 0 } }, now)).toHaveLength(1);
@@ -81,6 +106,40 @@ describe("snapshot shape check", () => {
     expect(snapshotProblems({ ...blank, ledger_entry_count: "many" }, { contentHasTasks: false }, now)).toEqual(["ledger_entry_count is not a count"]);
     expect(snapshotProblems({ ...blank, ledger: [{}] }, { contentHasTasks: false }, now)).toEqual(["people is empty but the project has people"]);
     expect(snapshotProblems(blank, { contentHasTasks: false, previous: { tasks: 0, people: 2 } }, now)).toEqual(["people is empty but the project has people"]);
+  });
+  it("validates mirrors.publications[].github_url strictly when mirrors is present", () => {
+    const validPub = { github_url: "https://github.com/shrincsnet/review-libshrincs/issues/12" };
+    const validPull = { github_url: "https://github.com/shrincsnet/review-bitcoin-dev/pull/7" };
+    expect(snapshotProblems({ ...fresh, mirrors: { publications: [validPub, validPull], feedback: [] } }, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, mirrors: "bad" }, ctx, now)).toEqual(["mirrors is not an object"]);
+    expect(snapshotProblems({ ...fresh, mirrors: { publications: "bad" } }, ctx, now)).toEqual(["mirrors.publications is not an array"]);
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "https://evil.example/shrincsnet/review-libshrincs/issues/12",
+      "https://github.com/SHRINCS/libshrincs/issues/12",
+      "https://github.com/shrincsnet/shrincs.review/issues/12",
+      "https://github.com/shrincsnet/review-libshrincs/issues/12#evil",
+      "",
+    ]) {
+      expect(snapshotProblems({ ...fresh, mirrors: { publications: [{ github_url: badUrl }], feedback: [] } }, ctx, now), badUrl).toEqual([
+        "invalid mirror publication github_url",
+      ]);
+    }
+  });
+  it("handles 160,000 ledger entries without stack overflow when validating ledger_max_seq", () => {
+    const count = 160_000;
+    const ledger = Array.from({ length: count }, (_, i) => ({
+      seq: i + 1,
+      person: 9000001,
+      centipoints: 100,
+      event: "finding-accepted",
+      subject: `FND-${String(i + 1).padStart(6, "0")}`,
+      policy_version: "0.1.0",
+      at: "2026-12-10T12:00:00Z",
+    }));
+    const large = { ...fresh, ledger, ledger_entry_count: count, ledger_max_seq: count };
+    expect(snapshotProblems(large, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...large, ledger_max_seq: count - 1 }, ctx, now)).toEqual(["ledger_max_seq does not match ledger"]);
   });
   it("finds task records in a content checkout", () => {
     const dir = mkdtempSync(join(tmpdir(), "content-"));
@@ -130,7 +189,7 @@ describe("resolveSnapshot", () => {
     const dir = mkdtempSync(join(tmpdir(), "snapshot-bootstrap-"));
     try {
       for (const path of [
-        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts",
+        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts", "checker/src/snapshot.ts",
         ...["handler", "attestation", "der", "untar"].map((name) => `infra/lambdas/site-deployer/${name}.ts`),
       ]) cpSync(join(import.meta.dirname, "../..", path), join(dir, path));
       const args = input({ lastGood: noLastGood });
@@ -216,12 +275,10 @@ describe("resolveSnapshot", () => {
     }
   });
   it("accepts an actual API snapshot before the first points have posted", async () => {
-    const { makeEnv } = await import("../../api/test/helpers.ts");
-    const { buildSnapshot } = await import("../../api/src/snapshot.ts");
-    const env = makeEnv();
-    const snapshot = buildSnapshot(env.ctx);
+    const { NOW, recordedSnapshot } = await import("../../infra/lambdas/test/recorded-task-api.ts");
+    const snapshot = recordedSnapshot();
     expect(snapshot.ledger).toEqual([]);
-    expect(snapshotProblems(snapshot, { contentHasTasks: true }, env.clock.now().getTime())).toEqual([]);
+    expect(snapshotProblems(snapshot, { contentHasTasks: true }, NOW.getTime())).toEqual([]);
   });
   it("fetch fails with a last good snapshot: stale build with a warning and the older time", async () => {
     const d = deps([new Error("HTTP 404")]);
@@ -273,7 +330,7 @@ describe("resolveSnapshot", () => {
 });
 
 describe("readLastGood (site-current assets)", () => {
-  function release(files: { name: string; body: string }[], digestOverride?: string): string {
+  function release(files: { name: string; body: string | Uint8Array }[], digestOverride?: string): string {
     const dir = mkdtempSync(join(tmpdir(), "last-good-"));
     const tgz = gzipSync(makeTar([{ name: "./", type: "5" }, ...files.map((f) => ({ name: `./${f.name}`, body: f.body }))]));
     writeFileSync(join(dir, "site.tgz"), tgz);
@@ -281,14 +338,100 @@ describe("readLastGood (site-current assets)", () => {
     writeFileSync(join(dir, "site-current.json"), JSON.stringify({ sha: SHA, run_id: 7, digest: `sha256:${digest}` }));
     return dir;
   }
-  it("reads the embedded snapshot of a digest-matching release", () => {
-    const r = readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: JSON.stringify(older) }]));
+  it("reads the gzipped embedded snapshot of a digest-matching release", async () => {
+    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: EMBEDDED_SNAPSHOT, body: gzipSync(JSON.stringify(older)) }]));
     expect(r).toMatchObject({ ok: true, sha: SHA, value: { generated_at: older.generated_at } });
   });
-  it("refuses a mismatched digest, a site built before this change, and nothing downloaded", () => {
-    expect(readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "{}" }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
-    expect(readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json/) });
-    expect(readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not json" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
-    expect(readLastGood(mkdtempSync(join(tmpdir(), "none-")))).toMatchObject({ ok: false, reason: expect.stringMatching(/no site-current/) });
+  it("falls back to legacy plain-JSON _build/api-snapshot.json for zero-downtime transition", async () => {
+    const r = await readLastGood(release([{ name: "index.html", body: "<p>" }, { name: "_build/api-snapshot.json", body: JSON.stringify(older) }]));
+    expect(r).toMatchObject({ ok: true, sha: SHA, value: { generated_at: older.generated_at } });
   });
+  it("refuses a mismatched digest, a site built before this change, corrupt gzip/JSON, and nothing downloaded", async () => {
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: gzipSync("{}") }], "0".repeat(64)))).toMatchObject({ ok: false, reason: expect.stringMatching(/digest/) });
+    expect(await readLastGood(release([{ name: "index.html", body: "<p>" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/has no _build\/api-snapshot\.json\.gz/) });
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: "not gzip" }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
+    expect(await readLastGood(release([{ name: EMBEDDED_SNAPSHOT, body: gzipSync("not json") }]))).toMatchObject({ ok: false, reason: expect.stringMatching(/cannot read/) });
+    expect(await readLastGood(mkdtempSync(join(tmpdir(), "none-")))).toMatchObject({ ok: false, reason: expect.stringMatching(/no site-current/) });
+  });
+  it("streams past the legacy 3 GiB gunzipSync cap before install", async () => {
+    const { createWriteStream } = await import("node:fs");
+    const { createGzip } = await import("node:zlib");
+    const dir = mkdtempSync(join(tmpdir(), "last-good-large-"));
+    try {
+      for (const path of [
+        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts", "checker/src/snapshot.ts",
+        ...["handler", "attestation", "der", "untar"].map((name) => `infra/lambdas/site-deployer/${name}.ts`),
+      ]) cpSync(join(import.meta.dirname, "../..", path), join(dir, path));
+
+      // Build a tar.gz whose uncompressed size exceeds SYNC_GUNZIP_MAX_OUTPUT (3,222,274,048 B)
+      // with the snapshot placed *after* >3.25 GiB of zero-filled padding entries, proving
+      // readLastGood streams through the entire >3 GiB prefix rather than buffering in gunzipSync.
+      const tgzPath = join(dir, "site.tgz");
+      const hash = createHash("sha256");
+      const gz = createGzip({ level: 1 });
+      const out = createWriteStream(tgzPath);
+      const done = new Promise<void>((res, rej) => {
+        out.on("finish", res);
+        out.on("error", rej);
+        gz.on("error", rej);
+      });
+      gz.on("data", (chunk: Buffer) => {
+        hash.update(chunk);
+        if (!out.write(chunk)) gz.pause();
+      });
+      out.on("drain", () => gz.resume());
+      gz.on("end", () => out.end());
+
+      const writeChunk = (buf: Uint8Array) => new Promise<void>((res) => {
+        if (gz.write(buf)) res();
+        else gz.once("drain", res);
+      });
+      const tarHeader = (name: string, size: number) => {
+        const h = new Uint8Array(512);
+        const put = (off: number, len: number, s: string) => h.set(new TextEncoder().encode(s).subarray(0, len), off);
+        put(0, 100, name);
+        put(100, 8, "0000644\0");
+        put(108, 8, "0000000\0");
+        put(116, 8, "0000000\0");
+        put(124, 12, `${size.toString(8).padStart(11, "0")}\0`);
+        put(136, 12, "00000000000\0");
+        h[156] = "0".charCodeAt(0);
+        put(257, 6, "ustar\0");
+        put(263, 2, "00");
+        for (let i = 148; i < 156; i++) h[i] = 0x20;
+        let sum = 0;
+        for (const b of h) sum += b;
+        put(148, 8, `${sum.toString(8).padStart(6, "0")}\0 `);
+        return h;
+      };
+
+      // 7 files × 480 MiB = 3,360 MiB (~3.52 GB) > 3,222,274,048 B
+      const zero1M = new Uint8Array(1024 * 1024);
+      const padBytes = 480 * 1024 * 1024;
+      for (let i = 0; i < 7; i++) {
+        await writeChunk(tarHeader(`./pad-${i}.bin`, padBytes));
+        for (let m = 0; m < 480; m++) await writeChunk(zero1M);
+      }
+      const snapBytes = gzipSync(JSON.stringify(older));
+      await writeChunk(tarHeader(`./${EMBEDDED_SNAPSHOT}`, snapBytes.length));
+      await writeChunk(snapBytes);
+      const pad = (512 - (snapBytes.length % 512)) % 512;
+      if (pad) await writeChunk(new Uint8Array(pad));
+      await writeChunk(new Uint8Array(1024));
+      gz.end();
+      await done;
+
+      writeFileSync(join(dir, "site-current.json"), JSON.stringify({ sha: SHA, run_id: 7, digest: `sha256:${hash.digest("hex")}` }));
+
+      const run = spawnSync("bun", ["--no-install", "-e", `
+        import { readLastGood } from "./scripts/ops/site-snapshot-source.ts";
+        const r = await readLastGood(${JSON.stringify(dir)});
+        console.log(JSON.stringify({ ok: r.ok, sha: r.ok ? r.sha : undefined, generated_at: r.ok ? r.value.generated_at : undefined, reason: r.ok ? undefined : r.reason }));
+      `], { cwd: dir, encoding: "utf8", timeout: 60_000 });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual({ ok: true, sha: SHA, generated_at: older.generated_at });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

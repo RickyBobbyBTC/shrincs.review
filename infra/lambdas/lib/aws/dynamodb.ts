@@ -1,6 +1,6 @@
 // DynamoDB adapter for Table. Structured conditions (ports.ts `Condition`) are compiled to expressions with
 // placeholder names/values only, so attribute names never need escaping by callers.
-import { DynamoDBClient, GetItemCommand, PutItemCommand, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
+import { DynamoDBClient, GetItemCommand, PutItemCommand, QueryCommand, type QueryCommandOutput, ScanCommand, type ScanCommandOutput, UpdateItemCommand } from "@aws-sdk/client-dynamodb";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { Condition, Item, ScannableTable } from "../ports.ts";
@@ -159,6 +159,28 @@ export function conditionExpression(cond: Condition | undefined, e: Expr): strin
   return parts.length ? parts.join(" AND ") : undefined;
 }
 
+export interface QueryOptions {
+  /** Optional GSI/LSI name; omit to query the base table primary key. */
+  indexName?: string;
+  /** Exact-equality key condition attributes (partition key, and optional sort key). */
+  keyEquals: Record<string, unknown>;
+  /** Optional upper bound on returned items; omit for unbounded full pagination. */
+  limit?: number;
+  consistentRead?: boolean;
+  scanIndexForward?: boolean;
+}
+
+/** Table port supporting both Scan and indexed Query pagination. */
+export interface QueryableTable extends ScannableTable {
+  query(table: string, opts: QueryOptions): Promise<Item[]>;
+}
+
+/** Result of a Scan that reports whether the item limit stopped it before the table was exhausted. */
+export interface DynamoScanResult {
+  items: Item[];
+  truncated: boolean;
+}
+
 /** Effect-first DynamoDB table operations with typed DynamoDbOperationError failures. */
 export interface DynamoTableEffect {
   getEffect(table: string, key: Item): Effect.Effect<Item | undefined, DynamoDbOperationError>;
@@ -170,6 +192,8 @@ export interface DynamoTableEffect {
     cond?: Condition,
   ): Effect.Effect<Item | undefined, DynamoDbOperationError>;
   scanEffect(table: string, opts?: { limit?: number }): Effect.Effect<Item[], DynamoDbOperationError>;
+  queryEffect(table: string, opts: QueryOptions): Effect.Effect<Item[], DynamoDbOperationError>;
+  scanWithStatusEffect(table: string, opts?: { limit?: number }): Effect.Effect<DynamoScanResult, DynamoDbOperationError>;
 }
 
 /** Builds Effect-first DynamoDB table operations backed by the given SDK client. */
@@ -267,10 +291,11 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
     Effect.catchIf((error: DynamoDbOperationError) => error.kind === "conditional_check_failed", () => Effect.succeed(undefined)),
   );
 
-  const scanEffect = Effect.fn("DynamoTable.scan")(function* (table: string, opts: { limit?: number } = {}) {
+  const scanWithStatusEffect = Effect.fn("DynamoTable.scanWithStatus")(function* (table: string, opts: { limit?: number } = {}) {
     const limit = opts.limit ?? 10_000;
     type Page = Pick<ScanCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
     const out: Item[] = [];
+    let truncated = false;
     let start: Page["LastEvaluatedKey"];
     do {
       const r = yield* sendDynamoDbCommand(
@@ -285,10 +310,62 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
             catch: (cause) => toDynamoDbOperationError("DynamoTable.scan", table, cause, "unmarshal_failed"),
           });
           out.push(item);
+        } else {
+          truncated = true;
         }
       }
       start = r.LastEvaluatedKey;
     } while (start && out.length < limit);
+    if (start && out.length >= limit) truncated = true;
+    return { items: out, truncated };
+  });
+
+  const scanEffect = Effect.fn("DynamoTable.scan")(function* (table: string, opts: { limit?: number } = {}) {
+    return (yield* scanWithStatusEffect(table, opts)).items;
+  });
+
+  const queryEffect = Effect.fn("DynamoTable.query")(function* (table: string, opts: QueryOptions) {
+    const limit = opts.limit;
+    const prepared = yield* Effect.try({
+      try: () => {
+        const e = new Expr();
+        const parts = Object.entries(opts.keyEquals).map(([a, v]) => `${e.name(a)} = ${e.value(v)}`);
+        if (!parts.length) throw new Error("dynamodb: empty query key");
+        return {
+          KeyConditionExpression: parts.join(" AND "),
+          ExpressionAttributeNames: e.names,
+          ExpressionAttributeValues: e.values,
+        };
+      },
+      catch: (cause) => toDynamoDbOperationError("DynamoTable.query", table, cause, "marshal_failed"),
+    });
+    type Page = Pick<QueryCommandOutput, "LastEvaluatedKey"> & { Items?: Parameters<typeof unmarshalItem>[0][] };
+    const out: Item[] = [];
+    let start: Page["LastEvaluatedKey"];
+    do {
+      const r = yield* sendDynamoDbCommand(
+        "DynamoTable.query",
+        table,
+        (): Promise<Page> => client.send(new QueryCommand({
+          TableName: table,
+          ...(opts.indexName !== undefined ? { IndexName: opts.indexName } : {}),
+          ...prepared,
+          ...(opts.consistentRead !== undefined ? { ConsistentRead: opts.consistentRead } : {}),
+          ...(opts.scanIndexForward !== undefined ? { ScanIndexForward: opts.scanIndexForward } : {}),
+          ExclusiveStartKey: start,
+        })),
+      );
+      for (const it of r.Items ?? []) {
+        if (limit === undefined || out.length < limit) {
+          const item = yield* Effect.try({
+            try: () => unmarshalItem(it),
+            catch: (cause) => toDynamoDbOperationError("DynamoTable.query", table, cause, "unmarshal_failed"),
+          });
+          out.push(item);
+        }
+      }
+      start = r.LastEvaluatedKey;
+    } while (start && (limit === undefined || out.length < limit));
     return out;
   });
 
@@ -297,17 +374,21 @@ export function makeDynamoTableEffect(client: SdkClient = new DynamoDBClient({})
     putEffect,
     updateEffect,
     scanEffect,
+    queryEffect,
+    scanWithStatusEffect,
   };
 }
 
 /** DynamoDB adapter implementing the Table ports with Effect-first internals and Promise compatibility. */
-export class DynamoTable implements ScannableTable, DynamoTableEffect {
+export class DynamoTable implements QueryableTable, DynamoTableEffect {
   private readonly ops: DynamoTableEffect;
 
   readonly getEffect: DynamoTableEffect["getEffect"];
   readonly putEffect: DynamoTableEffect["putEffect"];
   readonly updateEffect: DynamoTableEffect["updateEffect"];
   readonly scanEffect: DynamoTableEffect["scanEffect"];
+  readonly queryEffect: DynamoTableEffect["queryEffect"];
+  readonly scanWithStatusEffect: DynamoTableEffect["scanWithStatusEffect"];
 
   constructor(client: SdkClient = new DynamoDBClient({})) {
     this.ops = makeDynamoTableEffect(client);
@@ -315,6 +396,8 @@ export class DynamoTable implements ScannableTable, DynamoTableEffect {
     this.putEffect = this.ops.putEffect;
     this.updateEffect = this.ops.updateEffect;
     this.scanEffect = this.ops.scanEffect;
+    this.queryEffect = this.ops.queryEffect;
+    this.scanWithStatusEffect = this.ops.scanWithStatusEffect;
   }
 
   get(table: string, key: Item): Promise<Item | undefined> {
@@ -329,9 +412,19 @@ export class DynamoTable implements ScannableTable, DynamoTableEffect {
     return runDynamoDbPromise(this.updateEffect(table, key, change, cond));
   }
 
-  /** Full Scan, following LastEvaluatedKey (additive, ADR 5037). */
+  /** Full Scan, following LastEvaluatedKey up to `opts.limit` (default 10 000). */
   scan(table: string, opts: { limit?: number } = {}): Promise<Item[]> {
     return runDynamoDbPromise(this.scanEffect(table, opts));
+  }
+
+  /** Indexed Query, following LastEvaluatedKey completely unless `limit` is specified. */
+  query(table: string, opts: QueryOptions): Promise<Item[]> {
+    return runDynamoDbPromise(this.queryEffect(table, opts));
+  }
+
+  /** Full Scan with explicit truncation status; pass `limit: Number.POSITIVE_INFINITY` for an unbounded read. */
+  scanWithStatus(table: string, opts: { limit?: number } = {}): Promise<DynamoScanResult> {
+    return runDynamoDbPromise(this.scanWithStatusEffect(table, opts));
   }
 }
 

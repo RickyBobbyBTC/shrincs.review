@@ -3,33 +3,35 @@
 // label, no `m/` branch, no draft. The train adds: the PR's own `record-pr` job passed, the PR is not already in
 // GitHub's queue, and (checked again on the mirror) every file is a record addition. One GraphQL query reads 50 PRs.
 import * as Schema from "effect/Schema";
-import { failedChecks, HOLD_LABELS, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
+import { failedChecks, HOLD_LABELS, pendingChecks, RECORD_ONLY_PATH_RE } from "../../lambdas/merge-queue/handler.ts";
 import type { CheckRun } from "../../lambdas/merge-queue/ports.ts";
+import { EVIDENCE_PATH } from "./scope.ts";
 
 export const GATE_CHECK = "shrincs-gate";
 export const GATE_APP = "shrincs-review-bot";
 export const RECORD_PR_CHECK = "record-pr";
+export const FULL_CI_CHECK = "check";
 export const ACTIONS_APP = "github-actions";
 
 const PR_FIELDS = `number id isDraft headRefName headRefOid baseRefName isCrossRepository mergeable changedFiles isInMergeQueue title updatedAt
-  labels(first: 50) { pageInfo { hasNextPage } nodes { name } }
+  labels(first: 20) { pageInfo { hasNextPage } nodes { name } }
   files(first: 20) { nodes { path changeType } }
   commits(last: 1) { nodes { commit { oid
-    checkSuites(first: 30) { pageInfo { hasNextPage } nodes { app { slug } checkRuns(last: 50) { pageInfo { hasNextPage } nodes { databaseId name status conclusion externalId completedAt } } } }
+    checkSuites(first: 10) { pageInfo { hasNextPage } nodes { app { slug } checkRuns(last: 20) { pageInfo { hasNextPage } nodes { databaseId name status conclusion externalId completedAt } } } }
   } } }`;
 
 /** Open PRs to `base`, most recently updated first: a scan stops at its previous checkpoint. */
 export const OPEN_PRS_QUERY = `query($owner: String!, $name: String!, $base: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
+    pullRequests(states: OPEN, baseRefName: $base, first: 25, after: $after, orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes { ${PR_FIELDS} }
     }
   }
 }`;
 
-/** The same fields for named PRs (webhook wake-ups), up to 50 per query. */
+/** The same fields for named PRs (webhook wake-ups), up to 25 per query. */
 export function pullsByNumberQuery(numbers: readonly number[]): string {
   const fields = numbers.map((n) => `p${n}: pullRequest(number: ${Math.trunc(n)}) { state ${PR_FIELDS} }`).join("\n");
   return `query($owner: String!, $name: String!) { rateLimit { cost remaining resetAt } repository(owner: $owner, name: $name) { ${fields} } }`;
@@ -69,10 +71,10 @@ export const GqlPull = Schema.Struct({
         oid: Schema.String,
         checkSuites: Schema.Struct({
           pageInfo: PageInfo,
-          // GitHub answers null for a suite, or its runs, that it could not read in time.
+          // GitHub answers null for a suite, or a run, that it could not read in time.
           nodes: Schema.Array(Schema.NullOr(Schema.Struct({
             app: Schema.NullOr(Schema.Struct({ slug: Schema.String })),
-            checkRuns: Schema.NullOr(Schema.Struct({ pageInfo: PageInfo, nodes: Schema.Array(GqlRun) })),
+            checkRuns: Schema.NullOr(Schema.Struct({ pageInfo: PageInfo, nodes: Schema.Array(Schema.NullOr(GqlRun)) })),
           }))),
         }),
       }),
@@ -83,24 +85,28 @@ export interface GqlPull extends Schema.Schema.Type<typeof GqlPull> {}
 
 export type Skip =
   | "closed" | "draft" | "base" | "held" | "platform-branch" | "in-github-queue" | "gate-missing" | "gate-pending"
-  | "gate-failed" | "check-failed" | "record-pr-missing" | "not-record-only" | "conflicting";
+  | "gate-failed" | "check-failed" | "check-pending" | "record-pr-missing" | "check-missing" | "not-record-only" | "conflicting";
 
 /**
  * `gateUnverified`: the gate run's App was not visible (an installation without the checks permission reads it as null
  * over GraphQL). The train confirms its source over REST before the PR goes into a batch (Train.confirmGates).
  */
 export type Verdict =
-  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean }
+  | { readonly ok: true; readonly number: number; readonly headOid: string; readonly title: string; readonly gateAt: string; readonly gateUnverified?: boolean; readonly recordPrOk?: boolean; readonly fullCheckOk?: boolean }
   | { readonly ok: false; readonly number: number; readonly skip: Skip; readonly detail?: string };
 
 /** GraphQL check runs in the merge-queue Lambda's REST shape, so its predicates apply unchanged. */
 export function checkRuns(p: GqlPull): CheckRun[] {
   const commit = p.commits.nodes[0]?.commit;
   if (!commit) return [];
-  return commit.checkSuites.nodes.flatMap((s) => (s?.checkRuns?.nodes ?? []).map((r) => ({
-    id: r.databaseId, name: r.name, head_sha: commit.oid, status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null,
-    completed_at: r.completedAt, external_id: r.externalId, app: s?.app ? { slug: s.app.slug } : null,
-  })));
+  return commit.checkSuites.nodes.flatMap((s) => (s?.checkRuns?.nodes ?? []).flatMap((r) => {
+    // GitHub can return null nodes (or a run without its REST id) when it could not read them in time; skip them.
+    if (!r || typeof r.databaseId !== "number" || typeof r.name !== "string" || typeof r.status !== "string") return [];
+    return [{
+      id: r.databaseId, name: r.name, head_sha: commit.oid, status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null,
+      completed_at: r.completedAt ?? null, external_id: r.externalId ?? null, app: s?.app ? { slug: s.app.slug } : null,
+    }];
+  }));
 }
 
 const newest = (runs: CheckRun[], name: string, app: string) => runs.filter((r) => r.name === name && r.app?.slug === app).sort((a, b) => b.id - a.id)[0];
@@ -122,7 +128,11 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   if (p.mergeable === "CONFLICTING") return no("conflicting");
   // A first look only: the mirror classifies the real diff (modes, renames, more than 20 files).
   const files = p.files?.nodes ?? [];
-  if (files.length === p.changedFiles && !files.every((f) => f.changeType === "ADDED" && RECORD_ONLY_PATH_RE.test(f.path))) return no("not-record-only");
+  const isAllowedPath = (path: string) =>
+    RECORD_ONLY_PATH_RE.test(path) && (!path.includes("/evidence/") || EVIDENCE_PATH.test(path));
+  if (files.length === p.changedFiles && !files.every((f) => f.changeType === "ADDED" && isAllowedPath(f.path))) {
+    return no("not-record-only");
+  }
   const commit = p.commits.nodes[0]?.commit;
   const head = p.headRefOid;
   if (commit?.oid !== head) return no("gate-missing", "head commit not listed");
@@ -138,18 +148,39 @@ export function evaluate(p: GqlPull, base = "main", opts?: EvaluateOptions): Ver
   if (gate.conclusion !== "success") return no("gate-failed");
   const failed = failedChecks(runs, head, GATE_CHECK);
   if (failed.length) return no("check-failed", failed.slice(0, 5).join(","));
-  const hasActionsRun = runs.some((r) => r.app?.slug === ACTIONS_APP);
+  const pending = pendingChecks(runs, head, GATE_CHECK);
+  if (pending.length) return no("check-pending", pending.slice(0, 5).join(","));
+  const touchesEvidence = files.some((f) => EVIDENCE_PATH.test(f.path));
+  const fullCheck = newest(runs, FULL_CI_CHECK, ACTIONS_APP);
+  const fullCheckOk = Boolean(fullCheck && fullCheck.status === "completed" && fullCheck.conclusion === "success");
   const rec = newest(runs, RECORD_PR_CHECK, ACTIONS_APP);
-  if (!rec || rec.status !== "completed" || rec.conclusion !== "success") {
-    const gateDoneMs = gate.completed_at ? Date.parse(gate.completed_at) : NaN;
-    const graceOk =
-      !hasActionsRun &&
-      opts?.allowMissingActionsAfterMs !== undefined &&
-      Number.isFinite(gateDoneMs) &&
-      (opts.nowMs ?? Date.now()) - gateDoneMs >= opts.allowMissingActionsAfterMs;
-    if (!graceOk) return no("record-pr-missing");
+  const recordPrOk = Boolean(rec && rec.status === "completed" && rec.conclusion === "success");
+  if (touchesEvidence) {
+    // Evidence PRs fast-track through `record-pr` (or `check` on legacy runs): require completed green Actions
+    // validation from `github-actions`, with no grace-period bypass (SEC-18).
+    if (!recordPrOk && !fullCheckOk) return no("check-missing");
+  } else {
+    const hasActionsRun = runs.some((r) => r.app?.slug === ACTIONS_APP);
+    if (!recordPrOk) {
+      const gateDoneMs = gate.completed_at ? Date.parse(gate.completed_at) : NaN;
+      const graceOk =
+        !hasActionsRun &&
+        opts?.allowMissingActionsAfterMs !== undefined &&
+        Number.isFinite(gateDoneMs) &&
+        (opts.nowMs ?? Date.now()) - gateDoneMs >= opts.allowMissingActionsAfterMs;
+      if (!graceOk) return no("record-pr-missing");
+    }
   }
-  return { ok: true, number: p.number, headOid: head, title: p.title, gateAt: gate.completed_at ?? "", ...(gate.app === null ? { gateUnverified: true } : {}) };
+  return {
+    ok: true,
+    number: p.number,
+    headOid: head,
+    title: p.title,
+    gateAt: gate.completed_at ?? "",
+    ...(gate.app === null ? { gateUnverified: true } : {}),
+    ...(recordPrOk ? { recordPrOk: true } : {}),
+    ...(fullCheckOk ? { fullCheckOk: true } : {}),
+  };
 }
 
 export * as TrainCandidates from "./candidates.ts";

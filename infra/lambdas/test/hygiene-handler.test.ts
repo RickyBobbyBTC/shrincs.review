@@ -7,7 +7,7 @@ import { loadGovernance } from "../../../checker/src/loader.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { BudgetExhaustedError, GitHubError } from "../lib/github.ts";
-import { CHECK_NAME, RECHECK_DEADLINE_MS, RECHECK_MAX, authorChecks, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
+import { CHECK_NAME, POST_EVENT_RETRY_WAITS_MS, RECHECK_DEADLINE_MS, RECHECK_MAX, RECHECK_SPREAD_WINDOW, authorChecks, checkOutput, formLeaseId, handleHygiene, handleHygieneEffect, parsePrForm, prChecksDetailsUrl, selectWaitingForRecheck, type GithubPort, type HygieneDeps, type PrDetails, type TaskApiPort } from "../hygiene/handler.ts";
 import { normalize, routesFor, sideRoutesFor } from "../webhook-ingest/core.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
@@ -287,6 +287,58 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     expect(calls.closed).toEqual([]);
   });
 
+  it("the close recheck clears a prior limit failure once the waiting PR passes (#52123)", async () => {
+    let open = limit + 1;
+    const { deps, calls } = fake({
+      api: { person: async () => ({ tier: "T1", open_prs: open }) },
+      gh: { listOpenPrsByAuthor: async () => [5] },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.events).toEqual([expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing", head_sha: "b".repeat(40) })]);
+    open = limit;
+    const r = await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 3, state: "closed" } }, deps);
+    expect(r.evaluated).toEqual([5]);
+    expect(calls.checks.map((c) => (c as { conclusion: string }).conclusion)).toEqual(["failure", "success"]);
+    expect(calls.events).toEqual([
+      expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" }),
+      { type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
+  });
+
+  it("a wait-only recheck clears a prior actionable limit failure (#52123, limit -> approval-only)", async () => {
+    const body = "Proposal body\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
+    let open = limit + 1;
+    const { deps, calls } = fake({
+      pr: { head_ref: "p/new-task", title: "proposal: add a task", body },
+      gh: {
+        listCommits: async () => [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+        listFiles: async () => [{ path: "tasks/TASK-000200.md", status: "added", bytes: 400 }],
+        readFile: async (_sha, path) => (path === "tasks/TASK-000200.md" ? "---\nid: TASK-000200\ntype: task\n---\nbody\n" : undefined),
+        listApprovals: async () => [],
+        listOpenPrsByAuthor: async () => [5],
+      },
+      api: {
+        person: async () => ({ tier: "T1", open_prs: open }),
+        heldIds: async (holder) => ({ holder, reserved_ids: ["TASK-000200"] }),
+      },
+    });
+    await handleHygiene(ev(), deps);
+    expect(summaryOf(calls, 0)).toContain("limit-open-prs");
+    expect(summaryOf(calls, 0)).toContain("approval-required");
+    expect(calls.events).toEqual([expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" })]);
+    open = limit;
+    await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 3, state: "closed" } }, deps);
+    // The gate still waits on approvals (conclusion failure), but authorChecks treats that as passing, so the old
+    // limit failure must be cleared instead of leaving the author blocked as a failing PR.
+    expect(calls.checks.map((c) => (c as { conclusion: string }).conclusion)).toEqual(["failure", "failure"]);
+    expect(summaryOf(calls, 1)).toContain("approval-required");
+    expect(summaryOf(calls, 1)).not.toContain("limit-open-prs");
+    expect(calls.events).toEqual([
+      expect.objectContaining({ type: "pr.opened", pr: 5, checks: "failing" }),
+      { type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
+  });
+
   it("a merged or closed PR re-runs the gate for the same author's waiting PRs, oldest first, without closing or intake", async () => {
     const asked: [string, string][] = [];
     const evaluated: number[] = [];
@@ -306,7 +358,10 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     ]);
     expect(calls.labels).toEqual([expect.objectContaining({ remove: expect.arrayContaining([LABEL]) }), expect.objectContaining({ remove: expect.arrayContaining([LABEL]) })]);
     expect(calls.closed).toEqual([]);
-    expect(calls.events).toEqual([]);
+    expect(calls.events).toEqual([
+      { type: "pr.checks", pr: 7, conclusion: "success", head_sha: "b".repeat(40) },
+      { type: "pr.checks", pr: 9, conclusion: "success", head_sha: "b".repeat(40) },
+    ]);
   });
 
   it("a re-run never closes a waiting PR, even for a reason that closes on the PR's own events", async () => {
@@ -344,6 +399,62 @@ describe("open-PR limit: the PR stays open and is evaluated again (owner decisio
     const getPrD = d.deps.github.getPr;
     d.deps.github.getPr = async (n) => { if (n === 8) throw new BudgetExhaustedError(120); return { ...(await getPrD(n)), number: n }; };
     expect((await handleHygiene(ev("pull_request.closed"), d.deps)).evaluated).toEqual([7]); // out of calls: stop quietly
+
+    const e = fake({ gh: { listOpenPrsByAuthor: async () => [7, 8, 9] } });
+    const getPrE = e.deps.github.getPr;
+    e.deps.github.getPr = async (n) => ({ ...(await getPrE(n)), number: n });
+    e.deps.validateTree = async (pr) => {
+      if (pr.number === 8) {
+        const pending = new Error("hygiene: merge result of PR 8 not yet available");
+        pending.name = "MergeResultPendingError";
+        throw pending;
+      }
+      return [];
+    };
+    expect((await handleHygiene(ev("pull_request.closed"), e.deps)).evaluated).toEqual([7, 9]);
+  });
+
+  it("spreads concurrent closed-PR rechecks deterministically across the oldest RECHECK_SPREAD_WINDOW waiting PRs", async () => {
+    const waiting = Array.from({ length: RECHECK_SPREAD_WINDOW + 40 }, (_, i) => 1000 + i);
+    // Small lists stay in strict oldest-first order.
+    expect(selectWaitingForRecheck([7, 8, 9], 42)).toEqual([7, 8, 9]);
+    // Large backlogs rotate deterministically within the oldest RECHECK_SPREAD_WINDOW entries only.
+    const a = selectWaitingForRecheck(waiting, 100);
+    const b = selectWaitingForRecheck(waiting, 101);
+    const c = selectWaitingForRecheck(waiting, 105);
+    expect(a).toEqual([1000, 1001, 1002, 1003, 1004]);
+    expect(b).toEqual([1001, 1002, 1003, 1004, 1005]);
+    expect(c).toEqual([1005, 1006, 1007, 1008, 1009]);
+    // Never reaches past the oldest RECHECK_SPREAD_WINDOW entries.
+    const wrapped = selectWaitingForRecheck(waiting, RECHECK_SPREAD_WINDOW - 2);
+    expect(wrapped).toEqual([
+      1000 + RECHECK_SPREAD_WINDOW - 2,
+      1000 + RECHECK_SPREAD_WINDOW - 1,
+      1000,
+      1001,
+      1002,
+    ]);
+    // End-to-end via handleHygiene: two closed PRs wake distinct waiting PRs on their first iteration.
+    let t1 = 0;
+    const h1 = fake({ gh: { listOpenPrsByAuthor: async () => waiting } });
+    const getPr1 = h1.deps.github.getPr;
+    h1.deps.github.getPr = async (n) => ({ ...(await getPr1(n)), number: n });
+    h1.deps.nowMs = () => t1;
+    const p1 = h1.deps.github.postCheckRun;
+    h1.deps.github.postCheckRun = async (run) => { t1 += RECHECK_DEADLINE_MS + 1; await p1(run); };
+    const r1 = await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 100, state: "closed" } }, h1.deps);
+
+    let t2 = 0;
+    const h2 = fake({ gh: { listOpenPrsByAuthor: async () => waiting } });
+    const getPr2 = h2.deps.github.getPr;
+    h2.deps.github.getPr = async (n) => ({ ...(await getPr2(n)), number: n });
+    h2.deps.nowMs = () => t2;
+    const p2 = h2.deps.github.postCheckRun;
+    h2.deps.github.postCheckRun = async (run) => { t2 += RECHECK_DEADLINE_MS + 1; await p2(run); };
+    const r2 = await handleHygiene({ ...ev("pull_request.closed"), pr: { ...ev().pr!, number: 107, state: "closed" } }, h2.deps);
+
+    expect(r1.evaluated).toEqual([1000]);
+    expect(r2.evaluated).toEqual([1007]);
   });
 
   it("without the listing port a closed PR is ignored, as before", async () => {
@@ -386,7 +497,8 @@ describe("hygiene re-evaluates on review events", () => {
     expect(calls.labels[0]).toMatchObject({ add: ["hygiene:lease-unverified"] });
     expect(calls.checks).toEqual([]);
     expect(calls.closed).toEqual([]);
-    expect(calls.events).toEqual([]);
+    // A wait-only decision is passing for the author's attention list, so it clears any earlier failing obligation.
+    expect(calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
   });
 
   it("before the approval the gate reports platform-approval-required; a maintainer approval clears it", async () => {
@@ -525,7 +637,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
   const PATH = `findings/FND-000010/reviews/${REV}.md`;
   const TICK = "- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
   const form = (lease: string) => "## Record\n\n```\ntask: TASK-000132\nlease: " + lease + "\nfinding: none\nreview: " + REV + "\nsubject: FND-000010\n```\n\n" + TICK;
-  const OK = { valid: true, reason: "ok", in_grace: false, kind: "finding-review", reserved_ids: [REV] };
+  const OK = { valid: true, reason: "ok", in_grace: false, kind: "finding-review", reserved_ids: [REV], subject: "FND-000010", subject_round: 1 };
   function reviewPr(lease: string, verifyLease: TaskApiPort["verifyLease"] = async () => OK) {
     const asked: { lease: string; holder: number; finding?: string }[] = [];
     const f = fake({
@@ -533,7 +645,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${REV} review of FND-000010: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: PATH, status: "added", bytes: 300 }],
-        readFile: async () => "A plain review.",
+        readFile: async () => `---\nid: "${REV}"\nsubject: FND-000010\nreview_round: 1\n---\nA plain review.\n`,
       },
       api: { verifyLease: async (q) => (asked.push(q), verifyLease(q)) },
     });
@@ -581,7 +693,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${REV} review of FND-000010: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: PATH, status: "added", bytes: 300 }],
-        readFile: async (_sha, path) => (path === PATH ? `---\nid: "${REV}"\nlease: "LSE-000266"\n---\nA plain review.\n` : undefined),
+        readFile: async (_sha, path) => (path === PATH ? `---\nid: "${REV}"\nsubject: FND-000010\nreview_round: 1\nlease: "LSE-000266"\n---\nA plain review.\n` : undefined),
       },
       api: { verifyLease: async (q) => (asked.push(q), OK) },
     });
@@ -591,7 +703,7 @@ describe("hygiene verifies the form lease of a review branch", () => {
     expect(calls.closed).toEqual([]);
   });
   it("a fulfilled lease still verifies, so a corrected PR for the same REV ID passes after an earlier one closed", async () => {
-    // GET /internal/leases/verify reports a fulfilled lease valid, outside any grace window (api/src/ops.ts).
+    // GET /internal/leases/verify reports a fulfilled lease valid, outside any grace window (rust-api/src/ops.rs).
     const { deps, calls } = reviewPr("LSE-000266", async () => ({ ...OK, state: "fulfilled", in_grace: false }) as never);
     await handleHygiene(ev(), deps);
     expect(calls.checks[0]).toMatchObject({ conclusion: "success" });
@@ -619,6 +731,13 @@ describe("hygiene verifies the form lease of a review branch", () => {
     expect(calls.closed).toEqual([]);
     expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:lease-unverified"]) });
   });
+  it("closes with no-lease when a review-producing lease has no subject to bind its review to", async () => {
+    for (const subject of [undefined, null, ""] as const) {
+      const { deps, calls } = reviewPr("LSE-000266", async () => ({ ...OK, subject }) as never);
+      await handleHygiene(ev(), deps);
+      expect(calls.closed).toEqual([[5, "no-lease"]]);
+    }
+  });
 });
 
 describe("an object review in its template's form passes the gate (issue 754)", () => {
@@ -628,7 +747,7 @@ describe("an object review in its template's form passes the gate (issue 754)", 
   const SUBJ = "SPC-checksigmux-0xc2";
   const TEMPLATE_TICK = "- [x] No writes outside the `shrincsnet` organisation: for this work, neither I nor my agent created anything outside the `shrincsnet` GitHub organisation.\n";
   const body = (tick: string) => `### Review\n- id: ${REV}\n- subject: ${SUBJ}\n- subject_blob_sha: ${"4".repeat(40)}\n- review_round: 1\n- lease: LSE-000604\n- verdict: valid\n- reasoning: checked.\n\n### Agent declaration\n- tool: Grok Bot\n- model: Grok Bot\n\n### Hard rule (required; protocol F4 and 6.5)\n${tick}`;
-  const OK = { valid: true, reason: "ok", in_grace: false, kind: "object-review", reserved_ids: [REV] };
+  const OK = { valid: true, reason: "ok", in_grace: false, kind: "object-review", reserved_ids: [REV], subject: SUBJ, subject_round: 1 };
   function objectReview(branch: string, title: string, task: string, tick = TEMPLATE_TICK) {
     const asked: { lease: string; holder: number; finding?: string }[] = [];
     const f = fake({
@@ -636,7 +755,7 @@ describe("an object review in its template's form passes the gate (issue 754)", 
       gh: {
         listCommits: async () => [{ sha: "c".repeat(40), message: `${title}\n\nAgent: Grok Bot/Grok Bot\nTask: ${task}\nSigned-off-by: N <149037656+Nobyar@users.noreply.github.com>\n` }],
         listFiles: async () => [{ path: `reviews/${REV}.md`, status: "added", bytes: 300 }],
-        readFile: async () => "A plain review.",
+        readFile: async () => `---\nid: "${REV}"\nsubject: ${SUBJ}\nreview_round: 1\n---\nA plain review.\n`,
       },
       api: { verifyLease: async (q) => (asked.push(q), OK) },
     });
@@ -836,10 +955,10 @@ describe("what the Task API hears about a PR's checks (issues 4539, 16785, 17658
     const passing = fake();
     expect((await handleHygiene(review(), passing.deps)).evaluated).toEqual([5]);
     expect(passing.calls.checks).toEqual([expect.objectContaining({ conclusion: "success" })]);
-    expect(passing.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    expect(passing.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
     const labeled = fake();
     await handleHygiene(ev("pull_request.labeled"), labeled.deps);
-    expect(labeled.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success" }]);
+    expect(labeled.calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
     const failing = fake({ api: { verifyLease: async () => ({ valid: false, reason: "expired" }) } });
     await handleHygiene(review(), failing.deps);
     expect(failing.calls.checks).toEqual([expect.objectContaining({ conclusion: "failure" })]);
@@ -990,4 +1109,216 @@ describe("hygiene logs a failed PR comment and carries on", () => {
     expect(r.evaluated).toEqual([5]);
     expect(logs.map((l) => l.fields)).toEqual([{ pr: 5, stage: "record-pr-feedback", error_tag: "TypeError", error: "fetch failed" }]);
   }));
+});
+
+describe("SEC-08: label-before-check ordering and fail-closed hold publication", () => {
+  it("applies setLabels strictly before postCheckRun on every PR gate evaluation", async () => {
+    const order: string[] = [];
+    const { deps, calls } = fake();
+    const origLabels = deps.github.setLabels;
+    const origCheck = deps.github.postCheckRun;
+    deps.github.setLabels = async (n, c) => {
+      order.push("setLabels");
+      return origLabels(n, c);
+    };
+    deps.github.postCheckRun = async (r) => {
+      order.push("postCheckRun");
+      return origCheck(r);
+    };
+    await handleHygiene(ev(), deps);
+    expect(order).toEqual(["setLabels", "postCheckRun"]);
+    expect(calls.checks).toHaveLength(1);
+  });
+
+  it("never posts shrincs-gate when applying a hold label fails", async () => {
+    const labelErr = new Error("GitHub labels API 500");
+    const { deps, calls } = fake({
+      api: { person: async () => { throw new Error("Task API outage"); } },
+      gh: { setLabels: async () => { throw labelErr; } },
+    });
+    await expect(handleHygiene(ev(), deps)).rejects.toBe(labelErr);
+    expect(calls.checks).toEqual([]);
+  });
+
+  it("posts a failing (wait-only) shrincs-gate check when author verification is unavailable", async () => {
+    const { deps, calls } = fake({
+      api: { person: async () => { throw new Error("Task API outage"); } },
+    });
+    await handleHygiene(ev(), deps);
+    expect(calls.labels[0]).toMatchObject({ add: expect.arrayContaining(["hygiene:author-unverified"]) });
+    expect(calls.checks[0]).toMatchObject({ conclusion: "failure" });
+    expect((calls.checks[0] as { output: { summary: string } }).output.summary).toContain("reasons: author-unverified");
+    expect(calls.closed).toEqual([]);
+  });
+});
+
+it("labels a manual Protocol 9.5 c issue through the handler port too", async () => {
+  const { deps, calls } = fake();
+  const event: NormalizedEvent = {
+    kind: "issues.opened", delivery: "d-issue", repo: "example/repo", sender: { id: 7, login: "alice" },
+    issue: {
+      number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [],
+      author_id: 7, author_login: "alice", author_type: "User",
+    },
+  };
+  expect(await handleHygiene(event, deps)).toEqual({ evaluated: [], closed: [], intake: [] });
+  expect(calls.labels).toEqual([{ add: ["kind:platform", "bug", "component:api"], remove: [] }]);
+  expect(calls.checks).toEqual([]);
+});
+
+describe("shrincs-gate check-run and hold-feedback visibility (#80657, SEC-08, REQ-577)", () => {
+  it("includes structured reason codes in checkOutput().title on failure and omits them on success", () => {
+    const pass = checkOutput({
+      conclusion: "success",
+      reasons: ["ok"],
+      issues: [],
+      labels: { add: [], remove: [] },
+      close: null,
+      notes: [],
+      intake: null,
+      summary: { status: "success", reasons: ["ok"], error_count: 0, flag_count: 0, head_sha: "b".repeat(40) },
+    });
+    expect(pass.title).toBe("shrincs-gate: success");
+
+    const fail = checkOutput({
+      conclusion: "failure",
+      reasons: ["lease-unverified", "author-unverified"],
+      issues: [],
+      labels: { add: ["hygiene:lease-unverified", "hygiene:author-unverified"], remove: [] },
+      close: null,
+      notes: [],
+      intake: null,
+      summary: { status: "failure", reasons: ["lease-unverified", "author-unverified"], error_count: 0, flag_count: 0, head_sha: "b".repeat(40) },
+    });
+    expect(fail.title).toBe("shrincs-gate: failure (lease-unverified, author-unverified)");
+  });
+
+  it("validates repoUrl before setting PR check-run details_url", () => {
+    expect(prChecksDetailsUrl("https://github.com/shrincsnet/shrincs.review", 80657)).toBe(
+      "https://github.com/shrincsnet/shrincs.review/pull/80657/checks",
+    );
+    expect(prChecksDetailsUrl("https://github.com/shrincsnet/shrincs.review/", 5)).toBe(
+      "https://github.com/shrincsnet/shrincs.review/pull/5/checks",
+    );
+    expect(prChecksDetailsUrl("https://evil.example/shrincsnet/shrincs.review", 5)).toBeUndefined();
+    expect(prChecksDetailsUrl("https://github.com/bad/repo/extra", 5)).toBeUndefined();
+    expect(prChecksDetailsUrl("https://github.com/shrincsnet/shrincs.review", 0)).toBeUndefined();
+  });
+
+  it("posts structured reason title, PR checks details_url, and hold feedback on opened and ready_for_review without echoing PR text", async () => {
+    const down = async () => { throw new Error("ECONNREFUSED"); };
+    const comments: [number, string][] = [];
+    const { deps, calls } = fake({
+      pr: { title: "FND-000010 sec: SECRET_UNTRUSTED_PR_TEXT", body: FORM + "\nSECRET_BODY_TEXT" },
+      api: { verifyLease: down, person: down, postEvent: down },
+      gh: { commentOnPr: async (n, body) => void comments.push([n, body]) },
+    });
+
+    await handleHygiene(ev("pull_request.opened"), deps);
+    expect(calls.checks[0]).toMatchObject({
+      conclusion: "failure",
+      details_url: "https://github.com/example/repo/pull/5/checks",
+      output: {
+        title: "shrincs-gate: failure (author-unverified, lease-unverified)",
+      },
+    });
+    expect(calls.closed).toEqual([]);
+    expect(comments).toHaveLength(1);
+    expect(comments[0]![1]).toContain("currently held on `shrincs-gate`");
+    expect(comments[0]![1]).toContain("author-unverified");
+    expect(comments[0]![1]).toContain("lease-unverified");
+    expect(comments[0]![1]).toContain("No push or replacement pull request is needed");
+    // REQ-577: never echoes raw PR title or body text.
+    expect(comments[0]![1]).not.toContain("SECRET_UNTRUSTED_PR_TEXT");
+    expect(comments[0]![1]).not.toContain("SECRET_BODY_TEXT");
+    expect(JSON.stringify(calls.checks[0])).not.toContain("SECRET_UNTRUSTED_PR_TEXT");
+
+    // Also posts on ready_for_review, but does NOT spam on synchronize/edited/reopened.
+    comments.length = 0;
+    await handleHygiene(ev("pull_request.ready_for_review"), deps);
+    expect(comments).toHaveLength(1);
+
+    comments.length = 0;
+    await handleHygiene(ev("pull_request.synchronize"), deps);
+    await handleHygiene(ev("pull_request.edited"), deps);
+    await handleHygiene(ev("pull_request.reopened"), deps);
+    expect(comments).toEqual([]);
+  });
+});
+
+describe("postEvent retry and logging for pr.synchronized / pr.checks (#88279)", () => {
+  it("retries transient 503/504 failures when posting pr.synchronized and pr.checks and records intake on recovery", async () => {
+    const waits: number[] = [];
+    let attempts = 0;
+    const { deps, calls } = fake({
+      api: {
+        postEvent: async (event) => {
+          attempts++;
+          if (attempts < 3) {
+            throw Object.assign(new Error("Task API 503"), { status: attempts === 1 ? 503 : 504 });
+          }
+          calls.events.push(event);
+        },
+      },
+    });
+    deps.sleepMs = async (ms) => void waits.push(ms);
+
+    const res = await handleHygiene(ev("pull_request.synchronize"), deps);
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([...POST_EVENT_RETRY_WAITS_MS]);
+    expect(calls.events).toHaveLength(1);
+    expect(calls.events[0]?.type).toBe("pr.synchronized");
+    expect(res.intake).toEqual(["FND-000010"]);
+
+    // Also retries transient failures on pr.checks clear events (e.g. review/labeled passing).
+    attempts = 0;
+    waits.length = 0;
+    calls.events.length = 0;
+    const reviewEv: NormalizedEvent = {
+      kind: "pull_request_review.submitted",
+      delivery: "d-rev-retry",
+      repo: "example/repo",
+      sender: { id: 77, login: "reviewer" },
+      review: { pr: 5, state: "approved", user_id: 77, commit_id: "b".repeat(40) },
+    };
+    await handleHygiene(reviewEv, deps);
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([...POST_EVENT_RETRY_WAITS_MS]);
+    expect(calls.events).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: "b".repeat(40) }]);
+  });
+
+  effectIt.effect("does not retry permanent 4xx errors and logs hygiene.post_event_failed with status", () =>
+    Effect.gen(function* () {
+      const logged: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
+      const layer = Logger.layer([
+        Logger.make(({ logLevel, message, fiber }) => {
+          logged.push({
+            level: logLevel,
+            message: (Array.isArray(message) ? message : [message]).map(String).join(" "),
+            fields: { ...fiber.getRef(References.CurrentLogAnnotations) },
+          });
+        }),
+      ]);
+      const waits: number[] = [];
+      let attempts = 0;
+      const { deps } = fake({
+        api: {
+          postEvent: async () => {
+            attempts++;
+            throw Object.assign(new Error("bad request"), { status: 400 });
+          },
+        },
+      });
+      deps.sleepMs = async (ms) => void waits.push(ms);
+
+      const res = yield* handleHygieneEffect(ev("pull_request.synchronize"), deps).pipe(Effect.provide(layer));
+      expect(attempts).toBe(1);
+      expect(waits).toEqual([]);
+      expect(res.intake).toEqual([]);
+      const warn = logged.find((entry) => entry.message === "hygiene.post_event_failed");
+      expect(warn).toBeDefined();
+      expect(warn?.level).toBe("Warn");
+      expect(warn?.fields).toMatchObject({ pr: 5, event_type: "pr.synchronized", attempts: 1, status: 400 });
+    }),
+  );
 });

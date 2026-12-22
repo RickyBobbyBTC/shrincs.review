@@ -70,4 +70,61 @@ describe("protocol keyring (ADR 0028)", () => {
     expect(parseKeyring("nope")).toEqual([]);
     expect(parseKeyring(JSON.stringify({ keys: [{ key_id: "C1DA24EE77117EA2", pubkey: "RWTmg4hI1YGU61INNVeTddrJw4xkY7NXezQqohluZhCKppkdgSXlOmbX", status: "current" }] }))).toEqual([]);
   });
+  it("SEC-14: rejects retired keys when requireCurrent is true and enforces trustedComment sha256/version binding", () => {
+    const oldMsg = read("protocol/versions/protocol-v0.2.0.txt");
+    const oldSig = read("protocol/versions/protocol-v0.2.0.txt.minisig").toString();
+    expect(minisignVerifyKeyring(oldMsg, oldSig, ring, protocolDate(oldMsg.toString()), { requireCurrent: true })).toMatchObject({
+      ok: false,
+      reason: "key-retired",
+      signedBy: "C1DA24EE77117EA2",
+      keyStatus: "retired",
+    });
+    // Legacy archived v0.2.0 verifies when expectedVersion matches its Version: header, and rejects mismatched expectedVersion.
+    expect(minisignVerifyKeyring(oldMsg, oldSig, ring, protocolDate(oldMsg.toString()), { requireCurrent: false, expectedVersion: "0.2.0" })).toMatchObject({
+      ok: true,
+      signedBy: "C1DA24EE77117EA2",
+      keyStatus: "retired",
+    });
+    expect(minisignVerifyKeyring(oldMsg, oldSig, ring, protocolDate(oldMsg.toString()), { requireCurrent: false, expectedVersion: "9.9.9" })).toMatchObject({
+      ok: false,
+      reason: "protocol-version-mismatch",
+    });
+
+    const k = testKey("AA9481D5488883E6");
+    const keys: MinisignKey[] = [{ keyId: minisignKeyId(k.pubkey)!, pubkey: k.pubkey, status: "current", validFrom: "2026-12-11", validUntil: null }];
+    const msg = Buffer.from("SHRINCS PROTOCOL\nVersion: 0.3.10\nDate: 2026-12-16\n\nbody\n");
+    const sha = createHash("sha256").update(msg).digest("hex");
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, `file:protocol-v0.3.10.txt version:0.3.10 sha256:${sha}`), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: true,
+      keyStatus: "current",
+    });
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, `file:protocol-v0.3.10.txt version:0.3.10 sha256:${"0".repeat(64)}`), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: false,
+      reason: "trusted-comment-sha256-mismatch",
+    });
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, `file:protocol-v0.3.10.txt version:0.3.9 sha256:${sha}`), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: false,
+      reason: "trusted-comment-version-mismatch",
+    });
+    // Missing version: token or empty trusted comment must NEVER pass when requireCurrent && expectedVersion are set.
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, "file:protocol-v0.3.10.txt"), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: false,
+      reason: "trusted-comment-version-missing",
+    });
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, ""), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: false,
+      reason: "trusted-comment-version-missing",
+    });
+    // Message missing Version: header or with mismatched Version: header must fail when expectedVersion is set.
+    const noVerMsg = Buffer.from("SHRINCS PROTOCOL\nDate: 2026-12-16\n\nbody\n");
+    const noVerSha = createHash("sha256").update(noVerMsg).digest("hex");
+    expect(minisignVerifyKeyring(noVerMsg, k.signFile(noVerMsg, `file:protocol.txt version:0.3.10 sha256:${noVerSha}`), keys, "2026-12-16", { requireCurrent: true, expectedVersion: "0.3.10" })).toMatchObject({
+      ok: false,
+      reason: "protocol-version-mismatch",
+    });
+    expect(minisignVerifyKeyring(msg, k.signFile(msg, `file:protocol.txt version:0.3.11 sha256:${sha}`), keys, "2026-12-16", { requireCurrent: false, expectedVersion: "0.3.11" })).toMatchObject({
+      ok: false,
+      reason: "protocol-version-mismatch",
+    });
+  });
 });

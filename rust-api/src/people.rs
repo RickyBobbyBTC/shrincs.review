@@ -1,12 +1,13 @@
-//! People, tiers (01 §2.3, policy/tiers.yaml), probation, limits, conflicts and badges. Mirrors api/src/people.ts.
+//! People, tiers (01 §2.3, policy/tiers.yaml), probation, limits, conflicts and badges.
 use crate::{
-    audit::{AuditInput, append_audit}, checker::{governance::{active_exception, active_implementers}, model::TierException}, context::Ctx, controls::get_control,
+    audit::{AuditInput, append_audit}, checker::{governance::{active_exception, active_implementers, conflicted_accounts}, model::TierException}, context::Ctx, controls::get_control,
     db::Args, github::Viewer, js, linked_accounts::{LinkedAccounts, linked_accounts},
     throughput::{PersonThroughput, is_schnitzel, public_throughput, throughput},
     util::{ApiError, Category, DAY, Error, GUARDRAIL_REASON, Ms, Object, Res, iso, parse_json_or, parse_object, strings, tier_rank, utc_day},
 };
 use parking_lot::Mutex;
 use rusqlite::params;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -30,6 +31,13 @@ pub const ACCEPTED_EVENTS: [&str; 14] = [
     "finding-accepted", "review-matched", "refutation-correct", "failed-refutation-accepted", "proof-accepted", "proof-recheck-accepted", "vectors-accepted",
     "adapter-accepted", "model-accepted", "explainer-approved", "graph-accepted", "answer-accepted", "web-digest-accepted", "web-topic-accepted",
 ];
+/// Passive derivative origin credit paid to an original graveyard author on someone else's finding (#54627). A
+/// reversal of this share cancels derivative credit, not the person's own work, so it does not count for tiers.
+const PASSIVE_ORIGIN_CREDIT_EVENT: &str = "misalignment-finding-origin-credit";
+/// The 2026-12-15 startup and content-sync batches that briefly posted credits and then reversed every one of them
+/// (issue #36401). Their ledger sequence ranges and posting times are immutable: the ledger is append-only.
+const TEMPORARY_BOOT_SEQ: std::ops::RangeInclusive<i64> = 145_826..=155_593;
+const TEMPORARY_SYNC_SEQ: std::ops::RangeInclusive<i64> = 156_850..=166_654;
 pub use crate::checker::points::REVERSAL_EVENT;
 
 pub fn person_row(ctx: &Ctx, id: i64) -> Res<Option<PersonRow>> {
@@ -49,8 +57,12 @@ pub fn is_badge(ctx: &Ctx, id: i64) -> bool {
 }
 
 /// Listed in the maintainer-curated conflicts register (governance/conflicts.yaml, REQ-204). No self-declarations (ADR 0019).
+/// SEC-30: When `c.id` is set, match exclusively by numeric GitHub ID; only fall back to `c.login` when `c.id` is absent.
+/// Declared `second account of @login` switches (#39518) link accounts for review independence without marking the account
+/// SHRINCS-author-conflicted unless `@login` is itself conflicted.
 pub fn is_conflicted(ctx: &Ctx, p: &PersonRow) -> Res<bool> {
-    let listed = ctx.governance.conflicts.iter().any(|c| c.id == Some(p.id) || c.login.as_ref().is_some_and(|l| !l.is_empty() && l.to_lowercase() == p.login.to_lowercase()));
+    let (ids, login_only) = conflicted_accounts(&ctx.governance, ctx.now());
+    let listed = ids.contains(&p.id) || (!p.login.is_empty() && login_only.contains(&p.login.to_lowercase()));
     Ok(listed || is_implementer_id(ctx, p.id)?)
 }
 
@@ -147,8 +159,9 @@ struct SubjectReview {
 /// reviewer (flagged cluster, recorded violation, second account) is a review that does not count toward quorum, so it
 /// does not count toward the reviewer's matched reviews either.
 fn reviews_by_subject(rows: &[ReviewInputRow], links: Option<&LinkedAccounts>) -> Vec<SubjectReview> {
-    let mut at: HashMap<&str, usize> = HashMap::new();
-    let mut out: Vec<SubjectReview> = vec![];
+    let mut at: FxHashMap<&str, usize> = FxHashMap::default();
+    at.reserve(rows.len());
+    let mut out: Vec<SubjectReview> = Vec::with_capacity(rows.len());
     for r in rows {
         let linked = links.is_some_and(|l| l.linked(r.reviewer, r.author));
         let Some(prev) = at.get(r.subject.as_str()).map(|i| &mut out[*i]) else {
@@ -194,24 +207,73 @@ impl ProjectInputs {
     }
 }
 
-fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInputRow], since30: &str, links: Option<&LinkedAccounts>) -> ProjectInputs {
-    let reviews = reviews_by_subject(review_rows, links);
-    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<HashSet<_>>().len() as f64;
-    let reversed: HashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
+/// The ledger side of the tier inputs, and the newest qualifying credit-reversal time. The time is kept so the
+/// rolling 30-day flag can be re-evaluated without recomputing the rest when only the clock crossed a boundary.
+#[derive(Clone)]
+struct LedgerProjection {
+    watermark: (i64, i64),
+    inputs: ProjectInputs,
+    latest_credit_reversal_at: Option<String>,
+}
+
+#[derive(Default)]
+struct TierLedgerCache(Mutex<HashMap<i64, LedgerProjection>>);
+
+fn compute_ledger_part(entries: &[LedgerInputRow]) -> (ProjectInputs, Option<String>) {
+    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
+    let reversed: FxHashSet<i64> = entries.iter().filter_map(|e| e.reverses).collect();
     let accepted: Vec<&LedgerInputRow> = entries.iter().filter(|e| ACCEPTED_EVENTS.contains(&e.event.as_str()) && e.centipoints > 0.0 && !reversed.contains(&e.seq)).collect();
     // Only a `reversal` of a positive credit counts: a decided outcome changed and the credit no longer stands. A
     // `reconcile-adjust` (an amount the reconcile changed, including to 0 under a daily cap) never counts, a positive
     // `reversal` refunding an overturned penalty (e.g. reversing `review-mismatched`, issue #37226) never counts, and
     // neither does a `reversal` whose credit was posted again later and was not revoked by a subsequent `reversal` (rows
-    // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). ADR 4004 amendment of 2026-12-12.
-    let by_seq: HashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
+    // written before `reconcile-adjust` existed or from stale-boot settlements, issue #36323). A reversal of passive
+    // `misalignment-finding-origin-credit` cancels derivative credit on someone else's finding, not own-work fault, so it
+    // never counts either (issue #54627). ADR 4004 amendment of 2026-12-12.
+    let by_seq: FxHashMap<i64, &LedgerInputRow> = entries.iter().map(|e| (e.seq, e)).collect();
     let original = |e: &LedgerInputRow| e.reverses.and_then(|s| by_seq.get(&s).copied());
     fn key(e: &LedgerInputRow) -> (&str, &str) {
         (&e.event, &e.subject)
     }
-    let mut latest_credit: HashMap<(&str, &str), i64> = HashMap::new();
-    let mut latest_reversal: HashMap<(&str, &str), i64> = HashMap::new();
-    for e in entries {
+    let mut first_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    let mut last_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    for e in entries.iter().filter(|e| e.centipoints > 0.0 && e.reverses.is_none()) {
+        let k = key(e);
+        first_credit.entry(k).or_insert(e.seq);
+        last_credit.insert(k, e.seq);
+    }
+    // A temporary pair is a sole credit reversed by an exact, opposite reversal with no earlier credit for the same
+    // key and no later credit restoring it, and confirmed as one of the 2026-12-15 startup/content-sync flicker pairs
+    // (by the immutable batch positions/times, or a short-lived same-key reversal in another replay). Ignore both legs
+    // when computing the 30-day flag: otherwise the reversed temporary credit blocks T2 long after its batch is gone.
+    // Pair both legs so removing a temporary credit cannot make an earlier reversal of the same key look restored.
+    let is_temporary_pair = |credit: &LedgerInputRow, reversal: &LedgerInputRow| -> bool {
+        if credit.centipoints <= 0.0 || reversal.centipoints >= 0.0 || credit.centipoints + reversal.centipoints != 0.0 {
+            return false;
+        }
+        let k = key(credit);
+        if first_credit.get(&k) != Some(&credit.seq) || last_credit.get(&k) != Some(&credit.seq) {
+            return false;
+        }
+        let (c_at, r_at) = (credit.at.as_str(), reversal.at.as_str());
+        let batch = (TEMPORARY_BOOT_SEQ.contains(&credit.seq) && TEMPORARY_SYNC_SEQ.contains(&reversal.seq))
+            || (("2026-12-15T21:30"..="2026-12-15T21:45:59").contains(&c_at) && ("2026-12-15T22:45"..="2026-12-15T23:05:59").contains(&r_at));
+        let short_lived = js::parse_date(c_at).zip(js::parse_date(r_at)).is_some_and(|(c, r)| r > c && r - c <= 6 * 3_600_000);
+        batch || short_lived
+    };
+    let mut paired: FxHashSet<i64> = FxHashSet::default();
+    for r in entries {
+        if r.event != REVERSAL_EVENT || paired.contains(&r.seq) {
+            continue;
+        }
+        if let Some(c) = original(r).filter(|c| is_temporary_pair(c, r)) {
+            paired.insert(c.seq);
+            paired.insert(r.seq);
+        }
+    }
+    let mut latest_credit: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    let mut latest_reversal: FxHashMap<(&str, &str), i64> = FxHashMap::default();
+    for e in entries.iter().filter(|e| !paired.contains(&e.seq)) {
         if e.event == REVERSAL_EVENT {
             if let Some(o) = original(e).filter(|o| o.centipoints > 0.0) {
                 let v = latest_reversal.entry(key(o)).or_insert(-1);
@@ -226,21 +288,37 @@ fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInput
         let credit = latest_credit.get(&key(o)).copied().unwrap_or(-1);
         credit > r.seq && credit > latest_reversal.get(&key(o)).copied().unwrap_or(-1)
     });
-    let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0);
-    let decided: Vec<&SubjectReview> = reviews.iter().filter(|r| r.matched.is_some() && !r.linked).collect();
-    let matched: Vec<&&SubjectReview> = decided.iter().filter(|r| r.matched == Some(1)).collect();
-    ProjectInputs {
+    let is_credit_reversal = |e: &LedgerInputRow| original(e).map_or(e.centipoints < 0.0, |o| o.centipoints > 0.0 && o.event != PASSIVE_ORIGIN_CREDIT_EVENT);
+    let latest_credit_reversal_at = entries.iter()
+        .filter(|e| e.event == REVERSAL_EVENT && !paired.contains(&e.seq) && is_credit_reversal(e) && !restored(e))
+        .map(|e| e.at.as_str()).max().map(str::to_owned);
+    (ProjectInputs {
         accepted_outputs: accepted.len() as f64,
         accepted_distinct_days: distinct_days(&mut accepted.iter().map(|e| &e.at)),
-        reversal_last_30d: entries.iter().any(|e| e.event == REVERSAL_EVENT && e.at.as_str() >= since30 && is_credit_reversal(e) && !restored(e)),
-        matched_reviews: matched.len() as f64,
-        matched_distinct_days: distinct_days(&mut matched.iter().map(|r| &r.at)),
-        match_rate: if decided.is_empty() { 0.0 } else { js::round(matched.len() as f64 / decided.len() as f64 * 1000.0) / 1000.0 },
-        independence_violations: reviews.iter().filter(|r| r.violation).count() as f64,
+        matched_reviews: 0.0, matched_distinct_days: 0.0, match_rate: 0.0, independence_violations: 0.0,
         centipoints: entries.iter().map(|e| e.centipoints).sum(),
-        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted").count() as f64,
+        findings_refuted: entries.iter().filter(|e| e.event == "finding-refuted" && !reversed.contains(&e.seq)).count() as f64,
         findings_accepted: entries.iter().filter(|e| e.event == "finding-accepted" && !reversed.contains(&e.seq)).count() as f64,
-    }
+        ..ProjectInputs::default()
+    }, latest_credit_reversal_at)
+}
+
+fn fill_review_part(inputs: &mut ProjectInputs, review_rows: &[ReviewInputRow], links: Option<&LinkedAccounts>) {
+    let reviews = reviews_by_subject(review_rows, links);
+    let distinct_days = |at: &mut dyn Iterator<Item = &String>| at.map(|a| js::parse_date(a).map(utc_day).unwrap_or_default()).collect::<FxHashSet<_>>().len() as f64;
+    let decided: Vec<&SubjectReview> = reviews.iter().filter(|r| r.matched.is_some() && !r.linked).collect();
+    let matched: Vec<&&SubjectReview> = decided.iter().filter(|r| r.matched == Some(1)).collect();
+    inputs.matched_reviews = matched.len() as f64;
+    inputs.matched_distinct_days = distinct_days(&mut matched.iter().map(|r| &r.at));
+    inputs.match_rate = if decided.is_empty() { 0.0 } else { js::round(matched.len() as f64 / decided.len() as f64 * 1000.0) / 1000.0 };
+    inputs.independence_violations = reviews.iter().filter(|r| r.violation).count() as f64;
+}
+
+fn compute_project_inputs(entries: &[LedgerInputRow], review_rows: &[ReviewInputRow], since30: &str, links: Option<&LinkedAccounts>) -> ProjectInputs {
+    let (mut inputs, latest) = compute_ledger_part(entries);
+    inputs.reversal_last_30d = latest.as_deref().is_some_and(|at| at >= since30);
+    fill_review_part(&mut inputs, review_rows, links);
+    inputs
 }
 
 const LEDGER_COLUMNS: &str = "SELECT person, seq, event, subject, centipoints, at, reverses FROM ledger";
@@ -393,20 +471,60 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
     if people.is_empty() {
         return Ok(0);
     }
-    let mut ledger: HashMap<i64, Vec<LedgerInputRow>> = HashMap::new();
-    for e in ctx.db.all::<LedgerInputRow>(&format!("{LEDGER_COLUMNS} ORDER BY person, seq"), [])? {
-        ledger.entry(e.person).or_default().push(e);
+    // Cheap per-person ledger watermark from the covering `ledger_person_seq` index: append-only rows mean an
+    // unchanged (count, max seq) leaves the person's whole ledger projection unchanged. Only dirty people's rows
+    // are read; 247k ledger rows were loaded and recomputed on every content sync before.
+    let watermarks: FxHashMap<i64, (i64, i64)> = ctx.db.all::<(i64, i64, i64)>(
+        "SELECT person, COUNT(*), COALESCE(MAX(seq), 0) FROM ledger GROUP BY person", [],
+    )?.into_iter().map(|(person, count, max)| (person, (count, max))).collect();
+    let cache = ctx.app.state.get(TierLedgerCache::default);
+    let cached: HashMap<i64, LedgerProjection> = cache.0.lock().clone();
+    let mut projections: FxHashMap<i64, LedgerProjection> = FxHashMap::default();
+    let mut pending: Vec<(i64, LedgerProjection)> = Vec::new();
+    // Most people never change between syncs; only read dirty rows below after watermarks are compared.
+    let dirty: Vec<i64> = people.iter().filter_map(|p| {
+        let wm = watermarks.get(&p.id).copied().unwrap_or((0, 0));
+        if cached.get(&p.id).is_some_and(|lp| lp.watermark == wm) { None } else { Some(p.id) }
+    }).collect();
+    if !dirty.is_empty() {
+        for id in dirty {
+            let wm = watermarks.get(&id).copied().unwrap_or((0, 0));
+            let mut entries = Vec::new();
+            ctx.db.each(&format!("{LEDGER_COLUMNS} WHERE person = ? ORDER BY seq"), [id], |row| {
+                entries.push(LedgerInputRow {
+                    person: row.get(0)?, seq: row.get(1)?, event: row.text(2)?.into_owned(), subject: row.text(3)?.into_owned(),
+                    centipoints: row.get(4)?, at: row.text(5)?.into_owned(), reverses: row.get(6)?,
+                });
+                Ok(())
+            })?;
+            let (inputs, latest_credit_reversal_at) = compute_ledger_part(&entries);
+            let lp = LedgerProjection { watermark: wm, inputs, latest_credit_reversal_at };
+            projections.insert(id, lp.clone());
+            pending.push((id, lp));
+        }
     }
-    let mut reviews: HashMap<i64, Vec<ReviewInputRow>> = HashMap::new();
-    for r in ctx.db.all::<ReviewInputRow>(REVIEW_COLUMNS, [])? {
+    let mut reviews: FxHashMap<i64, Vec<ReviewInputRow>> = FxHashMap::default();
+    ctx.db.each(REVIEW_COLUMNS, [], |row| {
+        let r = ReviewInputRow {
+            reviewer: row.get(0)?, author: row.get(1)?, subject: row.text(2)?.into_owned(), matched: row.get(3)?,
+            at: row.text(4)?.into_owned(), violation: row.get(5)?,
+        };
         reviews.entry(r.reviewer).or_default().push(r);
-    }
+        Ok(())
+    })?;
     let now = ctx.now();
+    let since30 = iso(now - 30 * DAY);
     let links = if reviews.is_empty() { None } else { Some(linked_accounts(ctx, ctx.repo.as_deref())?) };
     let (mut updates, mut audits, mut changed) = (vec![], vec![], 0);
     for p in &people {
-        let rows = (ledger.get(&p.id).map_or(&[][..], Vec::as_slice), reviews.get(&p.id).map_or(&[][..], Vec::as_slice));
-        let mut t = compute_tier_refresh(ctx, p, now, &compute_project_inputs(rows.0, rows.1, &iso(now - 30 * DAY), links.as_ref()), None, request_id, true);
+        let lp = projections.get(&p.id).or_else(|| cached.get(&p.id));
+        let (mut inputs, latest) = match lp {
+            Some(lp) => (lp.inputs.clone(), lp.latest_credit_reversal_at.as_deref()),
+            None => (ProjectInputs::default(), None),
+        };
+        inputs.reversal_last_30d = latest.is_some_and(|at| at >= since30.as_str());
+        fill_review_part(&mut inputs, reviews.get(&p.id).map_or(&[][..], Vec::as_slice), links.as_ref());
+        let mut t = compute_tier_refresh(ctx, p, now, &inputs, None, request_id, true);
         audits.extend(t.exception_audit.take());
         if t.prior != t.tier {
             changed += 1;
@@ -424,6 +542,17 @@ pub fn refresh_all_tiers(ctx: &Ctx, request_id: &str) -> Res<usize> {
             updates.iter().try_for_each(|(id, t)| store_tier(ctx, *id, t, now))?;
             audits.into_iter().try_for_each(|a| append_audit(ctx, a).map(drop))
         })?;
+    }
+    if !pending.is_empty() {
+        let cache2 = cache.clone();
+        // Only remember the new ledger projections once the transaction commits, so a rolled-back import cannot
+        // leave a projection matching a later row count/seq with different contents.
+        ctx.db.after_commit(move || {
+            let mut guard = cache2.0.lock();
+            for (id, lp) in pending {
+                guard.insert(id, lp);
+            }
+        });
     }
     Ok(changed)
 }
@@ -545,21 +674,39 @@ fn fourth_matched_review_at(ctx: &Ctx, reviewer: i64, start: Ms, needed: f64) ->
 }
 
 /// Earliest ledger event at which the current adverse condition first became true (stable when no marker was stored).
+/// Pre-filters adverse rows overturned by `event = 'reversal'` (and their matching reversal rows) while keeping
+/// `reconcile-adjust` sequential, so a transient immediately-overturned trigger never anchors `start` early and
+/// shortens probation, while a later repricing still preserves the original served pause anchor.
 fn first_probation_trigger_at<'a>(entries: &'a [LedgerInputRow], pol: &ProbationPolicy) -> Option<&'a str> {
-    let (mut centipoints, mut refuted) = (0.0, 0);
+    let reversed_by_reversal: HashSet<i64> = entries
+        .iter()
+        .filter(|e| e.event == REVERSAL_EVENT)
+        .filter_map(|e| e.reverses)
+        .collect();
+    let overturned_adverse: HashSet<i64> = entries
+        .iter()
+        .filter(|e| (e.event == "finding-refuted" || e.centipoints < 0.0) && reversed_by_reversal.contains(&e.seq))
+        .map(|e| e.seq)
+        .collect();
+    let mut centipoints = 0.0;
+    let mut refuted: HashSet<i64> = HashSet::new();
     let mut accepted: HashSet<i64> = HashSet::new();
     for e in entries {
-        centipoints += e.centipoints;
-        if e.event == "finding-refuted" {
-            refuted += 1;
+        if overturned_adverse.contains(&e.seq) || (e.event == REVERSAL_EVENT && e.reverses.is_some_and(|s| overturned_adverse.contains(&s))) {
+            continue;
         }
+        centipoints += e.centipoints;
         if let Some(seq) = e.reverses {
+            refuted.remove(&seq);
             accepted.remove(&seq);
+        }
+        if e.event == "finding-refuted" {
+            refuted.insert(e.seq);
         }
         if e.event == "finding-accepted" {
             accepted.insert(e.seq);
         }
-        if pol.triggered(centipoints, f64::from(refuted), accepted.len() as f64) {
+        if pol.triggered(centipoints, refuted.len() as f64, accepted.len() as f64) {
             return Some(&e.at);
         }
     }
@@ -596,9 +743,22 @@ pub fn probation(ctx: &Ctx, p: &PersonRow) -> Res<Option<String>> {
         if !condition {
             return Ok(None);
         }
-        // Earliest refutation strictly after a served pause boundary that can start a genuinely new pause.
+        // Earliest active non-repriced refutation strictly after a served pause boundary that can start a genuinely new pause.
+        // Only suppress a follow-up refutation on the same subject when an earlier refutation on that subject (at <= end)
+        // was repriced via `reconcile-adjust` after `end`, so genuine round-2 re-refutations after an overturned
+        // round-1 `reversal` are NOT suppressed (#58284).
+        let end_iso = iso(end);
         let next = ctx.db.get::<String>(
-            "SELECT at FROM ledger WHERE person = ? AND event = 'finding-refuted' AND at > ? ORDER BY at ASC, seq ASC LIMIT 1", params![p.id, iso(end)],
+            "SELECT at FROM ledger
+             WHERE person = ? AND event = 'finding-refuted' AND at > ?
+               AND NOT EXISTS (SELECT 1 FROM ledger r WHERE r.reverses = ledger.seq)
+               AND NOT EXISTS (
+                   SELECT 1 FROM ledger prev
+                   WHERE prev.person = ledger.person AND prev.event = 'finding-refuted' AND prev.subject = ledger.subject AND prev.at <= ?
+                     AND EXISTS (SELECT 1 FROM ledger adj WHERE adj.reverses = prev.seq AND adj.event = 'reconcile-adjust' AND adj.at > ?)
+               )
+             ORDER BY at ASC, seq ASC LIMIT 1",
+            params![p.id, end_iso, end_iso, end_iso],
         )?;
         match next.and_then(|at| js::parse_date(&at)).filter(|at| *at > start) { Some(at) => start = at, None => return Ok(None) }
     }
@@ -662,7 +822,8 @@ pub fn limits(ctx: &Ctx, p: &PersonRow, on_probation: Option<bool>) -> Res<Limit
     // or expiries stop counting toward `lease_penalty` without mutating historical leases or exempting future hoarding.
     let reset = get_control(ctx, &format!("penalty-reset:{}", p.id))?.and_then(|c| c.value.get("since")?.as_str().map(str::to_owned)).filter(|s| *s > window_since);
     // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
-    // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7).
+    // Nor do guardrail releases (ADR 0043) or `already-reported` releases (Protocol §5.7), unless the policy caps them with
+    // `exempt_release_cap_per_24h`: those beyond the cap in a rolling 24 h then count (SEC-15).
     let excluded = ["submitted", "already-reported", GUARDRAIL_REASON].map(str::to_owned).into_iter().chain(strings(ctx.policy.at(&["leases", "system_release_reasons"])));
     let (op, since) = match &reset { Some(s) => (">", s), None => (">=", &window_since) };
     let expiries = ctx.db.count(&format!("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'expired' AND ended_at {op} ?"), params![p.id, since])?;
@@ -671,7 +832,26 @@ pub fn limits(ctx: &Ctx, p: &PersonRow, on_probation: Option<bool>) -> Res<Limit
         "SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason NOT IN {} AND ended_at {op} {}",
         a.put(p.id), a.list(excluded), a.put(since.clone()),
     );
-    let releases = ctx.db.count(&sql, a.params())?;
+    let mut releases = ctx.db.count(&sql, a.params())?;
+    let exempt_cap = crate::leases::exempt_release_cap(ctx);
+    let exempt_rows = if exempt_cap.is_none() { vec![] } else {
+        ctx.db.all::<String>(
+            &format!("SELECT ended_at FROM leases WHERE holder = ? AND state = 'released' AND release_reason IN ('already-reported', ?) AND ended_at {op} ? ORDER BY ended_at ASC"),
+            params![p.id, GUARDRAIL_REASON, since],
+        )?
+    };
+    let mut free_in_24h: std::collections::VecDeque<Ms> = std::collections::VecDeque::new();
+    for at in exempt_rows {
+        let Some(ts) = js::parse_date(&at) else { continue };
+        while free_in_24h.front().is_some_and(|&prev| ts - prev >= DAY) {
+            free_in_24h.pop_front();
+        }
+        if exempt_cap.is_some_and(|cap| (free_in_24h.len() as f64) < cap) {
+            free_in_24h.push_back(ts);
+        } else {
+            releases += 1;
+        }
+    }
     let schnitzel = is_schnitzel(ctx, p.id)?;
     let penalty = !schnitzel && (expiries as f64 > hoarding("expiries_per_7d") || releases as f64 > hoarding("non_submitted_releases_per_7d"));
     let th = throughput(ctx, p, penalty, on_probation)?;
@@ -709,13 +889,22 @@ pub struct NewAccountAllowance {
 }
 
 /// New-account lease allowance (policy/tiers.yaml `new_account`, owner decision 2026-12-14). Applies to a T1 person
-/// whose GitHub account is younger than `under_days` and who has no eligibility exception and no throughput profile.
-/// None when the rule does not apply. `on_probation`: None reads it.
+/// whose GitHub account is younger than `under_days` and who has not yet earned an accepted output (`tiers.T2.accepted_outputs`),
+/// no eligibility exception, and no non-earned throughput profile (#106070). None when the rule does not apply.
+/// `on_probation`: None reads it.
 pub fn new_account_allowance(ctx: &Ctx, p: &PersonRow, on_probation: Option<bool>) -> Res<Option<NewAccountAllowance>> {
     let under = ctx.policy.number(&["tiers", "new_account", "under_days"], 0.0);
     let total = ctx.policy.number(&["tiers", "new_account", "lease_total"], 0.0);
     let young = js::parse_date(&p.created_at).is_some_and(|at| ((ctx.now() - at) as f64) < under * DAY as f64);
     if under.is_nan() || under <= 0.0 || total.is_nan() || total <= 0.0 || effective_tier(ctx, p) != "T1" || is_maintainer(ctx, p.id) || !young {
+        return Ok(None);
+    }
+    // Once a contributor has reached the T2 accepted-outputs threshold, a later temporary reversal demotion to T1
+    // must never re-lock them under the 20-lease newcomer cap (policy/tiers.yaml: "The limit ends when the person
+    // reaches T2 (an accepted output)", #106070).
+    let t2_accepted = ctx.policy.number(&["tiers", "tiers", "T2", "accepted_outputs"], 1.0).max(1.0);
+    let stored_accepted = input(&parse_object(&p.tier_inputs), "accepted_outputs");
+    if stored_accepted >= t2_accepted || project_inputs(ctx, p.id, ctx.now())?.accepted_outputs >= t2_accepted {
         return Ok(None);
     }
     let th = throughput(ctx, p, false, on_probation)?;
@@ -753,8 +942,13 @@ pub fn public_person(ctx: &Ctx, p: &PersonRow) -> Res<Value> {
     }))
 }
 
-/// The public Implementer role on a person's page (ADR 0025). Never anything about a reservation.
+/// The public Implementer role on a person's page (ADR 0025). Never anything about a reservation or suspension reason.
 pub fn public_implementer(ctx: &Ctx, id: i64) -> Res<Value> {
+    let suspended = ctx.db.get::<Option<String>>("SELECT suspended_reason FROM people WHERE id = ?", [id])?.flatten()
+        .is_some_and(|r| !r.is_empty());
+    if suspended {
+        return Ok(Value::Null);
+    }
     if let Some(r) = active_implementers(&ctx.governance, ctx.now()).find(|e| e.id == id) {
         return Ok(json!({ "scope": r.scope, "source": "roster", "since": r.granted_at, "expires": r.expires, "affiliation": r.affiliation }));
     }

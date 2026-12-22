@@ -21,7 +21,7 @@ import { runHttpClient } from "../lib/http-attempt.ts";
 import type { FetchLike, FunctionInvoker, ObjectStore, SecretStore, TokenSource } from "../lib/ports.ts";
 import { TaskApiClient } from "../lib/task-api.ts";
 import { extractTarGzEffect } from "../lib/tar.ts";
-import { Sweeper, type SweepResult } from "./handler.ts";
+import { Sweeper, type SweepPullMetadata, type SweepResult } from "./handler.ts";
 import type { SweepCheckRun, SweepDiscussion, SweepPull, SweeperConfig, SweeperGithubPort } from "./ports.ts";
 
 export const REQUIRED_ENV = [
@@ -35,6 +35,28 @@ export const REQUIRED_ENV = [
 export const OPTIONAL_ENV = ["GITHUB_API_BASE", "DEFAULT_BRANCH", "CHECKPOINT_KEY"] as const;
 export const DEFAULT_LAMBDA_DEADLINE_MS = 840_000;
 export const GITHUB_BUDGET_HEADROOM = 60;
+
+const SWEEPER_ARCHIVE_PREFIXES = [
+  "findings/",
+  "reviews/",
+  "graveyard/",
+  "policy/",
+  "governance/",
+  "baseline/",
+  "decisions/",
+  "leads/",
+  "graph/",
+  "config/",
+] as const;
+
+/**
+ * Repository paths `sweeper` needs to derive finding outcomes (`deriveAll` + `loadPolicy`).
+ * Skips `tasks/` (~65k files, ~333 MiB on 2026-12-17) and non-record directories (`site/`, `rust-api/`,
+ * `infra/`, `docs/`, `tests/`, `scripts/`, etc.) so extraction stays well within `sweeper`'s `/tmp` disk.
+ */
+export function shouldKeepSweeperPath(relPath: string): boolean {
+  return SWEEPER_ARCHIVE_PREFIXES.some((prefix) => relPath.startsWith(prefix));
+}
 
 export function configFromEnv(env: Record<string, string | undefined>): SweeperConfig & { checkpointKey: string } {
   const missing = REQUIRED_ENV.filter((k) => !env[k]);
@@ -107,7 +129,7 @@ export function githubPort(gh: GitHubClient, repo: string): SweeperGithubPort {
 
   return {
     listPulls: (q) => runHttpClient(Effect.tryPromise({
-      try: () => gh.request<SweepPull[]>("GET", `/repos/${repo}/pulls`, {
+      try: () => gh.request<(SweepPull & SweepPullMetadata)[]>("GET", `/repos/${repo}/pulls`, {
         query: { state: q.state, per_page: q.per_page, page: q.page, sort: "created", direction: "asc" },
       }),
       catch: (error) => error,
@@ -115,7 +137,11 @@ export function githubPort(gh: GitHubClient, repo: string): SweeperGithubPort {
       Effect.map((res) => res.data.map((p) => ({
         number: p.number,
         draft: p.draft === true,
-        head: { sha: p.head.sha, ref: p.head.ref },
+        // `isTrustedMaintainerPull` needs the author and both repositories: without them every m/* PR looks untrusted
+        // and is closed as stale or conflicting.
+        user: p.user ? { id: p.user.id, login: p.user.login } : null,
+        head: { sha: p.head.sha, ref: p.head.ref, repo: p.head.repo ? { full_name: p.head.repo.full_name } : null },
+        base: { repo: p.base?.repo ? { full_name: p.base.repo.full_name } : null },
         labels: (p.labels ?? []).map((l) => ({ name: l.name })),
       }))),
     )),
@@ -194,20 +220,96 @@ export interface SweeperPorts {
 export interface ScratchFs {
   mkdirSync(path: string, options: { recursive: true }): unknown;
   rmSync(path: string, options: { recursive: true; force: true }): void;
+  readdirSync(path: string, options: { withFileTypes: true }): ReadonlyArray<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+  lstatSync(path: string): { size: number };
 }
 
 export interface LambdaContext {
   getRemainingTimeInMillis?: () => number;
 }
 
+export interface ScratchCleanup {
+  /** Stale `sweeper-*` directories removed. */
+  dirs: number;
+  /** Total file bytes they held (best-effort; symlinks and unreadable entries count 0). */
+  bytes: number;
+  /** Stale directories that could not be removed (errors other than ENOENT). */
+  failed: number;
+}
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
+}
+
+/** Best-effort size of a tree before removal; unreadable parts count 0 and never fail cleanup. */
+function treeBytes(path: string, fs: ScratchFs): number {
+  let entries: ReturnType<ScratchFs["readdirSync"]>;
+  try {
+    entries = fs.readdirSync(path, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const ent of entries) {
+    const p = join(path, ent.name);
+    if (ent.isDirectory()) total += treeBytes(p, fs);
+    else if (ent.isFile()) {
+      try {
+        total += fs.lstatSync(p).size;
+      } catch {
+        // best-effort only
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Remove `/tmp/sweeper-*` trees left by earlier invocations that were SIGKILLed at the Lambda timeout: the kill skips
+ * `Effect.acquireRelease`, and on 2026-12-17 the leaked trees filled `/tmp` (ENOSPC). Runs before a new scratch tree is
+ * created. Best-effort: a missing scratch root or an entry that is already gone (ENOENT) is ignored.
+ */
+export function cleanupLeakedScratchDirs(scratchRoot: string, fs: ScratchFs = nodeFs): ScratchCleanup {
+  let entries: ReturnType<ScratchFs["readdirSync"]>;
+  try {
+    entries = fs.readdirSync(scratchRoot, { withFileTypes: true });
+  } catch (error) {
+    return { dirs: 0, bytes: 0, failed: isEnoent(error) ? 0 : 1 };
+  }
+  const cleaned: ScratchCleanup = { dirs: 0, bytes: 0, failed: 0 };
+  for (const ent of entries) {
+    if (!ent.name.startsWith("sweeper-") || !ent.isDirectory()) continue;
+    const p = join(scratchRoot, ent.name);
+    const bytes = treeBytes(p, fs);
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+      cleaned.dirs++;
+      cleaned.bytes += bytes;
+    } catch (error) {
+      if (!isEnoent(error)) cleaned.failed++;
+    }
+  }
+  return cleaned;
+}
+
 /**
  * Download, extract, and load records + policy for `sha` inside a scoped scratch directory.
  * Uses `Effect.acquireRelease` + `Effect.scoped` for deterministic temp-dir removal and archive
  * stream cancellation on failure or interruption; a cleanup error takes precedence as in JS `finally`.
+ * First removes any `sweeper-*` trees a previous SIGKILLed invocation leaked into the scratch root.
  */
 export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
-  function* (gh: GitHubClient, sha: string, scratchDir?: string, fs: ScratchFs = nodeFs) {
-    const dir = join(scratchDir ?? tmpdir(), `sweeper-${sha}-${randomUUID()}`);
+  function* (
+    gh: GitHubClient,
+    sha: string,
+    scratchDir?: string,
+    fs: ScratchFs = nodeFs,
+    log?: (msg: string, data?: Record<string, unknown>) => void,
+  ) {
+    const root = scratchDir ?? tmpdir();
+    const cleaned = cleanupLeakedScratchDirs(root, fs);
+    if (cleaned.dirs > 0 || cleaned.failed > 0) log?.("sweeper.scratch_cleanup", { ...cleaned });
+    const dir = join(root, `sweeper-${sha}-${randomUUID()}`);
     let cleanupFailure: { readonly error: unknown } | undefined;
     const readExit = yield* Effect.scoped(
       Effect.gen(function* () {
@@ -244,7 +346,7 @@ export const loadMainArchiveEffect = Effect.fn("sweeper.loadMainArchive")(
               }),
               { interruptible: true },
             );
-            yield* extractTarGzEffect(archive.body, acquiredDir);
+            yield* extractTarGzEffect(archive.body, acquiredDir, undefined, shouldKeepSweeperPath);
             const issues: Issue[] = []; // malformed records are skipped, not fatal (CI rejects them at PR time)
             return yield* Effect.try({
               try: () => ({ sha, repo: loadRepo(acquiredDir, issues), policy: loadPolicy(acquiredDir) }),
@@ -278,7 +380,7 @@ export function makeSweeperHandlerEffect(env: Record<string, string | undefined>
           try: () => gh.getBranchSha(branch),
           catch: (error) => error,
         }));
-    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir, ports.fs);
+    return yield* loadMainArchiveEffect(gh, sha, ports.scratchDir, ports.fs, (msg, data) => log.info(msg, data));
   });
 
   return Effect.fn("sweeper.invoke")(function* (

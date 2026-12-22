@@ -24,11 +24,14 @@ EnvironmentFile=/etc/shrincs/train.env
 ExecStart=/opt/shrincs-train/current/bin/bun /opt/shrincs-train/current/app/train.js
 Restart=always
 RestartSec=5
-MemoryMax=2500M
+# 4400M: OOM-killed 4 times on 2026-12-17 at 2500M while materializing large batch trees (now streamed) and running
+# git/GraphQL work; production ran on a manual 4.4G drop-in. Host has 8 GiB RAM shared with the checker.
+MemoryMax=4400M
 TasksMax=512
 LimitNOFILE=65536
-# 0002: batch trees (setgid shrincs-work) and the deps cache must be readable, and the trees writable, by the checker.
-UMask=0002
+# 0022: batch trees are staged in 0700 staging/ and published atomically into 0750 work/; materialize() explicitly
+# grants group shrincs-work write access only on batch-<sha12>/node_modules (0770) for Vitest caches.
+UMask=0022
 
 # Hardening
 NoNewPrivileges=yes

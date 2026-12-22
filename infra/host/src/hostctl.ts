@@ -1,30 +1,22 @@
-// Host helper for the API host, bundled into app/hostctl.js and run by the shipped Bun binary from systemd units:
+// Host helper for the API host, bundled into app/hostctl.js and run by the shipped Bun binary from systemd units: what has to talk to AWS.
 //   hostctl fetch-secrets --out /run/shrincs/api-secrets.env   (shrincs-api.service ExecStartPre)
 //   hostctl snapshot                                          (shrincs-snapshot.service, every 15 min)
 //   hostctl export                                            (shrincs-export.service, every 15 min)
-//   hostctl control <action> --reason <text> [key=value ...]  operator controls over AWS SSM (ADR 0030)
-//   hostctl controls                                          the controls listing (private; prints JSON)
-//   hostctl auto-review status|backfill|retry|confirm|clear          automatic AI review (ADR 0035)
+// `export` lets the API's own program write the files (`bin/shrincs-api ctl export`) and uploads them. The operator commands are
+// `shrincs-api ctl` too (shrincs-admin). Nothing here knows the API's rules or tables.
 // Configuration comes from /etc/shrincs/api.env (see infra/host/README.md).
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { dirname, join } from "node:path";
-import { Writable } from "node:stream";
+import { dirname, join, resolve } from "node:path";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdCompress } from "node:zlib";
 import * as Effect from "effect/Effect";
-import { defaultConfig, makeCtx } from "../../../api/src/context.ts";
-import type { GitHubClient } from "../../../api/src/github.ts";
-import { openDb } from "../../../api/src/db.ts";
-import { exportData, type ManifestFile } from "../../../api/src/snapshot.ts";
-import { listControls, operatorControl, OPERATOR_ACTOR_RE } from "../../../api/src/ops.ts";
-import { randomUUID } from "node:crypto";
-import { systemClock } from "../../../api/src/util.ts";
-import { bootContentRoot } from "../../../api/src/contentsync.ts";
-import { autoReviewEnabled, autoReviewStatus, backfill, clearDesignation, confirmDesignation, proverVerified, retryFailed } from "../../../api/src/autoreview.ts";
-import { loadRepo } from "../../../checker/src/loader.ts";
-import { getCredentials, getSecretValue, realFetch, s3Put, type AwsCtx, type Fetch } from "./aws.ts";
+import { getCredentials, getSecretValue, proxyFor, realFetch, s3ObjectUrl, s3Put, type AwsCtx, type Fetch, type PutOptions } from "./aws.ts";
 import { REQUIRED_SECRETS, parseSecretArns, renderSecretsEnv } from "./envfile.ts";
+import { sign } from "./sigv4.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -51,7 +43,8 @@ export async function fetchSecrets(env: Env, f: Fetch, out: string, sleep: Sleep
   const names = pairs.map(([n]) => n);
   const missing = REQUIRED_SECRETS.filter((r) => !names.includes(r));
   if (missing.length) throw new Error(`SECRET_ARNS lacks ${missing.join(", ")}`);
-  if (!out.startsWith("/run/") && !out.startsWith("/dev/shm/") && env.SHRINCS_ALLOW_DISK_SECRETS !== "1") {
+  const resolvedOut = resolve(out);
+  if (!resolvedOut.startsWith("/run/") && !resolvedOut.startsWith("/dev/shm/") && env.SHRINCS_ALLOW_DISK_SECRETS !== "1") {
     throw new Error(`refusing to write secrets outside tmpfs (/run, /dev/shm): ${out}`);
   }
   // On first boot the egress proxy (or IMDS credentials) may not be ready yet: retry with backoff.
@@ -85,10 +78,10 @@ export async function fetchSecrets(env: Env, f: Fetch, out: string, sleep: Sleep
     return batch.success;
   }));
   const text = renderSecretsEnv(values);
-  mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
-  const tmp = `${out}.tmp`;
+  mkdirSync(dirname(resolvedOut), { recursive: true, mode: 0o700 });
+  const tmp = `${resolvedOut}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
-  renameSync(tmp, out);
+  renameSync(tmp, resolvedOut);
   return names;
 }
 
@@ -105,12 +98,17 @@ export function retainUntil(now: Date, lockDays: number): Date {
 }
 
 const SAFE_PATH = /^\/[A-Za-z0-9._/-]+$/;
-const SNAPSHOT_TMP_FILE = /^snapshot-.*\.sqlite(?:-(?:journal|wal|shm))?$/;
+const SNAPSHOT_TMP_FILE = /^snapshot-.*\.sqlite(?:-(?:journal|wal|shm)|\.zst)?$/;
 
-function removeSnapshotFiles(tmpPath: string): void {
+function removeUncompressedSnapshotFiles(tmpPath: string): void {
   for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     rmSync(`${tmpPath}${suffix}`, { force: true });
   }
+}
+
+function removeSnapshotFiles(tmpPath: string): void {
+  removeUncompressedSnapshotFiles(tmpPath);
+  rmSync(`${tmpPath}.zst`, { force: true });
 }
 
 /** Sweep leftover snapshot scratch files from prior OOM-killed or failed runs. */
@@ -126,26 +124,41 @@ export function cleanSnapshotTmp(tmpDir: string): number {
   return removed;
 }
 
-async function compressFileZstd(path: string): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  await pipeline(
-    createReadStream(path),
-    createZstdCompress(),
-    new Writable({
-      write(chunk: Buffer, _encoding, callback) {
-        chunks.push(chunk);
-        callback();
-      },
-    }),
-  );
-  return Buffer.concat(chunks);
+export interface CompressedSnapshot {
+  zstPath: string;
+  bytes: number;
+  md5Base64: string;
+  sha256Hex: string;
 }
 
-/** `VACUUM INTO` an atomic copy, check it, stream-compress with zstd, and always remove scratch files. */
-export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buffer> {
+/** Stream-compress `srcPath` with zstd directly to `dstPath` in O(1) memory while computing MD5 and SHA-256. */
+export async function compressFileZstd(srcPath: string, dstPath: string): Promise<CompressedSnapshot> {
+  const md5 = createHash("md5");
+  const sha256 = createHash("sha256");
+  let bytes = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length;
+      md5.update(chunk);
+      sha256.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  await pipeline(createReadStream(srcPath), createZstdCompress(), meter, createWriteStream(dstPath, { mode: 0o600 }));
+  return {
+    zstPath: dstPath,
+    bytes,
+    md5Base64: md5.digest("base64"),
+    sha256Hex: sha256.digest("hex"),
+  };
+}
+
+/** `VACUUM INTO` an atomic copy, check it, stream-compress to `<tmpPath>.zst`, and remove the uncompressed copy. */
+export async function makeSnapshotFile(dbPath: string, tmpPath: string): Promise<CompressedSnapshot> {
   if (!SAFE_PATH.test(tmpPath)) throw new Error(`unsafe snapshot path ${tmpPath}`);
   removeSnapshotFiles(tmpPath);
   mkdirSync(dirname(tmpPath), { recursive: true });
+  const zstPath = `${tmpPath}.zst`;
   try {
     const db = new DatabaseSync(dbPath);
     try {
@@ -161,212 +174,208 @@ export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buf
     } finally {
       check.close();
     }
-    return await compressFileZstd(tmpPath);
+    return await compressFileZstd(tmpPath, zstPath);
+  } catch (err) {
+    rmSync(zstPath, { force: true });
+    throw err;
   } finally {
-    removeSnapshotFiles(tmpPath);
+    removeUncompressedSnapshotFiles(tmpPath);
   }
 }
 
-export async function snapshot(env: Env, f: Fetch, now = new Date()): Promise<string> {
+/** `VACUUM INTO` an atomic copy, check it, stream-compress with zstd, and always remove scratch files. */
+export async function makeSnapshot(dbPath: string, tmpPath: string): Promise<Buffer> {
+  const compressed = await makeSnapshotFile(dbPath, tmpPath);
+  try {
+    return readFileSync(compressed.zstPath);
+  } finally {
+    rmSync(compressed.zstPath, { force: true });
+  }
+}
+
+/** Stream a compressed snapshot file directly from disk to S3 with SigV4 and Object Lock headers (O(1) RAM). */
+export async function s3PutFile(
+  a: AwsCtx,
+  env: Env,
+  bucket: string,
+  key: string,
+  compressed: CompressedSnapshot,
+  o: PutOptions = {},
+  transport: typeof fetch = fetch,
+): Promise<void> {
+  const url = s3ObjectUrl(bucket, a.region, key);
+  const headers: Record<string, string> = {
+    "content-type": o.contentType ?? "application/octet-stream",
+    "content-length": String(compressed.bytes),
+    "content-md5": compressed.md5Base64,
+  };
+  if (o.cacheControl) headers["cache-control"] = o.cacheControl;
+  if (o.lock) {
+    headers["x-amz-object-lock-mode"] = o.lock.mode;
+    headers["x-amz-object-lock-retain-until-date"] = o.lock.retainUntil.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  if (o.ifNoneMatch) headers["if-none-match"] = "*";
+  const signed = sign({
+    method: "PUT",
+    url,
+    headers,
+    payloadHash: compressed.sha256Hex,
+    region: a.region,
+    service: "s3",
+    credentials: a.credentials,
+    date: (a.now ?? (() => new Date()))(),
+  });
+  const proxy = proxyFor(url, env);
+  const res = await transport(url, {
+    method: "PUT",
+    headers: signed,
+    body: Readable.toWeb(createReadStream(compressed.zstPath)) as never,
+    duplex: "half",
+    signal: AbortSignal.timeout(300_000),
+    ...(proxy ? { proxy } : {}),
+  } as RequestInit);
+  if (res.status !== 200) throw new Error(`s3 PUT s3://${bucket}/${key}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
+}
+
+export async function snapshot(
+  env: Env,
+  f: Fetch,
+  now = new Date(),
+  opts: { streamUpload?: boolean; transport?: typeof fetch } = {},
+): Promise<string> {
   const dbPath = req(env, "DB_PATH");
   const bucket = req(env, "BACKUP_BUCKET");
   const lockDays = Number(env.SNAPSHOT_LOCK_DAYS ?? 30);
   if (!Number.isInteger(lockDays) || lockDays < 1) throw new Error("SNAPSHOT_LOCK_DAYS must be a positive integer");
   const tmpDir = join(dirname(dbPath), "tmp");
   cleanSnapshotTmp(tmpDir);
-  const body = await makeSnapshot(dbPath, join(tmpDir, `snapshot-${now.getTime()}.sqlite`));
+  const compressed = await makeSnapshotFile(dbPath, join(tmpDir, `snapshot-${now.getTime()}.sqlite`));
   const key = snapshotKey(now);
-  await s3Put(await aws(env, f), bucket, key, body, {
-    contentType: "application/zstd", lock: { mode: "GOVERNANCE", retainUntil: retainUntil(now, lockDays) }, ifNoneMatch: true,
-  });
+  const putOpts: PutOptions = {
+    contentType: "application/zstd",
+    lock: { mode: "GOVERNANCE", retainUntil: retainUntil(now, lockDays) },
+    ifNoneMatch: true,
+  };
+  try {
+    const a = await aws(env, f);
+    if (opts.streamUpload) {
+      await s3PutFile(a, env, bucket, key, compressed, putOpts, opts.transport);
+    } else {
+      await s3Put(a, bucket, key, readFileSync(compressed.zstPath), putOpts);
+    }
+  } finally {
+    rmSync(compressed.zstPath, { force: true });
+  }
   return `s3://${bucket}/${key}`;
 }
 
 // ---- data export ---------------------------------------------------------------------------------------
+
+/** One entry of `files` in api-manifest.json, as far as the upload needs it. */
+export interface ManifestFile {
+  path: string;
+  sha256: string;
+  bytes: number;
+}
 
 /** Content-addressed files not uploaded yet (the manifest itself is always uploaded last). */
 export function planUploads(files: ManifestFile[], uploaded: Set<string>): ManifestFile[] {
   return files.filter((f) => !uploaded.has(f.path));
 }
 
-export function exportCtx(env: Env) {
-  // The newer of the release content and the content synced from main (ADR 0031), as the API itself boots.
-  const contentRoot = env.CONTENT_SYNC === "0" ? req(env, "CONTENT_ROOT") : bootContentRoot(req(env, "CONTENT_ROOT"), env.CONTENT_STATE_DIR ?? "/var/lib/shrincs/content").root;
-  const project = JSON.parse(readFileSync(join(contentRoot, "config", "project.json"), "utf8")) as { siteOrigin: string; apiBase: string; protocolVersion: string; contentRepo: string; minisignPubkey?: string | null };
-  const siteOrigin = env.SITE_ORIGIN ?? project.siteOrigin;
-  const config = defaultConfig({
-    siteOrigin,
-    apiBase: env.API_BASE ?? `${siteOrigin}/api/v1`,
-    protocolVersion: env.PROTOCOL_VERSION ?? project.protocolVersion,
-    contentRepo: env.CONTENT_REPO ?? project.contentRepo,
-    jobQuotaPerDay: Number(env.JOB_QUOTA_PER_DAY ?? 5),
-    minisignPubkey: env.MINISIGN_PUBKEY ?? project.minisignPubkey ?? null,
-  });
-  // Export and the operator controls never use GitHub or the API secrets.
-  const unused = "export-does-not-use-secrets";
-  return makeCtx({
-    db: openDb(req(env, "DB_PATH")), clock: systemClock, github: {} as GitHubClient, repoRoot: contentRoot, config,
-    secrets: { internalHmacKey: unused, addressHashKey: unused, botRequestKey: unused },
-    // Operator commands re-settle the ledger. They must apply the same review gate as the API they run beside.
-    autoReviewGate: autoReviewEnabled(env) !== null,
-  });
+/** Lets the API write api-manifest.json and its files into `dir`. Its messages go to the journal. */
+export type WriteExport = (env: Env, dir: string) => void;
+const runExport: WriteExport = (env, dir) => {
+  // app/hostctl.js and bin/shrincs-api are of one release, also while another one is being installed.
+  const r = spawnSync(join(import.meta.dirname, "..", "bin", "shrincs-api"), ["ctl", "export", "--dir", dir], { env: env as NodeJS.ProcessEnv, stdio: ["ignore", "inherit", "inherit"] });
+  if (r.error) throw r.error;
+  if (r.status !== 0) throw new Error(`shrincs-api ctl export failed (${r.status ?? r.signal})`);
+};
+
+/** The files that the manifest names. Their paths become paths in the bucket and on the disk. */
+function readManifest(dir: string): ManifestFile[] {
+  const { files } = JSON.parse(readFileSync(join(dir, "api-manifest.json"), "utf8")) as { files?: ManifestFile[] };
+  if (
+    !Array.isArray(files)
+    || files.length === 0
+    || files.some(
+      (f) =>
+        !/^api\/[a-z-]+-[0-9a-f]{64}\.json$/.test(f?.path)
+        || typeof f?.sha256 !== "string"
+        || !/^[0-9a-f]{64}$/.test(f.sha256)
+        || typeof f?.bytes !== "number"
+        || !Number.isInteger(f.bytes)
+        || f.bytes < 0,
+    )
+  ) {
+    throw new Error("api-manifest.json: unexpected files");
+  }
+  return files;
 }
 
-export async function exportAndUpload(env: Env, f: Fetch): Promise<{ uploaded: number; manifest: string }> {
+/** Atomic same-directory JSON write (`<path>.tmp.<pid>` + `renameSync`) so crashes never corrupt `.uploaded.json` (#62221). */
+function writeJsonAtomic(path: string, value: unknown): void {
+  const tmp = `${path}.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value));
+    renameSync(tmp, path);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup errors */ }
+    throw err;
+  }
+}
+
+export async function exportAndUpload(env: Env, f: Fetch, write: WriteExport = runExport): Promise<{ uploaded: number; manifest: string }> {
   const dir = env.EXPORT_DIR ?? "/var/lib/shrincs/export";
   const bucket = req(env, "SITE_BUCKET");
-  const ctx = exportCtx(env);
-  let files: ManifestFile[];
-  try {
-    files = exportData(ctx, dir).files;
-  } finally {
-    ctx.db.close();
-  }
+  write(env, dir);
+  const files = readManifest(dir);
   const statePath = join(dir, ".uploaded.json");
   const uploaded = new Set<string>(existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as string[]) : []);
   const a = await aws(env, f);
   const todo = planUploads(files, uploaded);
-  const put = (path: string, cacheControl: string) => Effect.tryPromise({
-    try: () => s3Put(a, bucket, `data/${path}`, readFileSync(join(dir, path)), { contentType: "application/json", cacheControl }),
+  const putSegment = (file: ManifestFile) => Effect.tryPromise({
+    try: async () => {
+      const body = readFileSync(join(dir, file.path));
+      if (body.byteLength !== file.bytes) {
+        throw new Error(`export integrity mismatch for ${file.path}: expected ${file.bytes} bytes, got ${body.byteLength}`);
+      }
+      const actualSha = createHash("sha256").update(body).digest("hex");
+      if (actualSha !== file.sha256) {
+        throw new Error(`export integrity mismatch for ${file.path}: expected sha256 ${file.sha256}, got ${actualSha}`);
+      }
+      try {
+        await s3Put(a, bucket, `data/${file.path}`, body, { contentType: "application/json", cacheControl: "public, max-age=31536000, immutable", ifNoneMatch: true });
+      } catch (err) {
+        // Immutable content-addressed segments already uploaded return 412 under If-None-Match: *.
+        if (err instanceof Error && /HTTP 412\b/.test(err.message)) return;
+        throw err;
+      }
+    },
+    catch: (cause) => cause,
+  });
+  const putManifest = () => Effect.tryPromise({
+    try: () => s3Put(a, bucket, "data/api-manifest.json", readFileSync(join(dir, "api-manifest.json")), { contentType: "application/json", cacheControl: "public, max-age=60" }),
     catch: (cause) => cause,
   });
   const checkpoint = (path: string) => Effect.try({
     try: () => {
       uploaded.add(path);
-      writeFileSync(statePath, JSON.stringify([...uploaded].sort()));
+      writeJsonAtomic(statePath, [...uploaded].sort());
     },
     catch: (cause) => cause,
   });
   const segments = Effect.forEach(
     todo,
-    ({ path }) => Effect.andThen(put(path, "public, max-age=31536000, immutable"), checkpoint(path)),
+    (file) => Effect.andThen(putSegment(file), checkpoint(file.path)),
     { concurrency: 1, discard: true },
   );
-  await Effect.runPromise(Effect.andThen(segments, put("api-manifest.json", "public, max-age=60")));
-  // Keep only what the current manifest references locally (old status/tasks segments accumulate otherwise).
+  await Effect.runPromise(Effect.andThen(segments, putManifest()));
+  // Keep only what the current manifest references locally (old status/tasks segments and stale temp files accumulate otherwise).
   const keep = new Set(files.map((x) => x.path));
   for (const n of readdirSync(join(dir, "api"))) if (!keep.has(`api/${n}`)) rmSync(join(dir, "api", n), { force: true });
-  writeFileSync(statePath, JSON.stringify([...uploaded].filter((p) => keep.has(p)).sort()));
+  writeJsonAtomic(statePath, [...uploaded].filter((p) => keep.has(p)).sort());
   return { uploaded: todo.length, manifest: `s3://${bucket}/data/api-manifest.json` };
-}
-
-// ---- operator controls (ADR 0030) ----------------------------------------------------------------------
-
-/**
- * Parse `control <action> --reason <text> [--operator <name>] [--body <json>] [key=value ...]` into the same body as
- * POST /api/v1/admin/control. A value that parses as JSON (numbers, arrays, true/false) is used as such; anything else
- * is a string. `--body` gives the whole body as JSON; flags and pairs override its fields.
- */
-export function parseControlArgs(args: string[]): { actor: string; body: Record<string, unknown> } {
-  let body: Record<string, unknown> = {};
-  let actor = "operator:ssm";
-  const pairs: [string, unknown][] = [];
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]!;
-    const next = () => {
-      const v = args[++i];
-      if (v === undefined) throw new Error(`${a} needs a value`);
-      return v;
-    };
-    if (a === "--reason") pairs.push(["reason", next()]);
-    else if (a === "--operator") actor = `operator:${next()}`;
-    else if (a === "--body") {
-      const parsed = JSON.parse(next()) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("--body must be a JSON object");
-      body = parsed as Record<string, unknown>;
-    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a}`);
-    else if (a.includes("=")) {
-      const k = a.slice(0, a.indexOf("="));
-      const raw = a.slice(a.indexOf("=") + 1);
-      if (!/^[a-z_]+$/.test(k)) throw new Error(`bad key ${k}`);
-      let v: unknown = raw;
-      try {
-        v = JSON.parse(raw);
-      } catch {
-        // a plain string
-      }
-      pairs.push([k, v]);
-    } else if (body.action === undefined && !pairs.some(([k]) => k === "action")) pairs.push(["action", a]);
-    else throw new Error(`unexpected argument ${a}`);
-  }
-  for (const [k, v] of pairs) body[k] = v;
-  if (!OPERATOR_ACTOR_RE.test(actor)) throw new Error("--operator: lower-case letters, digits and dashes");
-  return { actor, body };
-}
-
-export function runControl(env: Env, args: string[]): Record<string, unknown> {
-  const { actor, body } = parseControlArgs(args);
-  const ctx = exportCtx(env);
-  try {
-    return operatorControl(ctx, actor, body, `op-${randomUUID()}`);
-  } finally {
-    ctx.db.close();
-  }
-}
-
-export function runControls(env: Env): Record<string, unknown> {
-  const ctx = exportCtx(env);
-  try {
-    return listControls(ctx);
-  } finally {
-    ctx.db.close();
-  }
-}
-
-// ---- automatic AI review (ADR 0035) --------------------------------------------------------------------
-
-/**
- * `auto-review status | backfill [--kind finding|object] [--dry-run] | retry [--object <ID>] [--dry-run] | confirm <ID> --reason <text> | clear <ID> --reason <text>
- *  | prover-verified <FND> --evidence <text>` (prover rule: a compiling proof development the verifier agrees is valid)
- * [--operator <name>]. Writes go to the API DB directly (the API's 30 s sweep dispatches queued jobs).
- */
-export function runAutoReview(env: Env, args: string[]): Record<string, unknown> {
-  const [sub, ...rest] = args;
-  const flag = (n: string) => {
-    const i = rest.indexOf(n);
-    return i >= 0 ? rest[i + 1] : undefined;
-  };
-  const operator = flag("--operator");
-  if (operator !== undefined && !/^[a-z0-9][a-z0-9-]{0,38}$/.test(operator)) throw new Error("--operator must be a short lowercase name");
-  const actor = `operator:${operator ?? "ssm"}`;
-  const ctx = exportCtx(env);
-  try {
-    ctx.repo = loadRepo(ctx.repoRoot);
-    const rid = `op-${randomUUID()}`;
-    switch (sub) {
-      case "status":
-        return autoReviewStatus(ctx, env);
-      case "retry": {
-        const object = flag("--object");
-        if (rest.includes("--object") && (!object || object.startsWith("--"))) throw new Error("--object <ID>");
-        return retryFailed(ctx, { ...(object ? { object } : {}), dryRun: rest.includes("--dry-run") }, actor, rid);
-      }
-      case "backfill": {
-        const kind = flag("--kind");
-        if (kind !== undefined && kind !== "finding" && kind !== "object") throw new Error("--kind must be finding or object");
-        return backfill(ctx, { ...(kind ? { kind } : {}), dryRun: rest.includes("--dry-run") }, actor, rid);
-      }
-      case "confirm":
-      case "clear": {
-        const id = rest[0];
-        const reason = flag("--reason");
-        if (!id || id.startsWith("--")) throw new Error(`auto-review ${sub} <ID> --reason <text>`);
-        if (!reason) throw new Error("--reason is required");
-        return sub === "confirm" ? confirmDesignation(ctx, id, actor, reason, rid) : clearDesignation(ctx, id, actor, reason, rid);
-      }
-      case "prover-verified": {
-        const id = rest[0];
-        const evidence = flag("--evidence");
-        if (!id || id.startsWith("--")) throw new Error("auto-review prover-verified <FND-…> --evidence <text>");
-        if (!evidence) throw new Error("--evidence is required (proof development, compiling CI run, verifier verdict)");
-        return proverVerified(ctx, id, actor, evidence, rid);
-      }
-      default:
-        throw new Error("usage: hostctl auto-review status | backfill [--kind finding|object] [--dry-run] | retry [--object <ID>] [--dry-run] | confirm <ID> --reason <text> | clear <ID> --reason <text> | prover-verified <FND> --evidence <text>");
-    }
-  } finally {
-    ctx.db.close();
-  }
 }
 
 // ---- CLI -----------------------------------------------------------------------------------------------
@@ -384,24 +393,15 @@ export async function main(argv: string[], env: Env = process.env): Promise<void
       return;
     }
     case "snapshot":
-      console.log(`snapshot uploaded to ${await snapshot(env, f)}`);
+      console.log(`snapshot uploaded to ${await snapshot(env, f, new Date(), { streamUpload: true })}`);
       return;
     case "export": {
       const r = await exportAndUpload(env, f);
       console.log(`export: ${r.uploaded} new files, manifest ${r.manifest}`);
       return;
     }
-    case "control":
-      console.log(JSON.stringify(runControl(env, rest), null, 2));
-      return;
-    case "controls":
-      console.log(JSON.stringify(runControls(env), null, 2));
-      return;
-    case "auto-review":
-      console.log(JSON.stringify(runAutoReview(env, rest), null, 2));
-      return;
     default:
-      throw new Error("usage: hostctl fetch-secrets [--out <path>] | snapshot | export | control <action> --reason <text> [key=value ...] | controls");
+      throw new Error("usage: hostctl fetch-secrets [--out <path>] | snapshot | export");
   }
 }
 

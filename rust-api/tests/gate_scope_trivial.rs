@@ -10,6 +10,7 @@ use shrincs_api::{
         finding_scope::{FindingScopeOpts, check_finding_record_scope},
         model::{FindingBundle, RecordFile},
         points::{OutcomePointsOptions, PaidSoFar, PointsHistory, points_for_outcomes},
+        policy::Policy,
         pr::parse_branch,
         schema::validate_record,
     },
@@ -282,6 +283,14 @@ fn finding_scope_rules_and_validate_draft_parity() {
     let issues = check_finding_record_scope("findings/FND-099901/finding.md", &contrib_p2mr, FindingScopeOpts { policy: Some(&policy), ..Default::default() }).unwrap();
     assert!(issues.is_empty(), "contrib/p2mr/ should pass: {issues:?}");
 
+    // `.` matches no line end of JavaScript, so this names no net-node record.
+    let mut odd = contrib_p2mr.clone();
+    odd["targets"] = json!(["COD-net-node-\u{2028}"]);
+    odd["links"] = json!([]);
+    odd["pins"] = json!([{ "pin": "PIN-R4-bip", "path": "impl/a.py" }]);
+    let issues = check_finding_record_scope("findings/FND-099901/finding.md", &odd, FindingScopeOpts { policy: Some(&policy), ..Default::default() }).unwrap();
+    assert!(issues.is_empty(), "{issues:?}");
+
     let rpc_unpinned = json!({
         "id": "FND-099902",
         "title": "SHRINCS mempool RPC check",
@@ -473,4 +482,447 @@ fn finding_scope_mixed_net_node_and_wallet_targets() {
         json!([]),
     );
     assert!(scope_rules(&mixed_upgrade).is_empty(), "{:?}", scope_rules(&mixed_upgrade));
+}
+
+#[test]
+fn finding_scope_core_library_policy_and_graveyard_qt() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let branch = parse_branch("t/TASK-000001/7/FND-090001").unwrap();
+    let rules = |path: &str, data: &Value, p: &Policy| -> Vec<String> {
+        check_finding_record_scope(path, data, FindingScopeOpts { branch: Some(&branch), policy: Some(p), ..Default::default() })
+            .unwrap()
+            .into_iter()
+            .map(|i| i.rule)
+            .collect()
+    };
+    let finding = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "FND-090001",
+            "task": "TASK-000001",
+            "finding_type": "impl-bug",
+            "claimed_severity": "low",
+            "title": "Sorted multisig key order differs for uncompressed keys",
+            "summary": "Key comparison uses the compressed form.",
+            "claim": "The sorted order differs from the serialized-byte order.",
+            "links": [],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+
+    // #50963: core-library targets come from policy/strata.yaml core_library_pin_keys.
+    let miniscript = finding(json!({
+        "targets": ["IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-miniscript", "path": "src/miniscript/astelem.rs", "symbol": "Terminal::Multi::encode" }],
+        "links": [{ "type": "cites", "target": "IMP-net-node" }],
+    }));
+    assert!(rules("findings/FND-090001/finding.md", &miniscript, &policy).is_empty());
+
+    let configured = Policy(json!({ "strata": { "core_library_pin_keys": ["net-wallet"] } }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &miniscript, &configured),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    let mixed = finding(json!({
+        "targets": ["IMP-net-node", "IMP-net-miniscript"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/validation.cpp" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &mixed, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // Intentional path distinction: interpreter.cpp is a shared modified path that still needs prose nexus.
+    let interpreter = finding(json!({
+        "targets": ["IMP-net-node"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/interpreter.cpp", "symbol": "EvalScript" }],
+    }));
+    assert_eq!(
+        rules("findings/FND-090001/finding.md", &interpreter, &policy),
+        vec!["finding.out-of-scope-generic-node"],
+    );
+
+    // #51237: pin-less IMP-net-node findings are rejected on task leases even with P2MR prose.
+    let pinless = json!({
+        "id": "FND-090001",
+        "type": "finding",
+        "baseline": "R4",
+        "task": "TASK-000001",
+        "lease": "LSE-000007",
+        "finding_type": "impl-bug",
+        "claimed_severity": "low",
+        "title": "P2MR control block length is not bounded",
+        "summary": "P2MR spends accept long control blocks.",
+        "claim": "The P2MR control block check differs.",
+        "targets": ["IMP-net-node"],
+        "pins": [],
+        "links": [],
+    });
+    assert_eq!(rules("findings/FND-090001/finding.md", &pinless, &policy), vec!["finding.pin-required"]);
+
+    // #51237: the Qt rule reaches graveyard records; finding-only rules stay findings-only.
+    let graveyard_branch = parse_branch("t/TASK-000001/7").unwrap();
+    let graveyard_rules = |data: &Value| -> Vec<String> {
+        check_finding_record_scope(
+            "graveyard/GRV-090001.md",
+            data,
+            FindingScopeOpts { branch: Some(&graveyard_branch), policy: Some(&policy), ..Default::default() },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|i| i.rule)
+        .collect()
+    };
+    let graveyard = |extra: Value| -> Value {
+        let mut base = json!({
+            "id": "GRV-090001",
+            "type": "graveyard",
+            "kind": "null-result",
+            "task": "TASK-000001",
+            "lease": "LSE-000007",
+            "subject": "IMP-net-node",
+            "reason_code": "claim-survived",
+            "title": "WalletModel fee display holds",
+            "summary": "bitcoin-qt QDialog path in src/qt/walletmodel.cpp",
+            "what_was_tried": "Read the pin.",
+            "where_it_broke": "Held.",
+            "links": [{ "type": "about", "target": "IMP-net-node" }],
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/qt/walletmodel.cpp" }],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+        base
+    };
+    assert_eq!(graveyard_rules(&graveyard(json!({}))), vec!["finding.out-of-scope-qt"]);
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [],
+        }))),
+        Vec::<String>::new(),
+    );
+    assert_eq!(
+        graveyard_rules(&graveyard(json!({
+            "title": "P2MR control block check holds",
+            "summary": "P2MR spend validation rejects long control blocks.",
+            "pins": [{ "pin": "PIN-R4-net-node", "path": "src/script/p2mr.cpp" }],
+        }))),
+        Vec::<String>::new(),
+    );
+}
+
+#[test]
+fn needs_info_designation_falls_back_after_the_policy_window_with_unanimous_reviews() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let id = "FND-900077";
+    let finding = finding_record(id, "low", 10);
+    let reviews = vec![
+        review_record("REV-900701", id, 21, "valid", "2026-12-13"),
+        review_record("REV-900702", id, 22, "valid", "2026-12-13"),
+    ];
+    let bundle = FindingBundle { dir: format!("findings/{id}"), finding, reviews, decisions: vec![], withdrawal: None, evidence: vec![] };
+    let base = test_dctx(policy.clone(), None);
+    let with_des = |hours_ago: i64| DeriveContext {
+        require_final_auto_review: true,
+        designation: Some(Rc::new(move |_: &str| Ok(Some(Designation {
+            object: id.into(), verdict: "needs-info".into(), effect: "decides".into(), confirmed: false,
+            at: js::iso(common::NOW - hours_ago * 3_600_000), ..Default::default()
+        })))),
+        ..base.clone()
+    };
+    // Fresh needs-info still stalls.
+    assert_eq!(derive_finding(&bundle, &with_des(1)).unwrap().state, "in-review");
+    // After the 24-hour window, unanimous counted reviews apply the normal quorum rule.
+    let out = derive_finding(&bundle, &with_des(25)).unwrap();
+    assert_eq!(out.state, "accepted");
+    assert_eq!(out.designation.as_ref().unwrap()["verdict"], "needs-info");
+    assert_eq!(out.designation.as_ref().unwrap()["applied"], false);
+    assert!(out.explanation.contains("after 24 hours with unanimous counted reviews"), "{}", out.explanation);
+}
+
+#[test]
+fn node_only_pins_with_core_library_target_and_imn_link_source_type() {
+    let env = Env::new();
+    let policy = env.app.content.read().policy.clone();
+    let branch = parse_branch("t/TASK-000001/7/FND-090001").unwrap();
+    let generic = |targets: Value, pins: Value| {
+        check_finding_record_scope(
+            "findings/FND-090001/finding.md",
+            &json!({
+                "id": "FND-090001",
+                "task": "TASK-000001",
+                "finding_type": "impl-bug",
+                "claimed_severity": "low",
+                "title": "CWallet coin selection rounds the fee down",
+                "summary": "Legacy wallet fee rounding in upstream code.",
+                "claim": "The wallet rounds the fee down by one unit.",
+                "targets": targets,
+                "pins": pins,
+                "links": [],
+            }),
+            FindingScopeOpts { branch: Some(&branch), policy: Some(&policy), ..Default::default() },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|i| i.rule)
+        .collect::<Vec<_>>()
+    };
+    let node_pin = json!({ "pin": "PIN-R4-net-node", "path": "src/wallet/spend.cpp" });
+    let wallet_pin = json!({ "pin": "PIN-R4-net-wallet", "path": "crates/wallet/src/psbt/mod.rs" });
+    assert!(generic(json!(["IMP-net-wallet"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["COD-net-wallet-state"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["IMP-net-miniscript"]), json!([node_pin])).contains(&"finding.out-of-scope-generic-node".to_string()));
+    assert!(generic(json!(["IMP-net-wallet"]), json!([wallet_pin, node_pin])).is_empty());
+
+    // #57933: amendment mode must not double-suppress Rule B2 when Rule B1 is suppressed.
+    let rpc_only = json!({
+        "id": "FND-090001",
+        "title": "getpeerinfo omits a field for P2MR peers",
+        "summary": "The peer listing drops a field. P2MR relay is unaffected.",
+        "claim": "In shrincsnet/bitcoin-dev, getpeerinfo omits the field.",
+        "targets": ["IMP-net-node"],
+        "pins": [{ "pin": "PIN-R4-net-node", "path": "src/rpc/net.cpp" }],
+    });
+    let rpc_amend = check_finding_record_scope(
+        "findings/FND-090001/finding.md",
+        &rpc_only,
+        FindingScopeOpts { policy: Some(&policy), amendment: true, ..Default::default() },
+    )
+    .unwrap();
+    assert!(rpc_amend.iter().any(|i| i.rule == "finding.out-of-scope-generic-node"), "{rpc_amend:?}");
+
+    // #62816: MCP validate_draft rejects disallowed source types linking about -> IMN-NNNNNN.
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let bad_imn_concept = concat!(
+        "---\n",
+        "id: CON-imn-bad\n",
+        "type: concept\n",
+        "title: Disallowed IMN about source\n",
+        "summary: A concept must not declare about -> IMN-000001.\n",
+        "authors: [9001]\n",
+        "agent: { tool: fixture-agent, model: acme/model-1, autonomy: supervised, operator_reviewed: true, protocol_version: \"0.3.10\", guardrail_encountered: false }\n",
+        "created: \"2026-12-16\"\n",
+        "updated: \"2026-12-16\"\n",
+        "baseline: R0\n",
+        "license: MIT\n",
+        "links:\n",
+        "  - type: about\n",
+        "    target: IMN-000001\n",
+        "---\n",
+        "Details.\n",
+    );
+    let out = call_tool(
+        &ctx,
+        "validate_draft",
+        Some(&json!({ "path": "graph/concepts/CON-imn-bad.md", "content": bad_imn_concept })),
+        &ToolCaller::default(),
+    )
+    .unwrap();
+    let parsed = js::parse(&out).unwrap();
+    assert!(
+        parsed["issues"].as_array().unwrap().iter().any(|i| i["rule"] == "link.type-mismatch"),
+        "concept about -> IMN-000001 must fail link.type-mismatch: {out}",
+    );
+}
+
+#[test]
+fn review_history_aligns_trivial_is_free_and_refreshes_on_overturn() {
+    use shrincs_api::{people::project_inputs, tasks::import_repo};
+
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    for (id, login) in [(10_i64, "finder"), (21, "rev_trivial1"), (22, "rev_trivial2"), (23, "rev_valid"), (24, "rev_dup")] {
+        ctx.db
+            .run(
+                "INSERT OR IGNORE INTO people (id, login, created_at, tier, updated_at) VALUES (?, ?, '2026-01-01T00:00:00Z', 'T2', '2026-12-20T00:00:00Z')",
+                rusqlite::params![id, login],
+            )
+            .unwrap();
+    }
+
+    // Seed a pre-existing stale `matched = 0` repo row for reviewer 23 on FND-910001 (simulating pre-points-12 history)
+    // and an explicit `source = 'outcome'` row on another finding that must stay untouched.
+    ctx.db
+        .run(
+            "INSERT INTO review_history (reviewer, author, subject, at, matched, violation, source) VALUES \
+             (23, 10, 'FND-910001', '2026-12-19', 0, 0, 'repo'), \
+             (23, 10, 'FND-910099', '2026-12-18', 1, 0, 'outcome')",
+            [],
+        )
+        .unwrap();
+
+    let make_repo = |decisions: Vec<Arc<RecordFile>>| {
+        let mut r = shrincs_api::checker::loader::load_repo(&common::fixture()).unwrap();
+        let mut dup_rev = (*review_record("REV-910004", "FND-910001", 24, "duplicate-of", "2026-12-19")).clone();
+        dup_rev.data["duplicate_of"] = json!("FND-000001");
+        r.findings.push(FindingBundle {
+            dir: "findings/FND-910001".into(),
+            finding: finding_record("FND-910001", "informational", 10),
+            reviews: vec![
+                review_record("REV-910001", "FND-910001", 21, "trivial", "2026-12-19"),
+                review_record("REV-910002", "FND-910001", 22, "trivial", "2026-12-19"),
+                review_record("REV-910003", "FND-910001", 23, "valid", "2026-12-19"),
+                Arc::new(dup_rev),
+            ],
+            decisions,
+            withdrawal: None,
+            evidence: vec![],
+        });
+        Arc::new(r)
+    };
+
+    // Apply decisive auto-review designation (`trivial`) so FND-910001 settles as `refuted` (`trivial_is_free`).
+    ctx.db
+        .run(
+            "INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at) \
+             VALUES ('FND-910001', 'finding', '', 'h1', 'trivial', NULL, 0.95, '[]', 'Non-actionable nit', 'test-model', 0, 'decides', '2026-12-19T12:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+    import_repo(&ctx, "req-1", "system:import", Some(make_repo(vec![])), false).unwrap();
+
+    let matched_of = |rev: i64, subj: &str| -> Option<i64> {
+        ctx.db
+            .get("SELECT matched FROM review_history WHERE reviewer = ? AND subject = ?", rusqlite::params![rev, subj])
+            .unwrap()
+            .flatten()
+    };
+    // Trivial voters match (Some(1)); non-penalized `valid` and `duplicate-of` voters on trivial_is_free are NULL (self-healed from 0!).
+    assert_eq!(matched_of(21, "FND-910001"), Some(1));
+    assert_eq!(matched_of(22, "FND-910001"), Some(1));
+    assert_eq!(matched_of(23, "FND-910001"), None);
+    assert_eq!(matched_of(24, "FND-910001"), None);
+    assert_eq!(matched_of(23, "FND-910099"), Some(1));
+
+    // Reviewer 23's match_rate remains 1.000 (from FND-910099) rather than dropping to 0.500!
+    let inputs_23 = project_inputs(&ctx, 23, common::NOW).unwrap();
+    assert_eq!(inputs_23.matched_reviews, 1.0);
+    assert_eq!(inputs_23.match_rate, 1.0);
+
+    // Overturn via DEC-* to `accepted` (`informational`): supporter 23 flips to Some(1), refuters 21 & 22 flip to Some(0), duplicate-of 24 stays None!
+    let dec_accept = Arc::new(RecordFile {
+        path: "findings/FND-910001/decisions/DEC-910001.md".into(),
+        data: json!({
+            "id": "DEC-910001",
+            "type": "decision",
+            "subject": "FND-910001",
+            "kind": "appeal",
+            "outcome": "accepted",
+            "verified_severity": "informational",
+            "reason": "Actionable upstream spec ambiguity.",
+            "authors": [1],
+            "created": "2026-12-20",
+        }),
+        body: String::new(),
+    });
+    import_repo(&ctx, "req-2", "system:import", Some(make_repo(vec![dec_accept.clone()])), false).unwrap();
+
+    assert_eq!(matched_of(23, "FND-910001"), Some(1));
+    assert_eq!(matched_of(21, "FND-910001"), Some(0));
+    assert_eq!(matched_of(22, "FND-910001"), Some(0));
+    assert_eq!(matched_of(24, "FND-910001"), None);
+
+    // Reopen via DEC-* (`review_round_new: 2`): all repo-sourced matched values reset to NULL while reopened!
+    let dec_reopen = Arc::new(RecordFile {
+        path: "findings/FND-910001/decisions/DEC-910002.md".into(),
+        data: json!({
+            "id": "DEC-910002",
+            "type": "decision",
+            "subject": "FND-910001",
+            "kind": "reopen",
+            "outcome": "reopened",
+            "review_round_new": 2,
+            "reason": "Reopen for round 2.",
+            "authors": [1],
+            "created": "2026-12-21",
+        }),
+        body: String::new(),
+    });
+    import_repo(&ctx, "req-3", "system:import", Some(make_repo(vec![dec_accept, dec_reopen])), false).unwrap();
+    assert_eq!(matched_of(23, "FND-910001"), None);
+    assert_eq!(matched_of(21, "FND-910001"), None);
+}
+
+#[test]
+fn settle_ledger_caps_informational_findings_per_day_from_dec_19_as_reconcile_adjust() {
+    use shrincs_api::{people::project_inputs, tasks::import_repo};
+
+    let env = Env::new();
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    for (id, login) in [(77_i64, "volumefinder"), (81, "rev_a"), (82, "rev_b")] {
+        ctx.db
+            .run(
+                "INSERT OR IGNORE INTO people (id, login, created_at, tier, updated_at) VALUES (?, ?, '2026-01-01T00:00:00Z', 'T2', '2026-12-20T00:00:00Z')",
+                rusqlite::params![id, login],
+            )
+            .unwrap();
+    }
+
+    let mut repo = shrincs_api::checker::loader::load_repo(&common::fixture()).unwrap();
+    // Add 25 accepted core-protocol informational findings on 2026-12-19:
+    // with low_finding_target_decay (2*75 + 2*38 + 21*19 = 625 cp uncapped) -> capped at 600 cp (24th pays 13 cp, 25th pays 0 cp).
+    for i in 1..=25 {
+        let id = format!("FND-9200{i:02}");
+        let mut f = (*finding_record(&id, "informational", 77)).clone();
+        f.data["created"] = json!("2026-12-19");
+        f.data["targets"] = json!([format!("SPC-bip-{i}")]);
+        f.data["links"] = json!([]);
+        repo.findings.push(FindingBundle {
+            dir: format!("findings/{id}"),
+            finding: Arc::new(f),
+            reviews: vec![
+                review_record(&format!("REV-9201{i:02}"), &id, 81, "valid", "2026-12-19"),
+                review_record(&format!("REV-9202{i:02}"), &id, 82, "valid", "2026-12-19"),
+            ],
+            decisions: vec![],
+            withdrawal: None,
+            evidence: vec![],
+        });
+        ctx.db
+            .run(
+                "INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, citations, reasoning, model, cost_micros, effect, at) \
+                 VALUES (?, 'finding', '', 'h', 'valid', 'informational', 0.9, '[]', 'Valid clarity defect', 'test-model', 0, 'decides', '2026-12-19T15:00:00Z')",
+                [&id],
+            )
+            .unwrap();
+        let uncapped_cp: i64 = if i <= 2 { 75 } else if i <= 4 { 38 } else { 19 };
+        // Pre-seed uncapped ledger entries for all 25 findings (simulating pre-points-12 ledger state: 625 cp total).
+        ctx.db
+            .run(
+                "INSERT INTO ledger (person, centipoints, event, subject, policy_version, at) VALUES (77, ?, 'finding-accepted', ?, 'points-11', '2026-12-19T16:00:00Z')",
+                rusqlite::params![uncapped_cp, &id],
+            )
+            .unwrap();
+    }
+
+    import_repo(&ctx, "req-cap", "system:import", Some(Arc::new(repo)), true).unwrap();
+
+    let net_cp: i64 = ctx
+        .db
+        .get("SELECT COALESCE(SUM(centipoints), 0) FROM ledger WHERE person = 77", [])
+        .unwrap()
+        .unwrap();
+    assert_eq!(net_cp, 600, "person 77 must settle at 600 cp on 2026-12-19");
+
+    let reversals: i64 = ctx
+        .db
+        .count("SELECT COUNT(*) FROM ledger WHERE person = 77 AND event = 'reversal'", [])
+        .unwrap();
+    let adjustments: i64 = ctx
+        .db
+        .count("SELECT COUNT(*) FROM ledger WHERE person = 77 AND event = 'reconcile-adjust'", [])
+        .unwrap();
+    assert_eq!(reversals, 0, "daily cap cut must post zero reversals");
+    assert_eq!(adjustments, 2, "24th (clamped 19 -> 13) and 25th (19 -> 0) informational findings must settle via reconcile-adjust");
+
+    let inputs = project_inputs(&ctx, 77, common::NOW).unwrap();
+    assert!(!inputs.reversal_last_30d);
 }

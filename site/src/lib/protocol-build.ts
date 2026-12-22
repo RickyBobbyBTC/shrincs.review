@@ -96,8 +96,8 @@ export function loadProtocolBuild(options: ProtocolBuildOptions, inputs = protoc
 
     const ringText = (yield* optionalFile(inputs, "protocol/signing-keys.json"))?.toString("utf8");
     const keys = effectiveKeyring(ringText ? parseKeyring(ringText) : [], pubkey);
-    const check = (bytes: Buffer, sig: Buffer) =>
-      minisignVerifyKeyring(bytes, sig.toString("utf8"), keys, protocolDate(bytes.toString("utf8")));
+    const check = (bytes: Buffer, sig: Buffer, opts?: { requireCurrent?: boolean; expectedVersion?: string | null }) =>
+      minisignVerifyKeyring(bytes, sig.toString("utf8"), keys, protocolDate(bytes.toString("utf8")), opts);
     const retired = keys.filter((k) => k.status === "retired").map(({ keyId, pubkey: pk, validFrom, validUntil, file }) =>
       ({ keyId, pubkey: pk, validFrom, validUntil, ...(file ? { file } : {}) }));
     const minisign: ProtocolInfo["minisign"] = {
@@ -108,7 +108,7 @@ export function loadProtocolBuild(options: ProtocolBuildOptions, inputs = protoc
       for (const path of ["protocol/protocol.txt.minisig", `protocol/versions/protocol-v${version}.txt.minisig`]) {
         const signature = yield* optionalFile(inputs, path);
         if (signature === null) continue;
-        const result = check(current, signature);
+        const result = check(current, signature, { requireCurrent: true, expectedVersion: version });
         if (!result.ok) continue;
         minisign.signed = true;
         minisign.signaturePath = path;
@@ -125,7 +125,7 @@ export function loadProtocolBuild(options: ProtocolBuildOptions, inputs = protoc
       const bytes = copies.get(release);
       if (!bytes) continue;
       const signature = yield* protocolFileIO(() => inputs.read(`protocol/versions/${file}`));
-      if (check(bytes, signature).ok) signedVersions.push(release);
+      if (check(bytes, signature, { requireCurrent: false, expectedVersion: release }).ok) signedVersions.push(release);
     }
     minisign.lastSignedVersion = signedVersions.sort(semverDesc)[0] ?? null;
     return { present: current !== null, text, version, date: parsed.date, sha256: digest, taggedUrl, rawTaggedUrl, versions, minisign };

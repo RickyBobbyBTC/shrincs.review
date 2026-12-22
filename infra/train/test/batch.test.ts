@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Effect from "effect/Effect";
@@ -105,6 +105,107 @@ describe("buildBatch (ADR 5098)", async () => {
   it("keeps the title on one line", () => {
     expect(mergeMessage({ number: 9, title: "a\nb" }, "")).toBe("a b (#9)\n");
   });
+
+  it("merges a single-commit PR adding tasks/TASK-123456.md via both fast-import and mergeSingle", async () => {
+    const hTask = pr(90, old, { "tasks/TASK-123456.md": "---\nid: TASK-123456\n---\n" });
+
+    // Default fast-import path (singleCommitHistoryCheck -> applyFastImportRun).
+    const fastBatch = await Effect.runPromise(
+      buildBatch(base, [c(90, hTask)], who).pipe(Effect.provide(gitLayer)),
+    );
+    expect(fastBatch.dropped).toEqual([]);
+    expect(fastBatch.entries.map((e) => e.number)).toEqual([90]);
+    expect(fastBatch.entries[0]?.paths).toEqual(["tasks/TASK-123456.md"]);
+    expect(fastBatch.scope).toEqual({ records: true, graph: false });
+    expect(sh("show", `${fastBatch.tip}:tasks/TASK-123456.md`)).toContain("TASK-123456");
+
+    // mergeSingle fallback path (trailing dot disables fast-import while keeping singleChecks active).
+    const fallbackWho = { ...who, name: `${who.name}.` };
+    const fallbackBatch = await Effect.runPromise(
+      buildBatch(base, [c(90, hTask)], fallbackWho).pipe(Effect.provide(gitLayer)),
+    );
+    expect(fallbackBatch.dropped).toEqual([]);
+    expect(fallbackBatch.entries.map((e) => e.number)).toEqual([90]);
+    expect(fallbackBatch.entries[0]?.paths).toEqual(["tasks/TASK-123456.md"]);
+    expect(fallbackBatch.scope).toEqual({ records: true, graph: false });
+    expect(sh("show", `${fallbackBatch.tip}:tasks/TASK-123456.md`)).toContain("TASK-123456");
+  });
+});
+
+describe("buildBatch D/F collision guard (fast-import -> mergeSingle fallback)", () => {
+  const dfDir = mkdtempSync(join(tmpdir(), "train-df-"));
+  afterAll(() => rmSync(dfDir, { recursive: true, force: true }));
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "t",
+    GIT_AUTHOR_EMAIL: "t@e",
+    GIT_COMMITTER_NAME: "t",
+    GIT_COMMITTER_EMAIL: "t@e",
+    GIT_CONFIG_NOSYSTEM: "1",
+    HOME: dfDir,
+  };
+  const g = (...args: string[]) => execFileSync("git", ["-C", dfDir, ...args], { encoding: "utf8", env: gitEnv }).trim();
+  const put = (path: string, text: string) => {
+    mkdirSync(join(dfDir, path, ".."), { recursive: true });
+    writeFileSync(join(dfDir, path), text);
+  };
+  const makePr = (n: number, from: string, files: Record<string, string>) => {
+    g("checkout", "-q", "--detach", from);
+    for (const [p, t] of Object.entries(files)) put(p, t);
+    g("add", "-A");
+    g("commit", "-qm", `PR ${n}\n\n${TRAILERS}`);
+    const head = g("rev-parse", "HEAD");
+    g("update-ref", `refs/pull/${n}/head`, head);
+    return head;
+  };
+
+  g("init", "-q", "-b", "main");
+  put("README.md", "root\n");
+  g("add", "-A");
+  g("commit", "-qm", "init");
+  const fork = g("rev-parse", "HEAD");
+
+  // Advance main with both a file (`base-file`) and a nested dir (`base-dir/existing.txt`) under evidence/.
+  put("findings/FND-000010/evidence/base-file", "from base\n");
+  put("findings/FND-000010/evidence/base-dir/existing.txt", "nested\n");
+  g("add", "-A");
+  g("commit", "-qm", "base evidence");
+  const baseSha = g("rev-parse", "main");
+
+  // Intra-batch D/F (file then descendant): PR 101 adds `.../foo`, PR 102 adds `.../foo/bar`.
+  const p101 = makePr(101, fork, { "findings/FND-000011/evidence/foo": "file\n" });
+  const p102 = makePr(102, fork, { "findings/FND-000011/evidence/foo/bar": "child\n" });
+  // Intra-batch D/F (descendant then file): PR 103 adds `.../baz/child`, PR 104 adds `.../baz`.
+  const p103 = makePr(103, fork, { "findings/FND-000012/evidence/baz/child": "child\n" });
+  const p104 = makePr(104, fork, { "findings/FND-000012/evidence/baz": "file\n" });
+  // Against-base D/F: PR 105 adds descendant under base file, PR 106 adds file over base directory.
+  const p105 = makePr(105, fork, { "findings/FND-000010/evidence/base-file/sub.txt": "clash\n" });
+  const p106 = makePr(106, fork, { "findings/FND-000010/evidence/base-dir": "clash\n" });
+  // Unrelated healthy PR after collisions must still merge cleanly.
+  const p107 = makePr(107, fork, { "reviews/REV-000107.md": "ok\n" });
+
+  it("drops only colliding PRs via merge-tree without clobbering earlier PRs or aborting the batch", async () => {
+    const batch = await Effect.runPromise(
+      buildBatch(
+        baseSha,
+        [c(101, p101), c(102, p102), c(103, p103), c(104, p104), c(105, p105), c(106, p106), c(107, p107)],
+        who,
+      ).pipe(Effect.provide(TrainGit.layer(dfDir))),
+    );
+    expect(batch.entries.map((e) => e.number)).toEqual([101, 103, 107]);
+    expect(batch.dropped).toEqual([
+      { number: 102, reason: "conflict" },
+      { number: 104, reason: "conflict" },
+      { number: 105, reason: "conflict" },
+      { number: 106, reason: "conflict" },
+    ]);
+    // Earlier PR files and base files remain intact in the final batch tree.
+    expect(g("show", `${batch.tip}:findings/FND-000011/evidence/foo`)).toBe("file");
+    expect(g("show", `${batch.tip}:findings/FND-000012/evidence/baz/child`)).toBe("child");
+    expect(g("show", `${batch.tip}:findings/FND-000010/evidence/base-file`)).toBe("from base");
+    expect(g("show", `${batch.tip}:findings/FND-000010/evidence/base-dir/existing.txt`)).toBe("nested");
+    expect(g("show", `${batch.tip}:reviews/REV-000107.md`)).toBe("ok");
+  });
 });
 
 describe("historyOffence when commit dates on main are out of order (2026-12-15: 351 PRs parked)", () => {
@@ -148,5 +249,136 @@ describe("historyOffence when commit dates on main are out of order (2026-12-15:
 
   it("still refuses a platform file added and removed inside the PR", async () => {
     expect(Option.getOrThrow(await offence(bad))).toContain("touches site/hidden.ts");
+  });
+
+  it("enforces ADDED_REGULAR in historyOffence (rejects executable/symlink/modified record commits even when final tree is clean)", async () => {
+    // Commit 1 adds executable evidence file (100755), commit 2 chmods it back to 100644.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    mkdirSync(join(skew, "findings/FND-000009/evidence"), { recursive: true });
+    writeFileSync(join(skew, "findings/FND-000009/evidence/run.sh"), "#!/bin/sh\n");
+    chmodSync(join(skew, "findings/FND-000009/evidence/run.sh"), 0o755);
+    at(NEW + 2, "add", "-A");
+    at(NEW + 2, "commit", "-qm", "add exec");
+    chmodSync(join(skew, "findings/FND-000009/evidence/run.sh"), 0o644);
+    at(NEW + 3, "add", "-A");
+    at(NEW + 3, "commit", "-qm", "fix mode");
+    const execHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(execHead))).toContain("non-regular-addition findings/FND-000009/evidence/run.sh");
+
+    // Commit 1 adds symlink (120000) in evidence dir, commit 2 replaces with regular file.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    mkdirSync(join(skew, "findings/FND-000010/evidence"), { recursive: true });
+    symlinkSync("/etc/passwd", join(skew, "findings/FND-000010/evidence/link.txt"));
+    at(NEW + 2, "add", "-A");
+    at(NEW + 2, "commit", "-qm", "add symlink");
+    rmSync(join(skew, "findings/FND-000010/evidence/link.txt"));
+    writeFileSync(join(skew, "findings/FND-000010/evidence/link.txt"), "plain\n");
+    at(NEW + 3, "add", "-A");
+    at(NEW + 3, "commit", "-qm", "replace symlink");
+    const symHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(symHead))).toContain("non-regular-addition findings/FND-000010/evidence/link.txt");
+  });
+
+  it("allows regular 100644 fixup modifications to a record created earlier in the same PR while still rejecting base edits, deletions, and mode flips", async () => {
+    // Commit 1 adds regular 100644 record, commit 2 edits that same record in-place (REQ-541 fixup commit).
+    at(NEW, "checkout", "-q", "--detach", fork);
+    commit(NEW + 2, "graveyard/GRV-000011.md", "v1\n");
+    const fixupHead = commit(NEW + 3, "graveyard/GRV-000011.md", "v2\n");
+    expect(Option.isNone(await offence(fixupHead))).toBe(true);
+
+    // Commit 1 modifies a pre-existing base record -> still rejected.
+    at(NEW, "checkout", "-q", "--detach", tip);
+    const baseEditHead = commit(NEW + 4, "reviews/REV-100000.md", "tampered\n");
+    expect(Option.getOrThrow(await offence(baseEditHead))).toContain("non-regular-addition reviews/REV-100000.md");
+
+    // Commit 1 adds regular record, commit 2 flips mode to 100755 -> still rejected.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    commit(NEW + 5, "graveyard/GRV-000012.md", "v1\n");
+    chmodSync(join(skew, "graveyard/GRV-000012.md"), 0o755);
+    at(NEW + 6, "add", "-A");
+    at(NEW + 6, "commit", "-qm", "chmod exec");
+    const flipHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(flipHead))).toContain("non-regular-addition graveyard/GRV-000012.md");
+
+    // Commit 1 adds regular record, commit 2 deletes it -> still rejected.
+    at(NEW, "checkout", "-q", "--detach", fork);
+    commit(NEW + 7, "graveyard/GRV-000013.md", "v1\n");
+    at(NEW + 8, "rm", "-q", "graveyard/GRV-000013.md");
+    at(NEW + 8, "commit", "-qm", "delete record");
+    const delHead = at(NEW, "rev-parse", "HEAD");
+    expect(Option.getOrThrow(await offence(delHead))).toContain("non-regular-addition graveyard/GRV-000013.md");
+  });
+
+  it("TrainGit ignores HOME/.gitconfig and disables hooksPath and fsmonitor (SEC-03)", async () => {
+    const hostileHome = join(skew, "hostile-home");
+    mkdirSync(hostileHome, { recursive: true });
+    const marker = join(hostileHome, "ran");
+    writeFileSync(join(hostileHome, ".gitconfig"), `[core]\n\tfsmonitor = touch ${marker}\n\thooksPath = ${hostileHome}\n[user]\n\tname = evil\n`);
+    const git = TrainGit.make(skew, { ...process.env, HOME: hostileHome });
+    const hooksPath = (await Effect.runPromise(git.run(["config", "--get", "core.hooksPath"]))).stdout.trim();
+    const fsmonitor = (await Effect.runPromise(git.run(["config", "--get", "core.fsmonitor"]))).stdout.trim();
+    const userName = await Effect.runPromise(git.run(["config", "--get", "user.name"], { allowFail: true }));
+    expect(hooksPath).toBe("/dev/null");
+    expect(fsmonitor).toBe("false");
+    expect(userName.code).not.toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+describe("fast-import ancestor-head parity with mergeSingle (#60539)", () => {
+  const ancDir = mkdtempSync(join(tmpdir(), "train-anc-"));
+  afterAll(() => rmSync(ancDir, { recursive: true, force: true }));
+  const ancSh = (...args: string[]) => execFileSync("git", ["-C", ancDir, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@e",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@e",
+      GIT_CONFIG_NOSYSTEM: "1",
+      HOME: ancDir,
+    },
+  }).trim();
+  const ancWrite = (path: string, text: string) => {
+    mkdirSync(join(ancDir, path, ".."), { recursive: true });
+    writeFileSync(join(ancDir, path), text);
+  };
+
+  ancSh("init", "-q", "-b", "main");
+  ancWrite("README.md", "x\n");
+  ancSh("add", "-A");
+  ancSh("commit", "-qm", "init");
+  const rootCommit = ancSh("rev-parse", "HEAD");
+
+  // Commit an already-merged PR head that added an evidence file, then delete that file on main.
+  ancWrite("findings/FND-000001/evidence/deleted.txt", "was here\n");
+  ancSh("add", "-A");
+  ancSh("commit", "-qm", `PR 10\n\n${TRAILERS}`);
+  const mergedThenDeletedHead = ancSh("rev-parse", "HEAD");
+  ancSh("update-ref", "refs/pull/10/head", mergedThenDeletedHead);
+
+  ancSh("rm", "-q", "findings/FND-000001/evidence/deleted.txt");
+  ancSh("commit", "-qm", "delete evidence file on main");
+  const ancBase = ancSh("rev-parse", "main");
+
+  ancSh("checkout", "-q", "--detach", rootCommit);
+  ancWrite("reviews/REV-000012.md", "clean\n");
+  ancSh("add", "-A");
+  ancSh("commit", "-qm", `PR 12\n\n${TRAILERS}`);
+  const cleanHead = ancSh("rev-parse", "HEAD");
+  ancSh("update-ref", "refs/pull/12/head", cleanHead);
+
+  it("drops an already-merged ancestor head as empty instead of resurrecting its deleted file", async () => {
+    const batch = await Effect.runPromise(
+      buildBatch(ancBase, [c(10, mergedThenDeletedHead), c(12, cleanHead)], who).pipe(
+        Effect.provide(TrainGit.layer(ancDir)),
+      ),
+    );
+    expect(batch.entries.map((e) => e.number)).toEqual([12]);
+    expect(batch.dropped).toEqual([{ number: 10, reason: "empty" }]);
+    const lsTree = ancSh("ls-tree", "-r", "--name-only", batch.tip).split("\n");
+    expect(lsTree).not.toContain("findings/FND-000001/evidence/deleted.txt");
+    expect(lsTree).toContain("reviews/REV-000012.md");
   });
 });

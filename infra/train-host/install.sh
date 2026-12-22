@@ -83,10 +83,13 @@ if ! getent passwd "$CHECK_USER" >/dev/null; then
 fi
 id -nG "$CHECK_USER" | tr ' ' '\n' | grep -qx "$TRAIN_USER" && die "$CHECK_USER must not be in group $TRAIN_USER"
 
-# 0751: the checker may traverse to work/ and deps/, but cannot list the data dir or read the mirror.
+# 0751: the checker may traverse to work/, context/, and deps/, but cannot list the data dir or read mirror/staging.
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0751 "$DATA_DIR"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/mirror.git"
-install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 2770 "$DATA_DIR/work"
+install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0700 "$DATA_DIR/staging"
+install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/work"
+chmod g-s "$DATA_DIR/work" # releases before the staging directory made it 2770, and install -m keeps a setgid bit
+install -d -o "$TRAIN_USER" -g "$WORK_GROUP" -m 0750 "$DATA_DIR/context"
 install -d -o "$TRAIN_USER" -g "$TRAIN_USER" -m 0755 "$DATA_DIR/deps"
 install -d -o "$CHECK_USER" -g "$CHECK_USER" -m 0700 "$CHECK_HOME"
 install -d -o root -g "$TRAIN_USER" -m 0750 "$(dirname "$ENV_FILE")"
@@ -103,7 +106,7 @@ elif [ "$REL_DIR" != "$DEST" ]; then
   rm -rf "$DEST.tmp"
   cp -a "$REL_DIR" "$DEST.tmp"
   chown -R root:root "$DEST.tmp"
-  chmod -R go-w "$DEST.tmp"
+  chmod -R u-s,g-s,go-w "$DEST.tmp"
   rm -rf "$DEST"
   mv "$DEST.tmp" "$DEST"
 fi
@@ -126,15 +129,56 @@ ln -sfn "releases/$VERSION" "$PREFIX/current.tmp"
 mv -Tf "$PREFIX/current.tmp" "$PREFIX/current"
 log "current -> releases/$VERSION${PREV:+ (was $PREV)}"
 
+# ---- prune old releases (keep newest 3, never the current or just-replaced one) ------------------------
+CURRENT_NAME="$(basename "$(readlink "$PREFIX/current")")"
+PREV_NAME="${PREV:+$(basename "$PREV")}"
+if [ -d "$PREFIX/releases" ]; then
+  kept=0
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    name="$(basename "$rel")"
+    if [ "$name" = "$CURRENT_NAME" ] || { [ -n "$PREV_NAME" ] && [ "$name" = "$PREV_NAME" ]; }; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [ "$kept" -lt 3 ]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    log "pruning old release $name"
+    rm -rf -- "$rel" || true
+  done < <(ls -1dt "$PREFIX/releases"/*/ 2>/dev/null || true)
+fi
+
+# Old batch-* worktrees from prior releases/OOM kills and staging temp trees. Called after the daemon is stopped and
+# the checker restarted idle; keeps batch-current and the persistent staging base/.
+prune_stale_worktrees() {
+  if [ -d "$DATA_DIR/work" ]; then
+    while IFS= read -r -d '' p; do
+      log "removing stale batch tree $(basename "$p")"
+      rm -rf -- "$p" || true
+    done < <(find "$DATA_DIR/work" -mindepth 1 -maxdepth 1 -name 'batch-*' \
+      ! -name 'batch-current' ! -name 'batch-current.state.json' -print0 2>/dev/null || true)
+  fi
+  if [ -d "$DATA_DIR/staging" ]; then
+    find "$DATA_DIR/staging" -mindepth 1 -maxdepth 1 \
+      \( -name '.stage-*' -o -name '.old-*' -o -name 'implementer-context.*' -o -name 'base.state.json.tmp-*' \) \
+      -exec rm -rf -- {} + 2>/dev/null || true
+  fi
+}
+
 if [ "${SHRINCS_SKIP_SYSTEMCTL:-0}" != 1 ]; then
   systemd-tmpfiles --create "$TMPFILES_DIR/shrincs-train.conf"
   systemctl daemon-reload
   systemctl enable "${UNITS[@]}"
   if [ "$START" = 1 ]; then
+    # Stop the daemon first: a checker restarted under a running cycle could answer for a check it never finished.
+    systemctl stop shrincs-merge-train.service
     # The firewall must load before the checker runs anything: a failure here is fatal, never "start anyway".
     systemctl restart shrincs-train-firewall.service || die "train.nft did not load; the checker is not started"
     nft list table inet shrincs_train >/dev/null || die "nft table shrincs_train is missing after load"
     systemctl restart shrincs-train-checker.service || log "WARNING: checker first start failed; systemd retries (Restart=always)"
+    prune_stale_worktrees
     systemctl restart shrincs-merge-train.service || log "WARNING: merge train first start failed; systemd retries (Restart=always)"
   fi
 fi

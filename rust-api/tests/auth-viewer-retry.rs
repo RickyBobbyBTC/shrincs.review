@@ -278,6 +278,17 @@ fn approved_device_sign_in_stops_after_one_transient_viewer_retry() {
     assert_eq!(gh.calls_to("fetchViewer").len(), 2);
     assert_eq!(flow_state(&ctx), (0, DEVICE_CODE.to_owned()));
     assert_eq!(session_count(&ctx), 0);
+
+    // #102007: A follow-up client poll reuses the cached in-memory OAuth token instead of re-sending the
+    // already-consumed single-use `device_code` to GitHub's `pollDeviceFlow`.
+    gh.queue_viewer([Ok(viewer(PERSON, LOGIN))]);
+    let resumed = auth::device_poll(&ctx, &poll, "poll-followup").unwrap();
+    assert_eq!(resumed["status"], json!("ok"));
+    assert_eq!(resumed["person"], json!({ "id": PERSON, "login": LOGIN }));
+    assert_eq!(gh.calls_to("pollDeviceFlow").len(), 1, "consumed device_code must not be exchanged again");
+    assert_eq!(gh.calls_to("fetchViewer").len(), 3);
+    assert_eq!(flow_state(&ctx), (1, String::new()));
+    assert_eq!(session_count(&ctx), 1);
 }
 
 #[test]
@@ -285,6 +296,7 @@ fn permanent_viewer_failures_are_not_retried() {
     for (category, reason) in [
         (Category::Unavailable, "github-graphql-401"),
         (Category::Unavailable, "github-graphql-403"),
+        (Category::Unavailable, "github-graphql-5000"),
         (Category::Unavailable, "github-graphql-errors"),
         (Category::Unavailable, "github-graphql-empty"),
         (Category::Unavailable, "github-graphql-invalid-json"),
@@ -376,6 +388,7 @@ fn only_retryable_graphql_failures_are_transient() {
         (Category::Unavailable, "github-graphql-401"),
         (Category::Unavailable, "github-graphql-403"),
         (Category::Unavailable, "github-graphql-404"),
+        (Category::Unavailable, "github-graphql-5000"),
         (Category::Unavailable, "github-graphql-errors"),
         (Category::Unavailable, "github-graphql-empty"),
         (Category::Unavailable, "github-graphql-invalid-json"),

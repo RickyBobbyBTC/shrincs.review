@@ -1,5 +1,5 @@
 // Effect-level tests for sweeper archive scoped cleanup, port adapters, Clock deadline, and handler orchestration.
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -18,12 +18,15 @@ import { BaseBranchMissingError, BudgetExhaustedError, GitHubClient, GitHubError
 import type { FetchLike } from "../lib/ports.ts";
 import { extractTarGz } from "../lib/tar.ts";
 import { writeTar } from "../result-collector/result.ts";
+import { isTrustedMaintainerPull } from "../sweeper/handler.ts";
 import {
   DEFAULT_LAMBDA_DEADLINE_MS,
+  cleanupLeakedScratchDirs,
   githubPort,
   loadMainArchiveEffect,
   makeSweeperHandler,
   makeSweeperHandlerEffect,
+  shouldKeepSweeperPath,
   type ScratchFs,
 } from "../sweeper/main.ts";
 
@@ -51,9 +54,11 @@ function makeScratchDir(): string {
   return dir;
 }
 
+const realFs: ScratchFs = { mkdirSync, readdirSync, lstatSync, rmSync };
+
 /** Real node:fs calls behind a spy, passed to the loader instead of mocking the module. */
 function spyFs() {
-  return { mkdirSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
+  return { mkdirSync, readdirSync, lstatSync, rmSync: vi.fn<ScratchFs["rmSync"]>(rmSync) };
 }
 
 function makeGh(fetchFn: ReturnType<typeof fakeFetch>, maxRetries = 0) {
@@ -103,6 +108,69 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     expect(loaded.sha).toBe(SHA);
     expect(loaded.repo.findings).toEqual([]);
     expect(loaded.policy.paths.platform).toEqual(["infra/**"]);
+    expect(readdirSync(scratchDir)).toEqual([]);
+  });
+
+  it("filters out tasks/ and non-record directories while loading findings and policy", async () => {
+    expect(shouldKeepSweeperPath("findings/FND-000001/finding.md")).toBe(true);
+    expect(shouldKeepSweeperPath("reviews/REV-000001.md")).toBe(true);
+    expect(shouldKeepSweeperPath("graveyard/GRV-000001.md")).toBe(true);
+    expect(shouldKeepSweeperPath("policy/quorum.yaml")).toBe(true);
+    expect(shouldKeepSweeperPath("governance/maintainers.yaml")).toBe(true);
+    expect(shouldKeepSweeperPath("baseline/CURRENT")).toBe(true);
+    expect(shouldKeepSweeperPath("decisions/DEC-000001.md")).toBe(true);
+    expect(shouldKeepSweeperPath("leads/LEAD-000001.md")).toBe(true);
+    expect(shouldKeepSweeperPath("graph/concepts/CON-a.md")).toBe(true);
+    expect(shouldKeepSweeperPath("config/repo.yaml")).toBe(true);
+    expect(shouldKeepSweeperPath("tasks/TASK-000001.md")).toBe(false);
+    expect(shouldKeepSweeperPath("site/src/pages/index.astro")).toBe(false);
+    expect(shouldKeepSweeperPath("rust-api/src/main.rs")).toBe(false);
+    expect(shouldKeepSweeperPath("infra/lambdas/sweeper/main.ts")).toBe(false);
+    expect(shouldKeepSweeperPath("docs/README.md")).toBe(false);
+    expect(shouldKeepSweeperPath("tests/fixtures/x.md")).toBe(false);
+    expect(shouldKeepSweeperPath("scripts/build.ts")).toBe(false);
+
+    const scratchDir = makeScratchDir();
+    const extractedEntries: string[] = [];
+    const finding = "---\nid: FND-000001\ntitle: Demo\nclaimed_severity: medium\n---\nbody\n";
+    const task = "---\nid: TASK-000001\nkind: lead-research\ntitle: Skipped\n---\nbody\n";
+    const tarball = gzipSync(writeTar([
+      ["repo/policy/quorum.yaml", Buffer.from("version: 1\nquorum: 2\n")],
+      ["repo/policy/severity.yaml", Buffer.from("version: 1\nseverities: [critical, high, medium, low, info]\n")],
+      ["repo/policy/points.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/tiers.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/leases.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/rates.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/dispatch.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/paths.yaml", Buffer.from("version: 1\nplatform: [\"infra/**\"]\n")],
+      ["repo/policy/labels.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/link-types.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/content-lint.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/quotes.yaml", Buffer.from("version: 1\n")],
+      ["repo/policy/throughput.yaml", Buffer.from("version: 1\n")],
+      ["repo/baseline/CURRENT", Buffer.from("R4\n")],
+      ["repo/findings/FND-000001/finding.md", Buffer.from(finding)],
+      ["repo/tasks/TASK-000001.md", Buffer.from(task)],
+      ["repo/site/index.html", Buffer.from("<html></html>")],
+    ]));
+    const fs: ScratchFs = {
+      ...realFs,
+      rmSync: (path, opts) => {
+        extractedEntries.push(...readdirSync(path).sort());
+        rmSync(path, opts);
+      },
+    };
+    const f = fakeFetch((req) => {
+      if (req.url.pathname === `/repos/${REPO}/tarball/${SHA}`) {
+        return new Response(new Uint8Array(tarball), { status: 200 });
+      }
+      return undefined;
+    });
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(makeGh(f), SHA, scratchDir, fs));
+    expect(loaded.repo.findings.map((b) => b.finding.data.id)).toEqual(["FND-000001"]);
+    expect(loaded.repo.tasks).toEqual([]);
+    expect(extractedEntries).toEqual(["baseline", "findings", "policy"]);
     expect(readdirSync(scratchDir)).toEqual([]);
   });
 
@@ -310,6 +378,108 @@ describe("loadMainArchiveEffect (acquireRelease / scoped)", () => {
     expect(written).toEqual([]);
     expect(readdirSync(scratchDir)).toEqual([]);
   });
+
+  it("removes leaked sweeper-* scratch trees before fetching a new tarball and logs count and bytes", async () => {
+    const scratchDir = makeScratchDir();
+    const staleOne = join(scratchDir, "sweeper-old-1");
+    const staleTwo = join(scratchDir, "sweeper-old-2");
+    const unrelated = join(scratchDir, "other-dir");
+    const staleFile = join(scratchDir, "sweeper-not-a-dir");
+    mkdirSync(join(staleOne, "findings"), { recursive: true });
+    writeFileSync(join(staleOne, "findings", "FND.md"), "1234567890"); // 10 bytes
+    writeFileSync(join(staleOne, "policy.yaml"), "abcde"); // 5 bytes
+    mkdirSync(staleTwo, { recursive: true });
+    mkdirSync(unrelated, { recursive: true });
+    writeFileSync(join(unrelated, "keep.txt"), "keep");
+    writeFileSync(staleFile, "not a directory");
+    const lines: [string, Record<string, unknown> | undefined][] = [];
+    const tarball = minimalMainTarGz();
+    const f = fakeFetch((req) => {
+      if (req.url.pathname === `/repos/${REPO}/tarball/${SHA}`) {
+        // Cleanup ran before the download and before the new tree was created.
+        const entries = readdirSync(scratchDir);
+        expect(entries).toHaveLength(3);
+        expect(entries).toContain("other-dir");
+        expect(entries).toContain("sweeper-not-a-dir");
+        expect(entries).toContainEqual(expect.stringMatching(`^sweeper-${SHA}-`));
+        return new Response(new Uint8Array(tarball), { status: 200 });
+      }
+      return undefined;
+    });
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(makeGh(f), SHA, scratchDir, realFs, (msg, data) => void lines.push([msg, data])));
+    expect(loaded.sha).toBe(SHA);
+    expect(readdirSync(scratchDir).sort()).toEqual(["other-dir", "sweeper-not-a-dir"]);
+    expect(readdirSync(unrelated)).toEqual(["keep.txt"]);
+    expect(existsSync(staleOne)).toBe(false);
+    expect(existsSync(staleTwo)).toBe(false);
+    expect(lines).toEqual([["sweeper.scratch_cleanup", { dirs: 2, bytes: 15, failed: 0 }]]);
+  });
+
+  it("does not log scratch cleanup when there are no leaked sweeper-* directories", async () => {
+    const scratchDir = makeScratchDir();
+    mkdirSync(join(scratchDir, "other-dir"));
+    const lines: [string, Record<string, unknown> | undefined][] = [];
+    const tarball = minimalMainTarGz();
+    const f = fakeFetch((req) => req.url.pathname === `/repos/${REPO}/tarball/${SHA}`
+      ? new Response(new Uint8Array(tarball), { status: 200 })
+      : undefined);
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(makeGh(f), SHA, scratchDir, realFs, (msg, data) => void lines.push([msg, data])));
+    expect(loaded.sha).toBe(SHA);
+    expect(readdirSync(scratchDir)).toEqual(["other-dir"]);
+    expect(lines).toEqual([]);
+  });
+
+  it("cleanupLeakedScratchDirs ignores a missing root (ENOENT) and reports non-ENOENT failures without throwing", () => {
+    const scratchDir = makeScratchDir();
+    const missingRoot: ScratchFs = {
+      ...realFs,
+      readdirSync: () => { throw Object.assign(new Error("missing"), { code: "ENOENT" }); },
+    };
+    expect(cleanupLeakedScratchDirs(join(scratchDir, "missing"), missingRoot)).toEqual({ dirs: 0, bytes: 0, failed: 0 });
+
+    const entries = [{ name: "sweeper-old", isDirectory: () => true, isFile: () => false }];
+    const readdir = (path: string) => (path === scratchDir ? entries : []);
+    const alreadyGone: ScratchFs = {
+      ...realFs,
+      readdirSync: readdir,
+      rmSync: () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); },
+    };
+    expect(cleanupLeakedScratchDirs(scratchDir, alreadyGone)).toEqual({ dirs: 0, bytes: 0, failed: 0 });
+
+    const denied: ScratchFs = {
+      ...realFs,
+      readdirSync: readdir,
+      rmSync: () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); },
+    };
+    expect(cleanupLeakedScratchDirs(scratchDir, denied)).toEqual({ dirs: 0, bytes: 0, failed: 1 });
+  });
+
+  it("does not fail the run when a leaked tree cannot be removed (best-effort cleanup)", async () => {
+    const scratchDir = makeScratchDir();
+    const stale = join(scratchDir, "sweeper-old");
+    mkdirSync(stale);
+    writeFileSync(join(stale, "finding.md"), "abc");
+    const tarball = minimalMainTarGz();
+    const f = fakeFetch((req) => req.url.pathname === `/repos/${REPO}/tarball/${SHA}`
+      ? new Response(new Uint8Array(tarball), { status: 200 })
+      : undefined);
+    const fs: ScratchFs = {
+      ...realFs,
+      rmSync: (path, opts) => {
+        if (path === stale) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        rmSync(path, opts);
+      },
+    };
+    const lines: [string, Record<string, unknown> | undefined][] = [];
+
+    const loaded = await Effect.runPromise(loadMainArchiveEffect(makeGh(f), SHA, scratchDir, fs, (msg, data) => void lines.push([msg, data])));
+    expect(loaded.sha).toBe(SHA);
+    expect(readdirSync(scratchDir)).toEqual(["sweeper-old"]);
+    expect(existsSync(stale)).toBe(true);
+    expect(lines).toEqual([["sweeper.scratch_cleanup", { dirs: 0, bytes: 0, failed: 1 }]]);
+  });
 });
 
 describe("githubPort Effect adapters", () => {
@@ -409,6 +579,21 @@ describe("githubPort Effect adapters", () => {
       { op: "add", id: "D_1", l: ["L_1"] },
       { op: "remove", id: "D_1", l: ["L_1"] },
     ]);
+  });
+
+  it("keeps the author and both repositories of a listed PR, so maintainer m/* PRs stay exempt from closure", async () => {
+    const listed = (number: number, user: { id: number; login: string }, headRepo: string | null) => ({
+      number, draft: false, user, labels: [],
+      head: { sha: SHA, ref: "m/change", repo: headRepo ? { full_name: headRepo } : null },
+      base: { repo: { full_name: REPO } },
+    });
+    const f = fakeFetch((req) => req.url.pathname === `/repos/${REPO}/pulls`
+      ? jsonResponse([listed(1, { id: 100, login: "rob" }, REPO), listed(2, { id: 999, login: "mallory" }, "mallory/shrincs.review"), listed(3, { id: 999, login: "mallory" }, null)])
+      : undefined);
+    const pulls = await githubPort(makeGh(f), REPO).listPulls({ state: "open", per_page: 50, page: 1 });
+    const trusted = (ids: number[]) => pulls.map((p) => isTrustedMaintainerPull(p, { ids: new Set(ids), logins: new Set() }));
+    expect(trusted([100])).toEqual([true, false, false]);
+    expect(trusted([])).toEqual([true, false, false]);
   });
 
   it("preserves exact GitHub error identity across REST and GraphQL port calls", async () => {
@@ -664,5 +849,45 @@ describe("makeSweeperHandlerEffect (TestClock & orchestration)", () => {
       // BaseBranchMissingError identity check.
       expect(new BaseBranchMissingError("main", 404)).toBeInstanceOf(BaseBranchMissingError);
     }));
+  });
+
+  it("logs startup cleanup of leaked sweeper-* trees through the handler logger", async () => {
+    const scratchDir = makeScratchDir();
+    const stale = join(scratchDir, "sweeper-old");
+    mkdirSync(stale);
+    writeFileSync(join(stale, "finding.md"), "xyz"); // 3 bytes
+    const lines: string[] = [];
+    const tarball = minimalMainTarGz();
+    const f = fakeFetch((req) => {
+      if (req.url.pathname === `/repos/${REPO}/git/ref/heads/main`) return jsonResponse({ object: { sha: SHA } });
+      if (req.url.pathname === `/repos/${REPO}/tarball/${SHA}`) return new Response(new Uint8Array(tarball), { status: 200 });
+      if (req.url.pathname === "/graphql") {
+        const { query } = JSON.parse(req.body) as { query: string };
+        if (query.includes("discussionCategories")) {
+          return jsonResponse({ data: { repository: { id: "R_1", discussionCategories: { nodes: [{ id: "C_fnd", slug: "findings" }] } } } });
+        }
+        return jsonResponse({ data: { repository: { discussions: { nodes: [], pageInfo: { endCursor: null, hasNextPage: false } } } } });
+      }
+      if (req.url.pathname === `/repos/${REPO}/pulls`) return jsonResponse([]);
+      return undefined;
+    });
+    const handle = makeSweeperHandlerEffect(BASE_ENV, {
+      secrets: new StaticSecrets({ "arn:hmac": "test-hmac-secret" }),
+      invoker: new FakeInvoker(),
+      store: new MemoryObjectStore(),
+      tokens: { token: async () => "fake" },
+      fetch: f,
+      sleep: async () => {},
+      scratchDir,
+      logger: makeLogger({ fn: "sweeper" }, (line) => void lines.push(line)),
+    });
+
+    const result = await runWithTestClock(handle());
+    expect(result).toMatchObject({ phase: "done", done: true });
+    const parsed = lines.map((l) => JSON.parse(l) as { msg: string; dirs?: number; bytes?: number; failed?: number });
+    expect(parsed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ msg: "sweeper.scratch_cleanup", dirs: 1, bytes: 3, failed: 0 }),
+    ]));
+    expect(readdirSync(scratchDir)).toEqual([]);
   });
 });

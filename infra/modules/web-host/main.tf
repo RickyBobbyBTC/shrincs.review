@@ -17,18 +17,31 @@ locals {
   canonical  = var.site_hostnames[0]
   # 03 §2.3 A: dynamic routes go to the API host. /findings/FND-* is a fallback (origin group, below).
   # Exact unauthenticated public GET routes that return `Cache-Control: public, max-age=...` with no query/auth
-  # variance are edge-cached by CloudFront (obeying origin max-age up to 60s) to collapse concurrent fetches.
+  # variance are edge-cached by CloudFront to collapse concurrent fetches.
   public_cached_api_paths = [
     "/api/v1/snapshot",
+    "/api/v1/snapshot/site",
     "/api/v1/status",
     "/api/v1/queue",
     "/api/v1/board",
+    "/api/v1/leaderboards",
+    "/api/v1/leaderboards/*",
     "/api/v1/designations",
     "/api/v1/guardrails",
   ]
+  # Large payloads: /api/v1/snapshot (~20 MB gzipped, ~213 MB raw), /api/v1/snapshot/site (compact site view),
+  # /api/v1/board (~8 MB raw) and /api/v1/designations (~10 MB raw). Pinned to a 60s edge TTL so the origin's 30s
+  # stale-rebuild floor and the 15s in-process cache for board/designations do not pull them from the API every few seconds.
+  public_large_api_paths = [
+    "/api/v1/snapshot",
+    "/api/v1/snapshot/site",
+    "/api/v1/board",
+    "/api/v1/designations",
+  ]
   api_paths = ["/api/*", "/auth/*", "/internal/*", "/healthz"]
   # 03 §2.3 A: content security policy for the site. The browser fetches same-origin data only.
-  site_csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  site_csp           = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  permissions_policy = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()"
 
   lambda_arn          = "arn:aws:lambda:${var.region}:${local.account_id}:function"
   deployer_fn         = "${var.name_prefix}-site-deployer"
@@ -42,19 +55,35 @@ locals {
   # AWS_S3_US_EAST_1_REGIONAL_ENDPOINT=regional it uses the regional name served by the gateway endpoint.
   no_proxy = join(",", ["169.254.169.254", "169.254.169.123", "localhost", "127.0.0.1", ".s3.${var.region}.amazonaws.com", "s3.${var.region}.amazonaws.com", "s3.amazonaws.com", ".s3.amazonaws.com", "dynamodb.${var.region}.amazonaws.com"])
 
-  # The API host's own secrets (empty containers). The fourth key, INTERNAL_HMAC_KEY, is the shared
-  # internal-hmac secret from modules/github-app-broker.
+  # The API host's own secrets (empty containers). The core INTERNAL_HMAC_KEY (plus optional LLM/Mirror tier
+  # HMAC keys) come from modules/github-app-broker.
   host_secrets = {
     github-client-secret = "Client secret of the shrincs-review-login GitHub App (identity only)."
     address-hash-key     = "Keyed-hash key for sign-in source addresses (01 REQ-1318)."
     bot-request-key      = "Key for bot-originated requests to the Task API."
   }
-  secret_arns = {
-    GITHUB_CLIENT_SECRET = aws_secretsmanager_secret.host["github-client-secret"].arn
-    INTERNAL_HMAC_KEY    = var.internal_hmac_secret_arn
-    ADDRESS_HASH_KEY     = aws_secretsmanager_secret.host["address-hash-key"].arn
-    BOT_REQUEST_KEY      = aws_secretsmanager_secret.host["bot-request-key"].arn
-  }
+  extra_hmac_secret_arns = [
+    for a in [var.internal_hmac_llm_secret_arn, var.internal_hmac_mirror_secret_arn] : a
+    if a != null && a != ""
+  ]
+  secret_arns = merge(
+    {
+      GITHUB_CLIENT_SECRET = aws_secretsmanager_secret.host["github-client-secret"].arn
+      INTERNAL_HMAC_KEY    = var.internal_hmac_secret_arn
+      ADDRESS_HASH_KEY     = aws_secretsmanager_secret.host["address-hash-key"].arn
+      BOT_REQUEST_KEY      = aws_secretsmanager_secret.host["bot-request-key"].arn
+    },
+    var.enable_tiered_internal_hmac && var.internal_hmac_llm_secret_arn != null && var.internal_hmac_llm_secret_arn != "" ? {
+      INTERNAL_HMAC_KEY_LLM = var.internal_hmac_llm_secret_arn
+    } : {},
+    var.enable_tiered_internal_hmac && var.internal_hmac_mirror_secret_arn != null && var.internal_hmac_mirror_secret_arn != "" ? {
+      INTERNAL_HMAC_KEY_MIRROR = var.internal_hmac_mirror_secret_arn
+    } : {},
+  )
+  secret_arn_order = [
+    for k in ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "INTERNAL_HMAC_KEY_LLM", "INTERNAL_HMAC_KEY_MIRROR", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"] : k
+    if contains(keys(local.secret_arns), k)
+  ]
 
   # Exactly the /etc/shrincs/api.env contract of infra/host/README.md: non-secret KEY=VALUE lines only.
   # The secret names themselves never appear as keys (install.sh refuses them); SECRET_ARNS carries ARNs.
@@ -69,7 +98,7 @@ locals {
     NO_PROXY          = local.no_proxy
     BACKUP_BUCKET     = aws_s3_bucket.backups.bucket
     SITE_BUCKET       = aws_s3_bucket.site.bucket
-    SECRET_ARNS       = join(",", [for k in ["GITHUB_CLIENT_SECRET", "INTERNAL_HMAC_KEY", "ADDRESS_HASH_KEY", "BOT_REQUEST_KEY"] : "${k}=${local.secret_arns[k]}"])
+    SECRET_ARNS       = join(",", [for k in local.secret_arn_order : "${k}=${local.secret_arns[k]}"])
     DB_PATH           = "/var/lib/shrincs/api.sqlite"
     GITHUB_CLIENT_ID  = var.github_login_client_id
     JOB_QUOTA_PER_DAY = tostring(var.job_quota_per_day)
@@ -104,6 +133,8 @@ locals {
   ))
 
   user_data = templatefile("${path.module}/cloud-init.yaml.tftpl", {
+    region                 = var.region
+    log_group_name         = aws_cloudwatch_log_group.api.name
     proxy_url              = var.proxy_url
     no_proxy               = local.no_proxy
     packages               = var.api_apt_packages
@@ -216,6 +247,14 @@ resource "aws_s3_bucket_lifecycle_configuration" "site" {
       days_after_initiation = 7
     }
   }
+  rule {
+    id     = "site-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "backups" {
@@ -274,6 +313,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
     }
   }
   rule {
+    id     = "artifacts-noncurrent-cleanup"
+    status = "Enabled"
+    filter {}
+    noncurrent_version_expiration {
+      noncurrent_days = 7
+    }
+  }
+  rule {
+    id     = "artifacts-expired-delete-markers"
+    status = "Enabled"
+    filter {}
+    expiration {
+      expired_object_delete_marker = true
+    }
+  }
+  rule {
     id     = "abort-incomplete-mpu"
     status = "Enabled"
     filter {}
@@ -315,6 +370,27 @@ resource "aws_s3_bucket_policy" "backups" {
         Resource  = "${aws_s3_bucket.backups.arn}/backups/web-snapshots/*"
         Condition = {
           NumericLessThan = { "s3:object-lock-remaining-retention-days" = tostring(var.snapshot_lock_days) }
+        }
+      },
+      {
+        Sid       = "SnapshotsMaxRetention"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:PutObject", "s3:PutObjectRetention"]
+        Resource  = "${aws_s3_bucket.backups.arn}/backups/web-snapshots/*"
+        Condition = {
+          NumericGreaterThan = { "s3:object-lock-remaining-retention-days" = tostring(var.snapshot_lock_days + 5) }
+        }
+      },
+      {
+        # Write-once enforcement: deny overwriting an existing snapshot key without exact `If-None-Match: *`.
+        Sid       = "SnapshotsMustBeConditional"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        Resource  = "${aws_s3_bucket.backups.arn}/backups/web-snapshots/*"
+        Condition = {
+          StringNotEquals = { "s3:if-none-match" = "*" }
         }
       }
     ]
@@ -386,18 +462,45 @@ resource "aws_cloudfront_origin_request_policy" "api" {
   }
 }
 
-# Public read-only API endpoints (e.g. /api/v1/snapshot, /api/v1/status, /api/v1/queue) emit
+# Public read-only API endpoints (e.g. /api/v1/status, /api/v1/queue) emit
 # `Cache-Control: public, max-age=...` and are identical for every caller. Caching them at CloudFront
-# collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL and preserves
-# `Accept-Encoding: gzip` so the API serves pre-compressed bytes directly.
+# collapses concurrent swarm/site-build fetches to one origin read per edge POP per TTL. Keep Brotli
+# disabled because the Rust API origin serves pre-gzipped responses (CloudFront does not re-compress
+# origin-encoded payloads and enabling br would only split cache keys).
 resource "aws_cloudfront_cache_policy" "api_public" {
   name        = "${var.name_prefix}-api-public-60s"
-  comment     = "Honor origin Cache-Control (up to 60s) with gzip/brotli for public read-only API endpoints"
+  comment     = "Honor origin Cache-Control (up to 60s) with gzip for public read-only API endpoints"
   min_ttl     = 0
   default_ttl = 0
   max_ttl     = 60
   parameters_in_cache_key_and_forwarded_to_origin {
-    enable_accept_encoding_brotli = true
+    enable_accept_encoding_brotli = false
+    enable_accept_encoding_gzip   = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
+# Large public reads can be 10-200 MB per fetch and cannot afford the origin's short changing max-age
+# (snapshot drops to 30s while its worker rebuilds; board/designations emit 15s). Pin min_ttl = max_ttl
+# = 60s so every POP coalesces to at most one origin fetch per minute (4xx/5xx responses use CloudFront's
+# separate error-caching TTL, default 10s). ETag and Vary: Accept-Encoding pass through unchanged.
+# Keep Brotli disabled: CloudFront only compresses objects up to 10 MB and never re-compresses origin gzip.
+resource "aws_cloudfront_cache_policy" "api_large" {
+  name        = "${var.name_prefix}-api-large-60s"
+  comment     = "Pin large public reads (snapshot, board, designations) to 60s edge TTL with gzip"
+  min_ttl     = 60
+  default_ttl = 60
+  max_ttl     = 60
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = false
     enable_accept_encoding_gzip   = true
     cookies_config {
       cookie_behavior = "none"
@@ -449,6 +552,29 @@ resource "aws_cloudfront_cache_policy" "findings" {
   }
 }
 
+# Server-rendered /node/* detail pages from the Rust API (ADR 0050). Default 5m edge TTL, up to 7d max TTL
+# so CloudFront honors stale-while-revalidate and 72h stale-if-error across origin outages (ADR 5097).
+resource "aws_cloudfront_cache_policy" "node_ssr" {
+  name        = "${var.name_prefix}-node-ssr-7d"
+  comment     = "Cache SSR /node/* HTML pages (default 5m, max 7d) with gzip and brotli"
+  min_ttl     = 0
+  default_ttl = 300
+  max_ttl     = 604800
+  parameters_in_cache_key_and_forwarded_to_origin {
+    enable_accept_encoding_brotli = true
+    enable_accept_encoding_gzip   = true
+    cookies_config {
+      cookie_behavior = "none"
+    }
+    headers_config {
+      header_behavior = "none"
+    }
+    query_strings_config {
+      query_string_behavior = "none"
+    }
+  }
+}
+
 resource "aws_cloudfront_origin_access_control" "s3" {
   name                              = "${var.name_prefix}-s3"
   origin_access_control_origin_type = "s3"
@@ -467,8 +593,8 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override = true
     }
     strict_transport_security {
-      access_control_max_age_sec = var.hsts_max_age_seconds # short max-age, no preload until stable (03 §2.3 G)
-      include_subdomains         = false
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
     }
@@ -481,13 +607,22 @@ resource "aws_cloudfront_response_headers_policy" "site" {
       override        = true
     }
   }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
 }
 
-resource "aws_cloudfront_response_headers_policy" "artifacts" {
-  name = "${var.name_prefix}-artifacts-headers"
+# Dedicated policy for /api/* and /auth/* behaviors so CloudFront preserves `no-referrer`
+# (instead of downgrading to strict-origin-when-cross-origin, SEC-22).
+resource "aws_cloudfront_response_headers_policy" "api" {
+  name = "${var.name_prefix}-api-headers"
   security_headers_config {
     content_security_policy {
-      content_security_policy = "sandbox"
+      content_security_policy = local.site_csp
       override                = true
     }
     content_type_options {
@@ -495,9 +630,94 @@ resource "aws_cloudfront_response_headers_policy" "artifacts" {
     }
     strict_transport_security {
       access_control_max_age_sec = var.hsts_max_age_seconds
-      include_subdomains         = false
+      include_subdomains         = var.hsts_include_subdomains
       preload                    = false
       override                   = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
+}
+
+resource "aws_cloudfront_response_headers_policy" "artifacts" {
+  name = "${var.name_prefix}-artifacts-headers"
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = "sandbox; frame-ancestors 'none'"
+      override                = true
+    }
+    content_type_options {
+      override = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+    strict_transport_security {
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
+      preload                    = false
+      override                   = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
+    }
+  }
+}
+
+# Dedicated sandboxed response headers for /data/api/* and /data/api-manifest.json so S3-backed
+# JSON exports cannot execute scripts or render as same-origin HTML.
+resource "aws_cloudfront_response_headers_policy" "data_json" {
+  name = "${var.name_prefix}-data-json-headers"
+  security_headers_config {
+    content_security_policy {
+      content_security_policy = "default-src 'none'; sandbox; frame-ancestors 'none'"
+      override                = true
+    }
+    content_type_options {
+      override = true
+    }
+    frame_options {
+      frame_option = "DENY"
+      override     = true
+    }
+    referrer_policy {
+      referrer_policy = "no-referrer"
+      override        = true
+    }
+    strict_transport_security {
+      access_control_max_age_sec = var.hsts_max_age_seconds
+      include_subdomains         = var.hsts_include_subdomains
+      preload                    = false
+      override                   = true
+    }
+  }
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy"
+      value    = local.permissions_policy
+      override = true
     }
   }
 }
@@ -510,6 +730,18 @@ resource "aws_cloudfront_function" "viewer_request" {
   publish = true
   comment = "redirect hosts to the canonical name; map directory URIs to index.html"
   code = templatefile("${path.module}/viewer-request.js.tftpl", {
+    canonical      = local.canonical
+    redirect_hosts = var.redirect_hostnames
+  })
+}
+
+# Viewer request for /node/* (ADR 0050): edge 404 on malformed IDs and edge 308 redirect for missing trailing slash.
+resource "aws_cloudfront_function" "node_viewer_request" {
+  name    = "${var.name_prefix}-node-viewer-request"
+  runtime = "cloudfront-js-2.0"
+  publish = true
+  comment = "validate /node/<id>/ paths at the edge (404 invalid, 308 missing slash)"
+  code = templatefile("${path.module}/node-viewer-request.js.tftpl", {
     canonical      = local.canonical
     redirect_hosts = var.redirect_hostnames
   })
@@ -596,11 +828,75 @@ resource "aws_wafv2_web_acl" "site" {
             count {}
           }
         }
+        # Markdown drafts in MCP validate_draft and bug-report JSON bodies legitimately quote `../` include paths (#102577);
+        # count here so `block-generic-lfi-body-non-markdown` (priority 35) blocks everywhere else.
+        rule_action_override {
+          name = "GenericLFI_BODY"
+          action_to_use {
+            count {}
+          }
+        }
       }
     }
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "${var.name_prefix}-waf-common"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  rule {
+    name     = "block-generic-lfi-body-non-markdown"
+    priority = 35
+    action {
+      block {}
+    }
+    statement {
+      and_statement {
+        statement {
+          label_match_statement {
+            scope = "LABEL"
+            key   = "awswaf:managed:aws:core-rule-set:GenericLFI_Body"
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              and_statement {
+                statement {
+                  byte_match_statement {
+                    search_string         = "POST"
+                    positional_constraint = "EXACTLY"
+                    field_to_match {
+                      method {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+                statement {
+                  regex_match_statement {
+                    regex_string = "^/api/v1/(?:mcp|reports/[a-z-]+)$"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-generic-lfi-body"
       sampled_requests_enabled   = true
     }
   }
@@ -624,6 +920,10 @@ resource "aws_wafv2_web_acl" "site" {
             }
             text_transformation {
               priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
               type     = "LOWERCASE"
             }
           }
@@ -656,6 +956,10 @@ resource "aws_wafv2_web_acl" "site" {
             }
             text_transformation {
               priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
               type     = "LOWERCASE"
             }
           }
@@ -688,6 +992,10 @@ resource "aws_wafv2_web_acl" "site" {
             }
             text_transformation {
               priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
               type     = "LOWERCASE"
             }
           }
@@ -720,6 +1028,10 @@ resource "aws_wafv2_web_acl" "site" {
             }
             text_transformation {
               priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
               type     = "LOWERCASE"
             }
           }
@@ -733,6 +1045,64 @@ resource "aws_wafv2_web_acl" "site" {
     }
   }
 
+  # Per-IP rate limit covering SSR /node/* detail pages (ADR 0050).
+  rule {
+    name     = "rate-limit-node"
+    priority = 75
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 300
+        aggregate_key_type = "IP"
+        scope_down_statement {
+          byte_match_statement {
+            search_string         = "/node/"
+            positional_constraint = "STARTS_WITH"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "LOWERCASE"
+            }
+          }
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-node"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  # Catch-all per-IP rate limit covering default /* paths to cap cache-busting 404 floods
+  # hitting edge-not-found Lambda@Edge (SEC-21).
+  rule {
+    name     = "rate-limit-default"
+    priority = 80
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 3000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-default"
+      sampled_requests_enabled   = true
+    }
+  }
+
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.name_prefix}-site-waf"
@@ -740,6 +1110,52 @@ resource "aws_wafv2_web_acl" "site" {
   }
 
   tags = { "shrincs:role" = "web" }
+
+  lifecycle {
+    precondition {
+      condition     = var.region == "us-east-1"
+      error_message = "CloudFront WAFv2 WebACLs must be created in us-east-1."
+    }
+  }
+}
+
+# Per-IP rate-limiting WAFv2 WebACL for the untrusted artifacts host (T-30 / SEC-21).
+resource "aws_wafv2_web_acl" "artifacts" {
+  count       = var.enable_artifacts_waf ? 1 : 0
+  name        = "${var.name_prefix}-artifacts-waf"
+  description = "CloudFront WAF for ${var.artifacts_hostname}: per-IP download rate limit - T-30"
+  scope       = "CLOUDFRONT"
+
+  default_action {
+    allow {}
+  }
+
+  rule {
+    name     = "rate-limit-artifacts"
+    priority = 10
+    action {
+      block {}
+    }
+    statement {
+      rate_based_statement {
+        limit              = 1000
+        aggregate_key_type = "IP"
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-waf-rate-artifacts"
+      sampled_requests_enabled   = true
+    }
+  }
+
+  visibility_config {
+    cloudwatch_metrics_enabled = true
+    metric_name                = "${var.name_prefix}-artifacts-waf"
+    sampled_requests_enabled   = true
+  }
+
+  tags = { "shrincs:role" = "artifacts" }
 
   lifecycle {
     precondition {
@@ -824,7 +1240,7 @@ resource "aws_cloudfront_distribution" "site" {
     allowed_methods            = ["GET", "HEAD"]
     cached_methods             = ["GET", "HEAD"]
     cache_policy_id            = data.aws_cloudfront_cache_policy.optimized.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.data_json.id
     compress                   = true
   }
 
@@ -836,7 +1252,7 @@ resource "aws_cloudfront_distribution" "site" {
     allowed_methods            = ["GET", "HEAD"]
     cached_methods             = ["GET", "HEAD"]
     cache_policy_id            = aws_cloudfront_cache_policy.findings.id
-    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.data_json.id
     compress                   = true
   }
 
@@ -855,6 +1271,23 @@ resource "aws_cloudfront_distribution" "site" {
     }
   }
 
+  # CloudFront-cached SSR /node/* record pages from the private API VPC origin (ADR 0050).
+  ordered_cache_behavior {
+    path_pattern               = "/node/*"
+    target_origin_id           = "api"
+    viewer_protocol_policy     = "redirect-to-https"
+    allowed_methods            = ["GET", "HEAD"]
+    cached_methods             = ["GET", "HEAD"]
+    cache_policy_id            = aws_cloudfront_cache_policy.node_ssr.id
+    origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+    compress                   = true
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.node_viewer_request.arn
+    }
+  }
+
   dynamic "ordered_cache_behavior" {
     for_each = local.public_cached_api_paths
     content {
@@ -863,9 +1296,9 @@ resource "aws_cloudfront_distribution" "site" {
       viewer_protocol_policy     = "https-only"
       allowed_methods            = ["GET", "HEAD"]
       cached_methods             = ["GET", "HEAD"]
-      cache_policy_id            = aws_cloudfront_cache_policy.api_public.id
+      cache_policy_id            = contains(local.public_large_api_paths, ordered_cache_behavior.value) ? aws_cloudfront_cache_policy.api_large.id : aws_cloudfront_cache_policy.api_public.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api_public.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -880,7 +1313,7 @@ resource "aws_cloudfront_distribution" "site" {
       cached_methods             = ["GET", "HEAD"]
       cache_policy_id            = data.aws_cloudfront_cache_policy.disabled.id
       origin_request_policy_id   = aws_cloudfront_origin_request_policy.api.id
-      response_headers_policy_id = aws_cloudfront_response_headers_policy.site.id
+      response_headers_policy_id = aws_cloudfront_response_headers_policy.api.id
       compress                   = true
     }
   }
@@ -900,6 +1333,17 @@ resource "aws_cloudfront_distribution" "site" {
   tags = { "shrincs:role" = "web" }
 }
 
+# Publish CloudFront additional metrics to CloudWatch: OriginLatency, CacheHitRate and the
+# 502/503/504ErrorRate breakdown (standard metrics do not expose these).
+resource "aws_cloudfront_monitoring_subscription" "site" {
+  distribution_id = aws_cloudfront_distribution.site.id
+  monitoring_subscription {
+    realtime_metrics_subscription_config {
+      realtime_metrics_subscription_status = "Enabled"
+    }
+  }
+}
+
 # Untrusted job logs, cookie-less. origin_path pins the distribution to the public logs/ prefix, so the
 # private releases/ prefix is never reachable through it (the bucket policy below says the same).
 resource "aws_cloudfront_distribution" "artifacts" {
@@ -908,6 +1352,7 @@ resource "aws_cloudfront_distribution" "artifacts" {
   aliases         = [var.artifacts_hostname]
   price_class     = var.price_class
   comment         = "${var.name_prefix} artifacts (untrusted, cookie-less)"
+  web_acl_id      = var.enable_artifacts_waf ? aws_wafv2_web_acl.artifacts[0].arn : null
 
   origin {
     origin_id                = "artifacts"
@@ -959,8 +1404,19 @@ resource "aws_s3_bucket_policy" "site" {
         Effect    = "Allow"
         Principal = { Service = "cloudfront.amazonaws.com" }
         Action    = "s3:GetObject"
-        Resource  = ["${aws_s3_bucket.site.arn}/site/*", "${aws_s3_bucket.site.arn}/data/api/*", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
+        Resource  = ["${aws_s3_bucket.site.arn}/site/*", "${aws_s3_bucket.site.arn}/data/api/*.json", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
         Condition = { StringEquals = { "AWS:SourceArn" = aws_cloudfront_distribution.site.arn } }
+      },
+      {
+        Sid       = "DenyNonJsonApiDataPut"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:PutObject"
+        NotResource = [
+          "${aws_s3_bucket.site.arn}/site/*",
+          "${aws_s3_bucket.site.arn}/data/api/*.json",
+          "${aws_s3_bucket.site.arn}/data/api-manifest.json",
+        ]
       }
     ]
   })
@@ -1175,12 +1631,19 @@ data "aws_iam_policy_document" "api" {
   statement {
     sid       = "ApiDataExport"
     actions   = ["s3:PutObject"]
-    resources = ["${aws_s3_bucket.site.arn}/data/api/*", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/*.json", "${aws_s3_bucket.site.arn}/data/api-manifest.json"]
+  }
+  # Keep the API host's `data/api/*.json` wildcard out of the merge-train's status prefix.
+  statement {
+    sid       = "DenyMergeTrainStatusOverwrite"
+    effect    = "Deny"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.site.arn}/data/api/merge-train/*"]
   }
   statement {
     sid       = "OwnSecrets"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = concat([for s in aws_secretsmanager_secret.host : s.arn], [var.internal_hmac_secret_arn])
+    resources = concat([for s in aws_secretsmanager_secret.host : s.arn], [var.internal_hmac_secret_arn], local.extra_hmac_secret_arns)
   }
   dynamic "statement" {
     for_each = var.enable_prelaunch_brokers ? [1] : []
@@ -1301,6 +1764,11 @@ data "aws_iam_policy_document" "dlm_assume" {
       type        = "Service"
       identifiers = ["dlm.amazonaws.com"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
   }
 }
 
@@ -1403,9 +1871,8 @@ resource "aws_iam_role_policy" "deployer" {
   policy = data.aws_iam_policy_document.deployer.json
 }
 
-# memory_size and timeout are Lambda's maximums. Memory holds the compressed archive plus the whole unpacked tar
-# (untar.ts DEFAULT_LIMITS: 1 GiB + 3 GiB) with room to spare, and buys CPU; 1024 MB / 300 s ran at both ceilings
-# once the site passed 500 MiB (2026-12-13). site-deployer.test.ts keeps the two in step.
+# Memory holds streaming buffers and state headroom (the archive is streamed to /tmp, not held in RAM;
+# observed max 3.3 GB) and buys CPU; site-deployer.test.ts keeps the streaming memory math in step.
 resource "aws_lambda_function" "deployer" {
   function_name                  = local.deployer_fn
   role                           = aws_iam_role.deployer.arn
@@ -1414,12 +1881,12 @@ resource "aws_lambda_function" "deployer" {
   handler                        = "index.handler"
   runtime                        = "nodejs22.x"
   architectures                  = ["arm64"]
-  memory_size                    = 10240
+  memory_size                    = 4096
   timeout                        = 900
   reserved_concurrent_executions = 1
 
   ephemeral_storage {
-    size = 2048
+    size = 4096
   }
 
   environment {
@@ -1469,6 +1936,14 @@ resource "aws_lambda_permission" "deployer_schedule" {
 locals {
   edge_nf_fn  = "${var.name_prefix}-edge-not-found"
   edge_nf_zip = "${var.lambda_dist_dir}/edge-not-found.zip"
+}
+
+# Lambda@Edge logs to /aws/lambda/us-east-1.<function> in each edge region where it runs. Manage the us-east-1
+# log group so its retention is bounded (the function cannot set one itself: Lambda@Edge creates it on first use).
+resource "aws_cloudwatch_log_group" "edge_not_found" {
+  name              = "/aws/lambda/us-east-1.${local.edge_nf_fn}"
+  retention_in_days = var.lambda_log_retention_days
+  tags              = { "shrincs:role" = "web" }
 }
 
 data "aws_iam_policy_document" "edge_assume" {

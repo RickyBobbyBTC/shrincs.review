@@ -65,7 +65,7 @@ function makeClients(fetch: ReturnType<typeof fakeFetch>) {
 }
 
 describe("TaskApiAdapter (*Effect + TestClock)", () => {
-  it("dispatches directly to TaskApiClient.*Effect and GitHubClient.paginateEffect without Promise round-trips", async () => {
+  it("dispatches directly to TaskApiClient.*Effect and GitHubClient.graphqlEffect without Promise round-trips", async () => {
     const f = fakeFetch(
       (r) => (r.url.pathname === "/api/v1/status" ? jsonResponse({ pauses: [{ scope: "orchestrator" }] }) : undefined),
       (r) => (r.url.pathname === "/internal/leases/reassignable" ? jsonResponse({
@@ -78,9 +78,18 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
       (r) => (r.url.pathname === "/api/v1/queue" ? jsonResponse({
         kinds: [{ kind: "finding-review", open_slots: 3 }, { kind: "area-review", open_slots: 9 }],
       }) : undefined),
-      (r) => (r.url.pathname === `/repos/${REPO}/pulls` ? jsonResponse([
-        { number: 12, title: "FND-000012 sec: claim", body: "body", user: { id: 7, login: "a" }, head: { ref: "t/TASK-000001/1/FND-000012", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }] },
-      ]) : undefined),
+      (r) => (r.url.pathname === "/graphql" ? jsonResponse({
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [
+                { number: 12, title: "FND-000012 sec: claim", body: "body", author: { databaseId: 7 }, headRefName: "t/TASK-000001/1/FND-000012", labels: { nodes: [{ name: "state:intake" }] } },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        },
+      }) : undefined),
       (r) => (r.url.pathname === "/internal/orchestrator/credential" ? jsonResponse({ access_token: BEARER, expires_at: "x", session_id: "s" }) : undefined),
       (r) => (r.url.pathname === "/api/v1/admin/leases/LSE-000010/reassign" ? jsonResponse({ state: "requeued" }) : undefined),
       (r) => (r.url.pathname === "/internal/events" ? jsonResponse({ result: { recorded: true } }) : undefined),
@@ -91,7 +100,7 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
     const allReassignableEffectSpy = vi.spyOn(api, "allReassignableLeasesEffect");
     const credEffectSpy = vi.spyOn(api, "orchestratorCredentialEffect");
     const postEventEffectSpy = vi.spyOn(api, "postEventEffect");
-    const paginateEffectSpy = vi.spyOn(gh, "paginateEffect");
+    const graphqlEffectSpy = vi.spyOn(gh, "graphqlEffect");
 
     const adapter = new TaskApiAdapter({ api, github: () => gh, base: API, fetch: f });
 
@@ -118,7 +127,7 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
     expect(allReassignableEffectSpy).toHaveBeenCalledTimes(1);
     expect(credEffectSpy).toHaveBeenCalledTimes(1);
     expect(postEventEffectSpy).toHaveBeenCalledTimes(1);
-    expect(paginateEffectSpy).toHaveBeenCalledTimes(1);
+    expect(graphqlEffectSpy).toHaveBeenCalledTimes(1);
   });
 
   it("remains compatible with partial Promise-only test fakes and vi.spyOn overrides", async () => {
@@ -130,7 +139,7 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
     } as unknown as TaskApiClient;
     const fakeGh = {
       repo: REPO,
-      paginate: vi.fn(async () => []),
+      graphql: vi.fn(async () => ({ repository: { pullRequests: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } })),
     } as unknown as GitHubClient;
     const f = fakeFetch(() => jsonResponse({ ok: true }));
 
@@ -143,7 +152,7 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
 
     expect(fakeApi.publicGet).toHaveBeenCalledTimes(1);
     expect(fakeApi.allReassignableLeases).toHaveBeenCalledTimes(1);
-    expect(fakeGh.paginate).toHaveBeenCalledTimes(1);
+    expect(fakeGh.graphql).toHaveBeenCalledTimes(1);
     expect(fakeApi.orchestratorCredential).toHaveBeenCalledTimes(1);
     expect(fakeApi.postEvent).toHaveBeenCalledTimes(1);
   });
@@ -153,12 +162,19 @@ describe("TaskApiAdapter (*Effect + TestClock)", () => {
       let calls = 0;
       const gh = {
         repo: REPO,
-        paginateEffect: () => {
+        graphqlEffect: () => {
           calls++;
           if (calls === 1) return Effect.never;
-          return Effect.succeed([
-            { number: 9, title: "FND-000009 sec: claim", body: "", user: { id: 3, login: "u" }, head: { ref: "t/TASK-000001/1/FND-000009", sha: "s", repo: null }, base: { ref: "main", sha: "b" }, labels: [{ name: "state:intake" }] },
-          ]);
+          return Effect.succeed({
+            repository: {
+              pullRequests: {
+                nodes: [
+                  { number: 9, title: "FND-000009 sec: claim", body: "", author: { databaseId: 3 }, headRefName: "t/TASK-000001/1/FND-000009", labels: { nodes: [{ name: "state:intake" }] } },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          });
         },
       } as unknown as GitHubClient;
       const api = {} as TaskApiClient;
@@ -273,29 +289,38 @@ describe("GithubAdapter (*Effect + TestClock)", () => {
     expect(removeLabelEffectSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("computes orchestratorPrStatsEffect window using TestClock and excludes moot/bait closures", async () => {
-    const R = `/repos/${REPO}`;
+  it("computes orchestratorPrStatsEffect via filtered search using TestClock and excludes moot/bait closures", async () => {
     const mkPr = (n: number, extra: Record<string, unknown> = {}) => ({
       number: n,
-      head: { ref: `orchestrator/run/${n}`, repo: { full_name: REPO } },
       user: { login: "shrincs-review-orchestrator[bot]" },
       labels: [],
       ...extra,
     });
+    const queries: string[] = [];
     const f = fakeFetch((r) => {
-      if (r.url.pathname !== `${R}/pulls`) return undefined;
-      if (r.url.searchParams.get("state") === "open") {
-        return jsonResponse([mkPr(1), { number: 2, head: { ref: "other", repo: { full_name: REPO } }, user: { login: "alice" } }]);
+      if (r.url.pathname !== "/search/issues") return undefined;
+      const q = r.url.searchParams.get("q") ?? "";
+      queries.push(q);
+      if (q.includes("is:open")) {
+        return jsonResponse({
+          total_count: 2,
+          incomplete_results: false,
+          items: [mkPr(1), { number: 2, user: { login: "alice" } }],
+        });
       }
-      return jsonResponse([
-        mkPr(3, { closed_at: new Date(T0 - 2 * 86_400_000).toISOString(), merged_at: new Date(T0 - 2 * 86_400_000).toISOString() }),
-        mkPr(4, { closed_at: new Date(T0 - 1 * 86_400_000).toISOString(), merged_at: null }),
-        mkPr(5, { closed_at: new Date(T0 - 1 * 86_400_000).toISOString(), merged_at: null, labels: [{ name: "closed:moot" }] }),
-        mkPr(6, { closed_at: new Date(T0 - 10 * 86_400_000).toISOString(), merged_at: null }),
-      ]);
+      return jsonResponse({
+        total_count: 4,
+        incomplete_results: false,
+        items: [
+          mkPr(3, { closed_at: new Date(T0 - 2 * 86_400_000).toISOString(), pull_request: { merged_at: new Date(T0 - 2 * 86_400_000).toISOString() } }),
+          mkPr(4, { closed_at: new Date(T0 - 1 * 86_400_000).toISOString(), pull_request: { merged_at: null } }),
+          mkPr(5, { closed_at: new Date(T0 - 1 * 86_400_000).toISOString(), pull_request: { merged_at: null }, labels: [{ name: "closed:moot" }] }),
+          mkPr(6, { closed_at: new Date(T0 - 10 * 86_400_000).toISOString(), pull_request: { merged_at: null } }),
+        ],
+      });
     });
     const { gh } = makeClients(f);
-    const paginateEffectSpy = vi.spyOn(gh, "paginateEffect");
+    const requestEffectSpy = vi.spyOn(gh, "requestEffect");
     const adapter = new GithubAdapter({ github: () => gh, model: "test-model" });
 
     const stats = await runWithTestClock(Effect.gen(function* () {
@@ -303,8 +328,55 @@ describe("GithubAdapter (*Effect + TestClock)", () => {
       return yield* adapter.orchestratorPrStatsEffect(7);
     }));
 
-    expect(paginateEffectSpy).toHaveBeenCalledTimes(2);
+    expect(requestEffectSpy).toHaveBeenCalledTimes(2);
+    expect(queries).toEqual([
+      `repo:${REPO} is:pr author:app/shrincs-review-orchestrator is:open`,
+      `repo:${REPO} is:pr author:app/shrincs-review-orchestrator is:closed closed:>=2026-12-07`,
+    ]);
     expect(stats).toEqual({ open: 1, approved: 1, rejected_as_malfunction: 1 });
+  });
+
+  it("SEC-34: fails closed on incomplete or truncated orchestratorPrStats search results and paginates Link rel=next", async () => {
+    const mkPr = (n: number, extra: Record<string, unknown> = {}) => ({
+      number: n,
+      user: { login: "shrincs-review-orchestrator[bot]" },
+      labels: [],
+      ...extra,
+    });
+
+    // 1. incomplete_results: true fails closed
+    const fIncomplete = fakeFetch((r) =>
+      r.url.pathname === "/search/issues" ? jsonResponse({ total_count: 1, incomplete_results: true, items: [mkPr(1)] }) : undefined,
+    );
+    await expect(new GithubAdapter({ github: () => makeClients(fIncomplete).gh, model: "test-model" }).orchestratorPrStats(7))
+      .rejects.toThrow(/incomplete_results/);
+
+    // 2. total_count > items.length (truncated search) fails closed
+    const fTruncated = fakeFetch((r) =>
+      r.url.pathname === "/search/issues" ? jsonResponse({ total_count: 25, incomplete_results: false, items: [mkPr(1)] }) : undefined,
+    );
+    await expect(new GithubAdapter({ github: () => makeClients(fTruncated).gh, model: "test-model" }).orchestratorPrStats(7))
+      .rejects.toThrow(/truncated search results/);
+
+    // 3. Multi-page pagination via Link rel="next" succeeds when all items are fetched
+    const fPaged = fakeFetch((r) => {
+      if (r.url.pathname !== "/search/issues") return undefined;
+      const q = r.url.searchParams.get("q") ?? "";
+      if (q.includes("is:open")) {
+        const page = r.url.searchParams.get("page");
+        if (page === "2") return jsonResponse({ total_count: 2, incomplete_results: false, items: [mkPr(2)] });
+        return new Response(JSON.stringify({ total_count: 2, incomplete_results: false, items: [mkPr(1)] }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            link: `<https://api.github.com/search/issues?q=${encodeURIComponent(q)}&per_page=100&page=2>; rel="next"`,
+          },
+        });
+      }
+      return jsonResponse({ total_count: 0, incomplete_results: false, items: [] });
+    });
+    expect(await new GithubAdapter({ github: () => makeClients(fPaged).gh, model: "test-model" }).orchestratorPrStats(7))
+      .toEqual({ open: 2, approved: 0, rejected_as_malfunction: 0 });
   });
 });
 

@@ -124,6 +124,12 @@ variable "verify_merge_group_ci" {
   default     = false
 }
 
+variable "enable_hygiene_org_blocking" {
+  description = "Opt-in: grant broker-hygiene organization_user_blocking:write so spam-guard can org-block untrusted malware accounts."
+  type        = bool
+  default     = false
+}
+
 variable "enable_merge_train" {
   description = "Creates broker-train for the merge-train host and the train App's KMS key (ADR 5098)."
   type        = bool
@@ -181,9 +187,31 @@ variable "token_cache_seconds" {
 }
 
 variable "broker_reserved_concurrency" {
-  description = "-1 = unreserved."
+  description = "Default dedicated reserved concurrency for each GitHub App token broker not listed in broker_reserved_concurrency_overrides (prevents unreserved-pool deadlock)."
   type        = number
-  default     = -1
+  default     = 2
+  validation {
+    condition     = var.broker_reserved_concurrency == -1 || var.broker_reserved_concurrency >= 1
+    error_message = "broker_reserved_concurrency must be -1 (unreserved) or at least 1."
+  }
+}
+
+variable "broker_reserved_concurrency_overrides" {
+  description = "Per-broker dedicated reserved concurrency overrides for high-throughput or critical callers. hygiene-read applies to each reader App's broker as well."
+  type        = map(number)
+  default = {
+    hygiene         = 10
+    merge           = 5
+    "hygiene-read"  = 10
+    collector       = 5
+    reporter        = 3
+    train           = 2
+    "train-verdict" = 8
+  }
+  validation {
+    condition     = alltrue([for v in values(var.broker_reserved_concurrency_overrides) : v >= 1])
+    error_message = "Every broker_reserved_concurrency_overrides value must be at least 1."
+  }
 }
 
 variable "jobs_queue_arn" {
@@ -219,9 +247,19 @@ variable "orchestrator_events_queue_url" {
 }
 
 variable "webhook_reserved_concurrency" {
-  description = "03 §2.3 D webhook flow step 1 (raised from 20 to 100 for high-volume review bursts; account limit 400)."
+  description = "03 §2.3 D webhook flow step 1 (raised from 100 to 110 while preserving >=188 unreserved for hygiene; account limit 400)."
   type        = number
-  default     = 100
+  default     = 110
+}
+
+variable "hygiene_reserved_concurrency" {
+  description = "Reserved concurrency of the hygiene Lambda; -1 = unreserved. A reservation is also a cap: the gate reached 188 concurrent runs on 2026-12-17, and the 400 account limit, the 100 AWS keeps unreserved and the other reservations leave no room for a cap that high. Set one only after the account limit is raised."
+  type        = number
+  default     = -1
+  validation {
+    condition     = var.hygiene_reserved_concurrency == -1 || var.hygiene_reserved_concurrency >= 200
+    error_message = "hygiene_reserved_concurrency must be -1 (unreserved) or at least 200, above the gate's observed peak."
+  }
 }
 
 variable "merge_queue_reserved_concurrency" {
@@ -281,6 +319,16 @@ variable "sweeper_schedule" {
   default     = "rate(1 hour)"
 }
 
+variable "train_verdict_memory_mb" {
+  description = "Memory (MB) of the isolated read-only train-verdict Lambda. 1536 MB covers the observed 406 MB p50 / 880 MB max I/O-bound runtime (down from hygiene's 10240 MB)."
+  type        = number
+  default     = 1536
+  validation {
+    condition     = var.train_verdict_memory_mb >= 1024 && var.train_verdict_memory_mb <= 10240
+    error_message = "train_verdict_memory_mb must be between 1024 and 10240 MB."
+  }
+}
+
 variable "site_deployer_function_name" {
   description = "The site-deployer Lambda (modules/web-host) that webhook-ingest invokes on site-relevant pushes."
   type        = string
@@ -294,6 +342,16 @@ variable "orchestrator_bot_user_id" {
   validation {
     condition     = can(regex("^([1-9][0-9]*)?$", var.orchestrator_bot_user_id))
     error_message = "Expected a positive decimal GitHub user ID or an empty string."
+  }
+}
+
+variable "pr_broker_bot_user_ids" {
+  description = "Numeric GitHub user IDs of the bots that open pull requests for contributors (POST /api/v1/pulls). Only their fork PRs are credited to the fork's owner; an empty list credits them to the bot."
+  type        = list(string)
+  default     = ["367481114"] # shrincs-review-bot[bot]
+  validation {
+    condition     = alltrue([for id in var.pr_broker_bot_user_ids : can(regex("^[1-9][0-9]*$", id))])
+    error_message = "Each entry must be a positive decimal GitHub user ID."
   }
 }
 

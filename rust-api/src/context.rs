@@ -1,11 +1,11 @@
-//! The application and one request's view of it. Mirrors api/src/context.ts.
+//! The application and one request's view of it.
 //!
 //! - `App` lives as long as the process: configuration, the content in force, outbound dependencies and everything
 //!   TypeScript keeps in module variables or closures.
 //! - `Ctx` lives as long as one request (or one background job): the content as it was when the request began, and the
 //!   database connection it holds. Handlers take `&Ctx` where TypeScript takes `ctx`.
 use crate::{
-    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudget}, snapshot_service::SnapshotService,
+    app::SnapshotCache, checker::{loader, minisign::MinisignKey, model::{GovernanceRoster, RepoContent}, policy::Policy}, db::Db, http_boundary::WAITS, js, latch::Latch, ratelimit::{RateLimiter, WorkBudgets}, snapshot_service::SnapshotService,
     util::{ApiError, Category, Error, Ms, Res, base64url, hex},
 };
 use parking_lot::{Mutex, RwLock};
@@ -58,10 +58,14 @@ impl Default for ApiConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ApiSecrets {
-    /// Shared HMAC key for /internal/* (03 §2.3 A).
+    /// Core-tier shared HMAC key for /internal/* (03 §2.3 A).
     pub internal_hmac_key: String,
+    /// Optional LLM-tier HMAC key for auto-reviewer and orchestrator.
+    pub internal_hmac_key_llm: Option<String>,
+    /// Optional Mirror-tier HMAC key for mirror-feedback-translator and mirror-sync.
+    pub internal_hmac_key_mirror: Option<String>,
     /// Key for keyed hashes of source addresses (REQ-1318).
     pub address_hash_key: String,
     /// Key signing requests queued for the bot (accept-answer, REQ-1005).
@@ -139,7 +143,7 @@ pub enum CallError {
 }
 
 /// Everything outside the process: `dep` and `function` are the names in the TypeScript interfaces (`github`
-/// `fetchViewer`). Arguments and result are JSON as in the traces; dates are ISO strings. Typed wrappers live beside the
+/// `fetchViewer`). Arguments and result are JSON as in the recording of tests/replay; dates are ISO strings. Typed wrappers live beside the
 /// code that uses them (github.rs).
 pub trait Outbound: Send + Sync {
     fn call(&self, dep: &str, function: &str, args: &[Value]) -> Result<Value, CallError>;
@@ -222,12 +226,20 @@ pub struct App {
     pub limiter: Mutex<RateLimiter>,
     /// Buckets of addresses.
     pub ip_limiter: Mutex<RateLimiter>,
-    pub mcp_work: Mutex<WorkBudget>,
+    /// Anonymous MCP working-time allowances, bounded and keyed by caller address.
+    pub mcp_work: Mutex<WorkBudgets>,
     pub cache: Mutex<SnapshotCache>,
+    write_overload: Mutex<Option<WriteOverload>>,
     /// Set when snapshots are built beside the requests (`readWorkers`), as in production.
     pub snapshots: OnceLock<SnapshotService>,
     /// State of one module, by type: `ctx.app.state.get(|| Mutex::new(Replays::default()))`.
     pub state: Memo,
+}
+
+struct WriteOverload {
+    since: Ms,
+    until: Ms,
+    refusals: u64,
 }
 
 impl App {
@@ -235,7 +247,33 @@ impl App {
         App {
             host, outbound, loader, config: RwLock::new(config.into()), secrets: RwLock::new(secrets.into()), flags: RwLock::new(flags.into()), content: RwLock::new(content), publication: Mutex::default(),
             limiter: Default::default(), ip_limiter: Default::default(), mcp_work: Default::default(), cache: Default::default(), snapshots: OnceLock::new(), state: Memo::default(),
+            write_overload: Mutex::default(),
         }
+    }
+
+    pub(crate) fn record_write_refusal(&self) -> u64 {
+        let mut overload = self.write_overload.lock();
+        let now = self.host.now();
+        let until = now + 2 * crate::app::CACHE_MS;
+        match overload.as_mut() {
+            Some(active) if (active.since..active.until).contains(&now) => {
+                active.until = until;
+                active.refusals = active.refusals.saturating_add(1);
+                active.refusals
+            }
+            _ => {
+                *overload = Some(WriteOverload { since: now, until, refusals: 1 });
+                1
+            }
+        }
+    }
+
+    /// Keep one cache key per burst until two public cache periods after its last refusal.
+    /// A new burst must not revive an old status generated just before recovery.
+    pub(crate) fn write_overload_since(&self) -> Option<Ms> {
+        let overload = self.write_overload.lock();
+        let active = overload.as_ref()?;
+        (active.since..active.until).contains(&self.host.now()).then_some(active.since)
     }
 
     pub fn ctx(self: &Arc<App>, db: Db) -> Ctx {
@@ -412,7 +450,7 @@ impl Ctx {
     pub fn random(&self) -> f64 {
         self.app.host.random()
     }
-    /// `randomToken(n)`. The order of draws must be the TypeScript order: see PORTING.md.
+    /// `randomToken(n)`. The recorded steps count the draws and depend on their order (tests/replay).
     pub fn random_token(&self, bytes: usize) -> String {
         base64url(&self.app.host.random_bytes(bytes))
     }

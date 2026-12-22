@@ -51,6 +51,7 @@ impl AttEnv {
             internal_hmac_key: "test-internal-hmac-key".into(),
             address_hash_key: "test-addr-key".into(),
             bot_request_key: "test-bot-key".into(),
+            ..ApiSecrets::default()
         };
         let app = Arc::new(App::new(Box::new(Clock(clock)), Box::new(Nobody), Box::new(DiskLoader), config, secrets, Flags::default(), content));
         let db = open_db(None).unwrap();
@@ -63,7 +64,7 @@ impl AttEnv {
         let key = self.app.secrets.read().internal_hmac_key.clone();
         let payload = format!("{ts}.{delivery}.{body}");
         let sig1 = format!("sha256={}", hmac_hex(&key, &payload));
-        let sig2 = format!("sha256={}", hmac_hex(&key, &format!("{}\n{path}\n{payload}", method.to_uppercase())));
+        let sig2 = format!("sha256={}", hmac_hex(&key, format!("{}\n{path}\n{payload}", method.to_uppercase())));
         let headers = vec![
             ("content-type".into(), "application/json".into()),
             (HEADER_TIMESTAMP.into(), ts),
@@ -85,12 +86,12 @@ impl AttEnv {
 
 #[test]
 fn v27_migration_and_http_internal_ingestion_snapshot_and_audit_replay() {
-    assert_eq!(MIGRATIONS.len(), 27);
+    assert_eq!(MIGRATIONS.len(), 29);
     let env = AttEnv::new("quarantine");
     {
         let db = Db::hold(&env.db);
         let ver: i64 = db.count("SELECT version FROM schema_version", []).unwrap();
-        assert_eq!(ver, 27);
+        assert_eq!(ver, 29);
     }
 
     let hash = "a".repeat(64);
@@ -125,6 +126,16 @@ fn v27_migration_and_http_internal_ingestion_snapshot_and_audit_replay() {
     assert_eq!(dup["recorded"], true);
     assert_eq!(dup["duplicate"], true);
 
+    // The length of a link is counted in UTF-16 units, as TypeScript did.
+    let link = |url: String| {
+        let mut ev = payload.as_object().unwrap().clone();
+        ev.insert("delivery_key".into(), "exec-harness-untrusted-1-aaa".into());
+        ev.insert("check_url".into(), url.into());
+        record_execution_attestation(&ctx, &ev, "req-link").is_ok()
+    };
+    assert!(link(format!("https://{}", "\u{1f600}".repeat(250))) && link("https://a\u{85}b".into()));
+    assert!(!link(format!("https://{}", "\u{1f600}".repeat(251))) && !link("https://a\u{feff}b".into()) && !link("https://".into()));
+
     // Exposed in ApiSnapshot under `execution_attestations` in the expected wire order.
     let snap = build_snapshot(&ctx, 500, false).unwrap();
     let snap_keys: Vec<&str> = snap.as_object().unwrap().keys().map(String::as_str).collect();
@@ -142,13 +153,20 @@ fn v27_migration_and_http_internal_ingestion_snapshot_and_audit_replay() {
     assert_eq!(atts[0]["duration_s"], 14);
     assert_eq!(atts[0]["toolchain_digest"], "sha256:0123456789ab");
     assert_eq!(atts[0]["check_url"], "https://github.com/shrincsnet/shrincs.review/runs/999");
+    assert_eq!(atts[0]["log_excerpt"]["_untrusted"], true);
+    assert_eq!(atts[0]["log_excerpt"]["object_id"], "FND-000004#attestation:harness-untrusted");
+    assert!(atts[0]["log_excerpt"]["content"].as_str().unwrap().contains("PASS: witness reproduced bug"));
 
-    // Audit replay deterministically restores execution_attestations.
+    // Audit replay deterministically restores execution_attestations (each snapshot draw uses a fresh boundary).
     let audit = all_audit(&ctx.db).unwrap();
     let fresh_db = open_db(None).unwrap();
     let fresh_ctx = env.app.ctx(Db::hold(&fresh_db));
     rebuild_from_audit(&fresh_ctx, &audit).unwrap();
-    assert_eq!(all_execution_attestations(&fresh_ctx).unwrap(), *atts);
+    let strip_boundary = |rows: &[Value]| -> String {
+        let re = regex::Regex::new(r#"(UNTRUSTED_|"boundary":")[0-9a-f]{32}"#).unwrap();
+        re.replace_all(&serde_json::to_string(rows).unwrap(), "$1").into_owned()
+    };
+    assert_eq!(strip_boundary(&all_execution_attestations(&fresh_ctx).unwrap()), strip_boundary(atts));
 }
 
 #[test]
@@ -399,4 +417,92 @@ fn api_config_parses_and_validates_runner_fleet_mode() {
 
     // Keep fixture() referenced so unused warning never fires if common changes.
     let _ = fixture();
+}
+
+#[test]
+fn live_attestation_rolls_back_atomically_when_post_insert_settlement_fails_so_retry_succeeds() {
+    // Issue #61902: if prover_verified / resettle fails inside http_internal::events (`ctx.db.at_once`),
+    // execution_attestations must roll back atomically so retrying with the same delivery_key runs to completion
+    // instead of returning `duplicate: true` and permanently skipping prover_verified/resettle.
+    let env = common::Env::new();
+    let mut cfg = (**env.app.config.read()).clone();
+    cfg.runner_fleet_mode = "live".into();
+    *env.app.config.write() = Arc::new(cfg);
+
+    let ctx = env.app.ctx(Db::hold(&env.db));
+    let now = ctx.now_iso();
+    let f_hash = "b".repeat(64);
+    ctx.db
+        .run(
+            "INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, reserved_micros, finding_hash, created_at, updated_at)
+             VALUES ('ARJ-atomic-1', 'finding', 'FND-961902', ?, 'dispatched', 1000, ?, ?, ?)",
+            params![f_hash, f_hash, now, now],
+        )
+        .unwrap();
+    apply_result(
+        &ctx,
+        json!({
+            "job_id": "ARJ-atomic-1",
+            "ok": true,
+            "cost_micros": 10,
+            "model": "ergo-1.0",
+            "input_citations": [],
+            "result": {
+                "verdict": "valid",
+                "severity": "medium",
+                "confidence": 0.9,
+                "citations": [],
+                "duplicate_of": null,
+                "reasoning": "Proof-related finding awaiting prover verification.",
+                "proof_related": true
+            }
+        })
+        .as_object()
+        .unwrap(),
+        "req-designate-61902",
+    )
+    .unwrap();
+
+    // Inject a transient failure during prover_verified's UPDATE on designations.
+    ctx.db
+        .batch("CREATE TEMP TRIGGER fail_pv BEFORE UPDATE OF prover_verified_by ON designations BEGIN SELECT RAISE(ABORT, 'transient-resettle-failure'); END;")
+        .unwrap();
+
+    let ev = json!({
+        "type": "execution.attested",
+        "delivery_key": "exec-atomic-61902",
+        "object": "FND-961902",
+        "content_hash": f_hash,
+        "job_type": "lean-build",
+        "status": "passed",
+        "exit_code": 0,
+        "duration_s": 5,
+        "at": now
+    });
+
+    // Run inside `db.at_once`, matching `http_internal::events`.
+    let first = ctx.db.at_once(|| record_execution_attestation(&ctx, ev.as_object().unwrap(), "req-att-fail")).unwrap();
+    assert!(first.is_err(), "injected trigger should fail the first delivery");
+
+    // Crucial: execution_attestations row MUST have rolled back so retry does not hit duplicate: true!
+    let rows_after_fail: i64 = ctx
+        .db
+        .count("SELECT COUNT(*) FROM execution_attestations WHERE delivery_key = 'exec-atomic-61902'", [])
+        .unwrap();
+    assert_eq!(rows_after_fail, 0, "failed post-insert effect must roll back execution_attestations");
+    assert_eq!(designation_row(&ctx, "FND-961902").unwrap().unwrap().prover_verified_by, None);
+
+    // Clear the transient failure and retry with the exact same delivery_key.
+    ctx.db.batch("DROP TRIGGER temp.fail_pv;").unwrap();
+    let retry = ctx
+        .db
+        .at_once(|| record_execution_attestation(&ctx, ev.as_object().unwrap(), "req-att-retry"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry["duplicate"], false, "{retry}");
+    assert_eq!(retry["prover_verified"], true, "{retry}");
+    assert_eq!(
+        designation_row(&ctx, "FND-961902").unwrap().unwrap().prover_verified_by.as_deref(),
+        Some("system:witness-runner")
+    );
 }

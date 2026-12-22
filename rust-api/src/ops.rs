@@ -1,12 +1,12 @@
-//! Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations. Mirrors api/src/ops.ts.
+//! Profile, reports, ledger, admin controls, badge actions and internal (HMAC) operations.
 //! `report`, `confirmHuman` and `acceptAnswer` go into ops_community.rs (part 7).
 use crate::attestations::record_execution_attestation;
 use crate::mirror_feedback::{record_mirror_feedback, record_mirror_published};
 use crate::{
-    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, RequestBinding, verify_internal}, replenish::replenish_policy}, context::Ctx,
+    audit::{AuditInput, append_audit}, autoreview::apply_result, checker::{internal_hmac::{HmacHeaders, InternalTier, RequestBinding, verify_internal_tiered}, replenish::replenish_policy}, context::Ctx,
     controls::{delete_control, get_control, set_control}, db::{bind, number},
     implementers::{offer_for, operator_audit, operator_audit_entries, pending_roster, reservations, reserve, verify_fixed}, internal::release_on_close, js, ledger_reads::{read_ledger_entries, read_ledger_watermark},
-    leases::{in_grace, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
+    leases::{in_grace, lease_is_api_only_misalignment, lease_public, lease_row, link_submission, void_foreign_submissions}, onboarding::standing,
     people::{
         REVERSAL_EVENT, effective_tier, is_badge, is_maintainer, limits, limits_key, on_probation, person_row, public_exception, public_implementer, refresh_tier, require_person, sync_exception,
     },
@@ -88,9 +88,17 @@ pub fn me(ctx: &Ctx, person: i64, request_id: &str) -> Res<Value> {
     let resets_at = iso(now - now.rem_euclid(DAY) + DAY);
     let since = iso(now - 24 * HOUR);
     let active = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", [p.id])?;
-    let non_submitted = ctx.db.count(
-        "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", params![p.id, since],
-    )?;
+    // Match `people::limits` hoarding exclusion (`already-reported`, `guardrail`, `submitted`, and system reasons, #113627).
+    let excluded = ["submitted", "already-reported", crate::guardrail::GUARDRAIL_REASON]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(strings(ctx.policy.at(&["leases", "system_release_reasons"])));
+    let mut non_sub_args = crate::db::Args::default();
+    let non_sub_sql = format!(
+        "SELECT COUNT(*) AS n FROM leases WHERE holder = {} AND state = 'released' AND release_reason NOT IN {} AND ended_at >= {}",
+        non_sub_args.put(p.id), non_sub_args.list(excluded), non_sub_args.put(since),
+    );
+    let non_submitted = ctx.db.count(&non_sub_sql, non_sub_args.params())?;
     let fulfilled = ctx.db.count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'fulfilled'", [p.id])?;
     // Report only headroom whose rules are enforced from these tables today. Point caps settle by acceptance day, not
     // by the ledger's posting timestamp, so deriving them from today's ledger rows would misreport posting time.
@@ -171,6 +179,8 @@ pub struct LedgerInput {
     pub event: String,
     pub subject: String,
     pub agent: Value,
+    /// Why a reversal entry stopped an earlier entry standing. None on ordinary rows and legacy reversals.
+    pub reversal_reason: Option<String>,
 }
 
 /// Post one ledger entry. SEAM: amounts come from the outcome engine (checker points rules) via /internal/events.
@@ -183,17 +193,21 @@ pub fn post_ledger(ctx: &Ctx, e: &LedgerInput, actor: &str, request_id: &str, re
         let at = ctx.now_iso();
         let version = ctx.policy.at(&["points", "version"]).cloned().unwrap_or_default();
         let agent = js::truthy(Some(&e.agent)).then(|| js::stringify(&e.agent));
+        let reversal_reason = e.reversal_reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(|r| js::slice(r, 0, 1000).into_owned());
         ctx.db.run(
-            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses],
+            "INSERT INTO ledger (seq, person, centipoints, event, subject, policy_version, at, agent, reverses, reversal_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![seq, e.person, number(e.centipoints), e.event, e.subject, version.as_str(), at, agent, reverses, reversal_reason.as_deref()],
         )?;
+        let mut data = json!({
+            "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
+            "agent": e.agent, "reverses": reverses,
+        });
+        if let Some(reason) = &reversal_reason {
+            data["reversal_reason"] = reason.as_str().into();
+        }
         append_audit(ctx, AuditInput {
             at: at.clone(), actor: actor.into(), op: "ledger.post", object: e.subject.clone(), new_state: Some(js::number_text(e.centipoints)), reason: Some(e.event.clone()),
-            request_id: request_id.into(),
-            data: json!({
-                "seq": seq, "person": e.person, "centipoints": js::num(e.centipoints), "event": e.event, "subject": e.subject, "policy_version": version, "at": at,
-                "agent": e.agent, "reverses": reverses,
-            }), ..Default::default()
+            request_id: request_id.into(), data, ..Default::default()
         })?;
         if person_row(ctx, e.person)?.is_some() {
             let t = refresh_tier(ctx, e.person, None, "system")?;
@@ -214,7 +228,10 @@ pub fn reverse_ledger(ctx: &Ctx, seq: i64, actor: &str, request_id: &str) -> Res
         return invalid("already-reversed");
     }
     // Subtracting gives 0 for 0, where negating gives -0.
-    let back = LedgerInput { person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null };
+    let back = LedgerInput {
+        person, centipoints: 0.0 - centipoints, event: REVERSAL_EVENT.into(), subject, agent: Value::Null,
+        reversal_reason: Some(format!("Manual reversal requested by {actor}")),
+    };
     post_ledger(ctx, &back, actor, request_id, Some(seq))
 }
 
@@ -318,7 +335,7 @@ pub enum ControlActor<'a> {
 }
 
 /// `OPERATOR_ACTOR_RE`.
-fn is_operator(actor: &str) -> bool {
+pub fn is_operator(actor: &str) -> bool {
     static ACTOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^operator:[a-z0-9][a-z0-9-]{0,31}$").unwrap());
     ACTOR.is_match(actor)
 }
@@ -557,14 +574,28 @@ pub fn record_delivery(ctx: &Ctx, delivery: &str) -> Res {
     Ok(())
 }
 
-/// Verify the internal HMAC headers (ADR 0007/4002). Returns the delivery ID; `dedupe` also claims it. Every caller binds the
-/// request: pass `req` with the method and the raw path and query.
-pub fn verify_hmac(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<String> {
-    let delivery = verify_internal(&ctx.secrets.internal_hmac_key, h, body, ctx.now(), req).map_err(|reason| ApiError::new(Category::Unauthenticated, reason))?;
+/// Verify the internal HMAC headers against the configured tiered keys (ADR 0007/4002).
+/// Returns `(delivery_id, matched_tier)`; `dedupe` also claims the delivery ID.
+pub fn verify_hmac_tiered(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<(String, InternalTier)> {
+    let (delivery, tier) = verify_internal_tiered(
+        &ctx.secrets.internal_hmac_key,
+        ctx.secrets.internal_hmac_key_llm.as_deref(),
+        ctx.secrets.internal_hmac_key_mirror.as_deref(),
+        h,
+        body,
+        ctx.now(),
+        req,
+    ).map_err(|reason| ApiError::new(Category::Unauthenticated, reason))?;
     if dedupe {
         record_delivery(ctx, delivery)?;
     }
-    Ok(delivery.to_owned())
+    Ok((delivery.to_owned(), tier))
+}
+
+/// Verify the internal HMAC headers (ADR 0007/4002). Returns the delivery ID; `dedupe` also claims it. Every caller binds the
+/// request: pass `req` with the method and the raw path and query.
+pub fn verify_hmac(ctx: &Ctx, h: &HmacHeaders, body: &str, dedupe: bool, req: Option<RequestBinding>) -> Res<String> {
+    verify_hmac_tiered(ctx, h, body, dedupe, req).map(|(delivery, _)| delivery)
 }
 
 /// One webhook or Lambda event: POST /internal/events. Deliveries can arrive twice (the route claims the delivery ID) and out of
@@ -578,10 +609,33 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         Some(kind @ ("pr.closed" | "pr.merged")) => pr_ended(ctx, ev, int("pr")?, kind == "pr.merged", request_id),
         Some("pr.checks") => {
             let pr = int("pr")?;
+            let conclusion = text("conclusion");
+            let head_sha = ev.get("head_sha").and_then(Value::as_str).filter(|s| !s.is_empty());
+            let now = ctx.now_iso();
             // Only an open pull request can be failing (protocol 5.2: the remedies are fix or close).
+            // Issue #88279: ignore stale `failure` check events for an older head SHA once `prs.head_sha`
+            // has moved ahead; passing checks clear `failing_since` and advance `head_sha`.
             ctx.db.run(
-                "UPDATE prs SET failing_since = CASE WHEN state = 'open' AND ?1 = 'failure' THEN COALESCE(failing_since, ?2) ELSE NULL END, updated_at = CASE WHEN state = 'open' THEN ?2 ELSE updated_at END WHERE pr = ?3",
-                params![text("conclusion"), ctx.now_iso(), pr],
+                "UPDATE prs SET
+                  failing_since = CASE
+                    WHEN state = 'open' AND ?1 = 'failure' THEN
+                      CASE
+                        WHEN head_sha IS NOT NULL AND ?4 IS NOT NULL AND head_sha != ?4 THEN failing_since
+                        ELSE COALESCE(failing_since, ?2)
+                      END
+                    ELSE NULL
+                  END,
+                  head_sha = CASE
+                    WHEN state = 'open' AND ?1 != 'failure' AND ?4 IS NOT NULL THEN ?4
+                    WHEN state = 'open' AND head_sha IS NULL AND ?4 IS NOT NULL THEN ?4
+                    ELSE head_sha
+                  END,
+                  updated_at = CASE
+                    WHEN state = 'open' AND NOT (?1 = 'failure' AND head_sha IS NOT NULL AND ?4 IS NOT NULL AND head_sha != ?4) THEN ?2
+                    ELSE updated_at
+                  END
+                WHERE pr = ?3",
+                params![conclusion, now, pr, head_sha],
             )?;
             Ok(json!({ "pr": pr }))
         }
@@ -603,6 +657,7 @@ pub fn handle_event(ctx: &Ctx, ev: &Object, request_id: &str) -> Res<Value> {
         Some("ledger.post") => {
             let entry = LedgerInput {
                 person: int("person")?, centipoints: int("centipoints")? as f64, event: text("event"), subject: text("subject"), agent: ev.get("agent").cloned().unwrap_or_default(),
+                reversal_reason: ev.get("reversal_reason").and_then(Value::as_str).map(str::to_owned),
             };
             Ok(json!({ "seq": post_ledger(ctx, &entry, OUTCOME, request_id, None)? }))
         }
@@ -653,6 +708,8 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
     let named = ev.get("lease").and_then(Value::as_str).filter(|l| !l.is_empty());
     let text = |key: &str| ev.get(key).and_then(Value::as_str);
     let failing = text("checks") == Some("failing");
+    let head_sha = text("head_sha").filter(|s| !s.is_empty());
+    let is_opened = text("type") == Some("pr.opened");
     let now = ctx.now_iso();
     ctx.db.tx(|| {
         // The lease comes from the head branch name, which anyone can choose. Record it only when the PR author
@@ -663,15 +720,25 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
         // `pr.merged`, and that late event must not put the pull request back on the author's attention list, take
         // the task back to awaiting-outcome or reset its intake page (issues 16785, 17658, 20850). GitHub cannot
         // reopen a merged pull request, so nothing is lost by ignoring the event.
-        if ctx.db.get::<String>("SELECT state FROM prs WHERE pr = ?", [pr])?.as_deref() == Some("merged") {
+        let existing = ctx.db.get::<(String, Option<String>)>("SELECT state, head_sha FROM prs WHERE pr = ?", [pr])?;
+        if existing.as_ref().is_some_and(|(s, _)| s == "merged") {
             return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
         }
-        ctx.db.run(
-            "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'open', ?, ?, ?)
-              ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
-              failing_since = CASE WHEN ? = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END",
-            params![pr, author, failing.then_some(&now), lease.as_ref().map(|l| &l.id), now, failing],
-        )?;
+        // Issue #88279: a delayed `pr.opened` failure for an older commit must not clobber a newer open head SHA.
+        let stale_opened_failure = is_opened
+            && failing
+            && existing.as_ref().is_some_and(|(s, cur_sha)| {
+                s == "open" && cur_sha.as_deref().is_some_and(|cur| head_sha.is_some_and(|incoming| cur != incoming))
+            });
+        if !stale_opened_failure {
+            ctx.db.run(
+                "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at, head_sha) VALUES (?, ?, 'open', ?, ?, ?, ?)
+                  ON CONFLICT(pr) DO UPDATE SET state = 'open', lease = excluded.lease, updated_at = excluded.updated_at,
+                  head_sha = COALESCE(excluded.head_sha, prs.head_sha),
+                  failing_since = CASE WHEN ? = 1 THEN COALESCE(prs.failing_since, excluded.updated_at) ELSE NULL END",
+                params![pr, author, failing.then_some(&now), lease.as_ref().map(|l| &l.id), now, head_sha, failing],
+            )?;
+        }
         // Links to this PR from anyone but its author are void, and so is a fulfilment such a link caused.
         void_foreign_submissions(ctx, pr, author, request_id, WEBHOOK)?;
         let mut out = Object::new();
@@ -733,8 +800,34 @@ fn pr_opened(ctx: &Ctx, ev: &Object, pr: i64, author: i64, request_id: &str) -> 
 fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> Res<Value> {
     let now = ctx.now_iso();
     ctx.db.tx(|| {
+        // Mirror `pr_opened`'s monotonicity guard: a stale redelivered `pr.closed` must never regress a
+        // `merged` PR back to `closed`, mark its intake `withdrawn`, or release fulfilled leases/slots.
+        if !merged && ctx.db.get::<String>("SELECT state FROM prs WHERE pr = ?", [pr])?.as_deref() == Some("merged") {
+            return Ok(json!({ "pr": pr, "recorded": false, "state": "merged" }));
+        }
         let state = if merged { "merged" } else { "closed" };
-        ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
+        let updated = ctx.db.run("UPDATE prs SET state = ?, failing_since = NULL, updated_at = ? WHERE pr = ?", params![state, now, pr])?;
+        if !merged && updated == 0 {
+            // Issue #75056: when `pr.opened` was missed and the PR closes unmerged, `UPDATE prs` matches 0 rows
+            // and leaves orphan submissions treated as open via `COALESCE(p.state, 'open')`. Upsert a closed
+            // PR row whenever an author or linked submission/intake identifies it.
+            let sub = ctx.db.get::<(i64, String)>(
+                "SELECT l.holder, s.lease FROM submissions s JOIN leases l ON l.id = s.lease WHERE s.pr = ? ORDER BY s.closing DESC, s.at ASC LIMIT 1",
+                [pr],
+            )?;
+            let author = js::integer(ev.get("author"))
+                .filter(|a| *a > 0)
+                .or_else(|| sub.as_ref().map(|s| s.0))
+                .or_else(|| ctx.db.get::<i64>("SELECT author FROM intake WHERE pr = ? LIMIT 1", [pr]).ok().flatten());
+            if let Some(author) = author.filter(|a| *a > 0) {
+                let lease = sub.as_ref().filter(|s| s.0 == author).map(|s| s.1.as_str());
+                ctx.db.run(
+                    "INSERT INTO prs (pr, author, state, failing_since, lease, updated_at) VALUES (?, ?, 'closed', NULL, ?, ?)
+                     ON CONFLICT(pr) DO UPDATE SET state = CASE WHEN prs.state = 'merged' THEN prs.state ELSE 'closed' END, failing_since = NULL, updated_at = excluded.updated_at",
+                    params![pr, author, lease, now],
+                )?;
+            }
+        }
         let intake = ctx.db.get::<(String, String)>("SELECT id, state FROM intake WHERE pr = ?", [pr])?;
         if let Some((id, prior)) = intake.as_ref().filter(|i| i.1 != "redacted") {
             let next = if merged { "merged" } else { "withdrawn" };
@@ -767,7 +860,7 @@ fn pr_ended(ctx: &Ctx, ev: &Object, pr: i64, merged: bool, request_id: &str) -> 
 
 fn review_result(ctx: &Ctx, ev: &Object, reviewer: i64, subject: &str, request_id: &str) -> Res<Value> {
     let authors = ev.get("authors").and_then(Value::as_array).cloned().unwrap_or_default();
-    // `INSERT OR IGNORE` drops a null author. Anything else that is no whole number is refused (see PORTING.md, differences kept).
+    // `INSERT OR IGNORE` drops a null author. Anything else that is no whole number is refused.
     let ids = authors.iter().filter(|a| !a.is_null()).map(|a| js::integer(Some(a))).collect::<Option<Vec<i64>>>();
     let ids = ids.ok_or_else(|| Error::Internal("event: authors are not person IDs".into()))?;
     let matched = ev.get("matched").and_then(Value::as_bool);
@@ -810,18 +903,33 @@ pub fn verify_lease(ctx: &Ctx, lease: Option<&str>, holder: Option<&str>, findin
         "holder-mismatch".into()
     } else if suspended {
         "holder-suspended".into()
+    } else if lease_is_api_only_misalignment(ctx, &l)? {
+        "misalignment-verify-api-only".into()
     } else if finding.is_some_and(|f| !reserved.iter().any(|r| r == f)) {
         "finding-id-not-reserved".into()
     } else {
         "ok".into()
     };
-    let (subject, round) = ctx.db.get::<(Option<String>, Option<i64>)>("SELECT subject, subject_round FROM tasks WHERE id = ?", [&l.task])?.unwrap_or_default();
-    Ok(json!({
+    let (mut subject, round, targets) = ctx.db
+        .get::<(Option<String>, Option<i64>, String)>("SELECT subject, subject_round, targets FROM tasks WHERE id = ?", [&l.task])?
+        .unwrap_or((None, None, "[]".into()));
+    let task_targets = crate::util::strings(Some(&crate::util::parse_json(Some(&targets))));
+    if subject.is_none() && matches!(l.kind.as_str(), "reproduce" | "finding-review" | "object-review" | "statement-check") {
+        subject = task_targets
+            .iter()
+            .find(|t| ["FND-", "PRF-", "TVS-", "ADP-", "EXP-"].iter().any(|p| t.starts_with(p)))
+            .cloned();
+    }
+    let mut reply = json!({
         "lease": l.id, "valid": reason == "ok", "reason": reason, "state": l.state, "in_grace": grace, "holder": l.holder, "holder_tier": person.map_or("T0".into(), |p| p.0),
         "kind": l.kind, "task": l.task, "reserved_ids": reserved,
         // Issue 1166: the gate checks that each new record's ID was reserved to this lease or its holder.
         "holder_reserved_ids": ids_held_by(ctx, l.holder)?, "subject": subject, "subject_round": round,
-    }))
+    });
+    if !task_targets.is_empty() {
+        reply["task_targets"] = json!(task_targets);
+    }
+    Ok(reply)
 }
 
 fn ids_held_by(ctx: &Ctx, person: i64) -> Res<Vec<String>> {

@@ -4,12 +4,13 @@
 //   runs on the merge result (GitHub's test merge commit, or the merge group's commit), a second tarball. The per-PR
 //   GitHub cost stays at roughly thirteen calls (01 REQ-762 hygiene share).
 // - Labels are differential and never touch `triage:` or `gate:` (01 §7.4); no PR comments are ever posted.
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize, sep } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import type { Designation } from "../../../checker/src/auto-review.ts";
@@ -17,18 +18,19 @@ import { loadGovernance, loadRepo } from "../../../checker/src/loader.ts";
 import { loadPolicy, type Policy } from "../../../checker/src/policy.ts";
 import { validateContent } from "../../../checker/src/validate.ts";
 import { FOLLOW_UP_TREE_RULES } from "../../../checker/src/follow-ups.ts";
-import { RecordCache } from "../../../checker/src/record-cache.ts";
+import { LeanRecordCache } from "../../../checker/src/lean-records.ts";
+import type { RecordCache } from "../../../checker/src/record-cache.ts";
 import { err, type Issue } from "../../../checker/src/issues.ts";
 import type { GovernanceRoster, Tier } from "../../../checker/src/model.ts";
 import type { CommitInput, PrFile } from "../../../checker/src/pr.ts";
-import { BudgetExhaustedError, GitHubClient, RateLimitedError, effectivePrAuthor, type GhPull } from "../lib/github.ts";
+import { BudgetExhaustedError, GitHubClient, GitHubError, RateLimitedError, effectivePrAuthor, type Download, type GhPull } from "../lib/github.ts";
 import { TaskApiError, type TaskApiClient } from "../lib/task-api.ts";
 import { HttpAttemptTimeout, retryDelay, runHttpClient } from "../lib/http-attempt.ts";
 import type { Sleep } from "../lib/ports.ts";
-import { extractTarGz, safeRelative, type TarLimits } from "../lib/tar.ts";
+import { extractTarGz, safeRelative, type TarLimits, type TarPathFilter } from "../lib/tar.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import type { GithubPort, PrDetails, TaskApiPort } from "./handler.ts";
-import { ArchiveCheckout } from "./archive-checkout.ts";
+import { ArchiveCheckout, OverlayArchiveCheckout } from "./archive-checkout.ts";
 import { queuedHead } from "./queue-head.ts";
 
 /** Label namespaces the App may add or remove (01 §7.4). `triage:` is the orchestrator's, `gate:` maintainers'. */
@@ -184,16 +186,25 @@ export class StepTimes {
 
 /** Per handler, at most 128 × 64 KiB. Only complete, single regular-file selections from immutable PR heads. */
 export class HeadFileCache {
-  private readonly entries = new Map<string, { path: string; bytes: Buffer; executable: boolean }>();
+  private readonly entries = new Map<string, { bytes: Buffer; executable: boolean }>();
+  private readonly key = (sha: string, path: string) => `${sha}:${path}`;
 
   get(sha: string, path: string): Buffer | undefined {
-    const file = this.entries.get(sha);
-    return file?.path === path ? file.bytes : undefined;
+    const k = this.key(sha, path);
+    const file = this.entries.get(k);
+    if (!file) return undefined;
+    this.entries.delete(k); // refresh LRU recency on hit
+    this.entries.set(k, file);
+    return file.bytes;
   }
 
   getEntry(sha: string, path: string): { bytes: Buffer; executable: boolean } | undefined {
-    const file = this.entries.get(sha);
-    return file?.path === path ? { bytes: file.bytes, executable: file.executable } : undefined;
+    const k = this.key(sha, path);
+    const file = this.entries.get(k);
+    if (!file) return undefined;
+    this.entries.delete(k); // refresh LRU recency on hit
+    this.entries.set(k, file);
+    return { bytes: file.bytes, executable: file.executable };
   }
 
   remember(sha: string, path: string, abs: string, executable = false): void {
@@ -205,9 +216,118 @@ export class HeadFileCache {
 
   rememberBytes(sha: string, path: string, bytes: Buffer, executable = false): void {
     if (bytes.length > 64 * 1024) return;
-    this.entries.set(sha, { path, bytes, executable });
+    const k = this.key(sha, path);
+    this.entries.delete(k); // re-insert to mark most recently used
+    this.entries.set(k, { bytes, executable });
     if (this.entries.size > 128) this.entries.delete(this.entries.keys().next().value!);
   }
+}
+
+// Tarball downloads go straight to a redirect (codeload) after GitHub's API answers; that hop lives outside the
+// GitHubClient retry schedule. Under a burst of closed-PR events re-evaluating the same head (2026-12-17 21:32Z:
+// 52 codeload 429s on tarball b7efb8c7 in one minute) every invocation failed immediately, then Lambda retried the
+// whole event.
+// Retry here with bounded exponential backoff and equal jitter so concurrent failures spread out instead of
+// retrying in lockstep. Rate/budget errors are not transient and keep their identity.
+export const DOWNLOAD_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000];
+
+export interface DownloadRetryOptions {
+  readonly sleep?: Sleep;
+  readonly random?: () => number;
+  readonly delays?: readonly number[];
+}
+
+export function isTransientDownloadError(error: unknown): boolean {
+  if (error instanceof RateLimitedError || error instanceof BudgetExhaustedError) return false;
+  if (error instanceof GitHubError) return error.status === 403 || error.status === 408 || error.status === 429 || error.status >= 500;
+  if (error && typeof error === "object") {
+    const name = (error as { name?: unknown }).name;
+    return name === "TimeoutError" || name === "TypeError";
+  }
+  return false;
+}
+
+/** Effect workflow for `GitHubClient.downloadArchive` with jittered retries on transient redirect-hop failures. */
+export function downloadArchiveWithRetryEffect(
+  gh: Pick<GitHubClient, "downloadArchive">,
+  sha: string,
+  o: DownloadRetryOptions = {},
+): Effect.Effect<Download, unknown> {
+  const delays = o.delays ?? DOWNLOAD_RETRY_DELAYS_MS;
+  const random = o.random ?? Math.random;
+  return Effect.gen(function* () {
+    for (let attempt = 0; ; attempt++) {
+      const result = yield* Effect.result(Effect.tryPromise({ try: () => gh.downloadArchive(sha), catch: (error) => error }));
+      if (Result.isSuccess(result)) return result.success;
+      const error = result.failure;
+      if (attempt >= delays.length || !isTransientDownloadError(error)) return yield* Effect.fail(error);
+      const base = delays[attempt]!;
+      const unit = Math.max(0, Math.min(1, random()));
+      // 50%..100% of the base delay: exponential backoff with equal jitter.
+      const wait = Math.round(base * (0.5 + unit / 2));
+      yield* retryDelay(wait, o.sleep);
+    }
+  });
+}
+
+/**
+ * In-memory byte cap for `ArchiveCheckout` during merged-tree validation.
+ * `hygiene` runs with 10 GiB RAM (and `TreeValidation` keeps bodies off-heap in `LeanRecordCache`),
+ * while `.md`/`.yaml` content on `main` passed 1.15 GiB on 2026-12-19. Keeping the cap at 3 GiB avoids
+ * synchronous ~180k-file spills to `/tmp` (which take ~40s and risk `/tmp` ENOSPC on timed-out containers).
+ */
+export const VALIDATION_ARCHIVE_BYTE_LIMIT = 3 * 1024 * 1024 * 1024;
+
+/**
+ * Remove leaked `/tmp/validation-*`, `/tmp/tree-*`, and `/tmp/base-*` directories left behind if a previous Lambda
+ * invocation was SIGKILLed on timeout (skipping `Effect.acquireRelease` cleanup). Preserves any paths in `keep`.
+ * Best-effort; returns count of removed dirs.
+ */
+export function cleanupLeakedHygieneScratchDirs(scratchRoot = tmpdir(), keep?: ReadonlySet<string>): number {
+  let entries;
+  try {
+    entries = readdirSync(scratchRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    if (!ent.name.startsWith("validation-") && !ent.name.startsWith("tree-") && !ent.name.startsWith("base-")) continue;
+    const full = join(scratchRoot, ent.name);
+    if (keep?.has(full)) continue;
+    try {
+      rmSync(full, { recursive: true, force: true });
+      removed++;
+    } catch {
+      // best effort
+    }
+  }
+  return removed;
+}
+
+const VALIDATION_ROOT_PREFIXES: ReadonlySet<string> = new Set([
+  "baseline/",
+  "tasks/",
+  "findings/",
+  "reviews/",
+  "decisions/",
+  "leads/",
+  "graveyard/",
+  "graph/",
+  "web/",
+  "explainer/",
+  "proofs/",
+  "crosstest/",
+  "people/",
+  "governance/",
+  "campaigns/",
+]);
+
+/** Repository paths `loadRepo` / `validateContent` inspect; skips platform/site/rust-api/infra/docs/tests/scripts. */
+export function shouldKeepValidationPath(relPath: string): boolean {
+  const slash = relPath.indexOf("/");
+  return slash > 0 && VALIDATION_ROOT_PREFIXES.has(relPath.slice(0, slash + 1));
 }
 
 const defaultGetHeadFile = GitHubClient.prototype.getHeadFile;
@@ -225,9 +345,156 @@ function writeSingleHeadFile(targetDir: string, single: string, bytes: Buffer): 
   });
 }
 
+/** At most this many changed paths of a head are read through GraphQL instead of the REST or tarball path. */
+export const GRAPHQL_HEAD_FILES_MAX = 60;
+/** Paths per GraphQL query: keeps each query small while batches stay under the per-invocation call budget. */
+export const GRAPHQL_HEAD_FILES_BATCH = 20;
+
+interface GqlHeadFileEntry {
+  readonly mode?: number;
+  readonly object?: {
+    readonly byteSize?: number;
+    readonly isBinary?: boolean | null;
+    readonly isTruncated?: boolean;
+    readonly text?: string | null;
+  } | null;
+}
+
+type GqlFileEntry = GqlHeadFileEntry | null;
+
+/** True when an error is a GitHub rate-limit refusal (REST 429, retry-exhausted rate-limit/reader-refused 403, or GraphQL RATE_LIMITED). */
+export function isGitHubRateLimitError(e: unknown): boolean {
+  if (e instanceof RateLimitedError) return true;
+  if (e instanceof GitHubError) {
+    return e.graphqlType === "RATE_LIMITED"
+      || e.status === 429
+      || (e.status === 403 && (e.detail === "rate limited" || e.detail === "reader refused"));
+  }
+  return false;
+}
+
+/**
+ * Fetches `Commit.file(path)` entries for `paths` at `sha` in GraphQL batches of at most `GRAPHQL_HEAD_FILES_BATCH`.
+ * Returns undefined when the repository/commit is unavailable or a field is absent; rate-limit and call-budget
+ * errors propagate, as on the REST path; any other failure falls back.
+ */
+function graphqlFileEntries(
+  gh: Pick<GitHubClient, "graphqlEffect" | "repo">,
+  sha: string,
+  paths: readonly string[],
+): Effect.Effect<Map<string, GqlFileEntry> | undefined, unknown> {
+  const [owner, name] = gh.repo.split("/");
+  if (!owner || !name || paths.length === 0 || paths.length > GRAPHQL_HEAD_FILES_MAX) return Effect.succeed(undefined);
+  return Effect.gen(function* () {
+    const all = new Map<string, GqlFileEntry>();
+    for (let offset = 0; offset < paths.length; offset += GRAPHQL_HEAD_FILES_BATCH) {
+      const batch = paths.slice(offset, offset + GRAPHQL_HEAD_FILES_BATCH);
+      const vars = batch.map((_, i) => `$p${i}: String!`).join(", ");
+      const fields = batch
+        .map((_, i) => `f${i}: file(path: $p${i}) { mode object { ... on Blob { byteSize isBinary isTruncated text } } }`)
+        .join(" ");
+      const query = `query($owner: String!, $name: String!, $oid: GitObjectID!, ${vars}) { repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit { ${fields} } } } }`;
+      const variables: Record<string, unknown> = { owner, name, oid: sha };
+      batch.forEach((p, i) => { variables[`p${i}`] = p; });
+      const data = yield* gh.graphqlEffect<{ repository?: { object?: Record<string, GqlFileEntry> | null } | null }>(query, variables);
+      const commit = data?.repository?.object;
+      if (!commit) return undefined;
+      for (let i = 0; i < batch.length; i++) {
+        const key = `f${i}`;
+        if (!(key in commit)) return undefined;
+        all.set(batch[i]!, commit[key] ?? null);
+      }
+    }
+    return all;
+  }).pipe(
+    Effect.catchIf(
+      (e) => !(isGitHubRateLimitError(e) || e instanceof BudgetExhaustedError),
+      () => Effect.succeed(undefined),
+    ),
+  );
+}
+
+/**
+ * Contents and modes of `paths` at commit `sha` in GraphQL queries (`Commit.file`), with no tree listing and no
+ * tarball. A record directory holds tens of thousands of entries, so the REST mode lookup lists megabytes per file,
+ * and a multi-file PR downloaded and decompressed the whole repository.
+ *
+ * Returns undefined, so the caller takes its REST or tarball path, unless every file is shown to be exact: present,
+ * a regular `100644`/`100755` blob, not binary or truncated, and text whose UTF-8 encoding is exactly `byteSize` bytes
+ * with no U+FFFD (what GitHub substitutes for invalid UTF-8). Rate-limit and call-budget errors propagate, as on the
+ * REST path; any other failure falls back.
+ */
+export function graphqlHeadFiles(
+  gh: Pick<GitHubClient, "graphqlEffect" | "repo">,
+  sha: string,
+  paths: readonly string[],
+): Effect.Effect<Map<string, { bytes: Buffer; executable: boolean }> | undefined, unknown> {
+  return graphqlFileEntries(gh, sha, paths).pipe(
+    Effect.map((entries) => {
+      if (!entries) return undefined;
+      const out = new Map<string, { bytes: Buffer; executable: boolean }>();
+      for (const path of paths) {
+        const entry = entries.get(path);
+        const blob = entry?.object;
+        if (!entry || !blob || (entry.mode !== 0o100644 && entry.mode !== 0o100755)) return undefined;
+        if (blob.isBinary !== false || blob.isTruncated !== false || typeof blob.text !== "string") return undefined;
+        if (typeof blob.byteSize !== "number" || blob.text.includes("\uFFFD")) return undefined;
+        const bytes = Buffer.from(blob.text, "utf8");
+        if (bytes.length !== blob.byteSize) return undefined;
+        out.set(path, { bytes, executable: entry.mode === 0o100755 });
+      }
+      return out;
+    }),
+  );
+}
+
+/** Files added/modified (exact bytes) and deleted between the base and the test merge commit. */
+export interface MergeFileOverlay {
+  readonly addedOrModified: Map<string, Buffer>;
+  readonly deleted: Set<string>;
+}
+
+/**
+ * Post-merge changed paths at `merge.sha`: `entry === null` means the path is absent from the merge commit (deleted),
+ * and every present file must be an exact regular UTF-8 blob, as in `graphqlHeadFiles`. Any binary, truncated,
+ * non-regular, size-mismatched or U+FFFD entry returns undefined so the caller falls back to the merge tarball.
+ */
+export function graphqlMergeFiles(
+  gh: Pick<GitHubClient, "graphqlEffect" | "repo">,
+  sha: string,
+  paths: readonly string[],
+): Effect.Effect<MergeFileOverlay | undefined, unknown> {
+  return graphqlFileEntries(gh, sha, paths).pipe(
+    Effect.map((entries) => {
+      if (!entries || paths.length === 0) return undefined;
+      const addedOrModified = new Map<string, Buffer>();
+      const deleted = new Set<string>();
+      for (const path of paths) {
+        if (!entries.has(path)) return undefined;
+        const entry = entries.get(path);
+        if (entry === null) {
+          deleted.add(path);
+          continue;
+        }
+        if (entry === undefined) return undefined;
+        const blob = entry.object;
+        if (!blob || (entry.mode !== 0o100644 && entry.mode !== 0o100755)) return undefined;
+        if (blob.isBinary !== false || blob.isTruncated !== false || typeof blob.text !== "string") return undefined;
+        if (typeof blob.byteSize !== "number" || blob.text.includes("\uFFFD")) return undefined;
+        const bytes = Buffer.from(blob.text, "utf8");
+        if (bytes.length !== blob.byteSize) return undefined;
+        addedOrModified.set(path, bytes);
+      }
+      return { addedOrModified, deleted };
+    }),
+  );
+}
+
 export class HeadTrees {
   private readonly roots = new Map<string, Promise<string>>();
   private readonly heads = new Map<string, { paths: ReadonlySet<string>; root: Promise<string> }>();
+  /** Per validation SHA: one in-flight load shared by concurrent callers, cleared on settle. */
+  private readonly validationLoads = new Map<string, Promise<{ repo: ReturnType<typeof loadRepo>; issues: Issue[] }>>();
   /** Per head SHA: paths the tarball held as symlinks, hard links or other non-regular entries (never extracted). */
   private readonly specials = new Map<string, Set<string>>();
   /** Per head SHA: regular file paths carrying executable mode bits (`0o111`) in the archive. */
@@ -255,6 +522,26 @@ export class HeadTrees {
             this.specials.set(sha, new Set());
             this.executables.set(sha, cached.executable ? new Set([single]) : new Set());
             t?.count("head_file_cached");
+            return targetDir;
+          }
+        }
+        const apiPaths = paths && paths.size > 0 && paths.size <= GRAPHQL_HEAD_FILES_MAX && /^[a-f0-9]{40}$/.test(sha)
+            && [...paths].every((p) => p.length <= 512 && safeRelative(`repo/${p}`) === p)
+          ? [...paths]
+          : undefined;
+        if (apiPaths && typeof this.gh.graphqlEffect === "function") {
+          const lookup = graphqlHeadFiles(this.gh, sha, apiPaths);
+          const got = yield* (t ? t.timeEffect("head_files_graphql", lookup) : lookup);
+          if (got) {
+            const executable = new Set<string>();
+            for (const [path, f] of got) {
+              yield* writeSingleHeadFile(targetDir, path, f.bytes);
+              if (f.executable) executable.add(path);
+              this.headFiles?.rememberBytes(sha, path, f.bytes, f.executable);
+            }
+            this.specials.set(sha, new Set());
+            this.executables.set(sha, executable);
+            t?.count("head_files_graphql");
             return targetDir;
           }
         }
@@ -291,10 +578,11 @@ export class HeadTrees {
           }
         }
         t?.count("archives");
-        const download = port(() => this.gh.downloadArchive(sha));
+        const download = downloadArchiveWithRetryEffect(this.gh, sha, this.downloadRetry);
         const a = yield* (t ? t.timeEffect("archive", download) : download);
         // Includes streamed transfer and decompression even when we only write changed files.
-        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, paths, checkout?.add.bind(checkout)));
+        const filter: TarPathFilter | undefined = paths ?? (checkout ? shouldKeepValidationPath : undefined);
+        const unpack = port(() => extractTarGz(a.body, targetDir, this.limits, filter, checkout?.add.bind(checkout)));
         const r = yield* (t ? t.timeEffect(paths ? "extract_head" : "extract", unpack) : unpack);
         this.specials.set(sha, new Set(r.special));
         this.executables.set(sha, new Set(r.executable ?? []));
@@ -312,6 +600,21 @@ export class HeadTrees {
     },
   );
 
+  private async loadValidationFresh(sha: string, cache?: RecordCache): Promise<{ repo: ReturnType<typeof loadRepo>; issues: Issue[] }> {
+    const targetDir = join(this.scratch, `validation-${randomUUID()}`);
+    const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
+    const localIssues: Issue[] = [];
+    try {
+      await Effect.runPromise(this.extractEffect(sha, undefined, targetDir, checkout));
+      this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      const load = () => loadRepo(targetDir, localIssues, cache, undefined, checkout.source);
+      const repo = this.times ? this.times.timeSync("load", load) : load();
+      return { repo, issues: localIssues };
+    } finally {
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  }
+
   private readonly runLoadValidationRepo = Effect.fn("hygiene.headTrees.loadValidationRepo")(
     { self: this },
     function* (
@@ -319,7 +622,7 @@ export class HeadTrees {
       sha: string,
       issues: Issue[],
       cache?: RecordCache,
-    ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown, Scope.Scope> {
+    ): Effect.fn.Return<ReturnType<typeof loadRepo>, unknown> {
       const existing = this.roots.get(sha);
       if (existing) {
         const dir = yield* port(() => existing);
@@ -329,22 +632,32 @@ export class HeadTrees {
           catch: (e) => e,
         });
       }
-      const { dir, checkout } = yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          const targetDir = join(this.scratch, `validation-${randomUUID()}`);
-          return { dir: targetDir, checkout: new ArchiveCheckout(targetDir) };
-        }),
-        ({ dir: targetDir }) => Effect.sync(() => rmSync(targetDir, { recursive: true, force: true })),
-      );
-      yield* this.extractEffect(sha, undefined, dir, checkout);
-      this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
-      const load = () => loadRepo(dir, issues, cache, undefined, checkout.source);
-      return yield* Effect.try({
-        try: () => (this.times ? this.times.timeSync("load", load) : load()),
-        catch: (e) => e,
-      });
+      let pending = this.validationLoads.get(sha);
+      if (!pending) {
+        pending = this.loadValidationFresh(sha, cache);
+        this.validationLoads.set(sha, pending);
+        const clear = () => {
+          if (this.validationLoads.get(sha) === pending) this.validationLoads.delete(sha);
+        };
+        void pending.then(clear, clear);
+      }
+      const loaded = yield* Effect.tryPromise({ try: () => pending!, catch: (e) => e });
+      issues.push(...loaded.issues);
+      return loaded.repo;
     },
-    Effect.scoped,
+  );
+
+  private readonly runLoadBaseCheckout = Effect.fn("hygiene.headTrees.loadBaseCheckout")(
+    { self: this },
+    function* (this: HeadTrees, sha: string): Effect.fn.Return<ArchiveCheckout, unknown> {
+      const targetDir = join(this.scratch, `base-${sha.slice(0, 12)}-${randomUUID()}`);
+      const checkout = new ArchiveCheckout(targetDir, this.validationByteLimit);
+      yield* this.extractEffect(sha, undefined, targetDir, checkout);
+      this.times?.count(checkout.source ? "tree_memory" : "tree_spill");
+      // An unspilled ArchiveCheckout lives purely in RAM; remove the empty scratch dir immediately so it cannot leak.
+      if (checkout.source) rmSync(targetDir, { recursive: true, force: true });
+      return checkout;
+    },
   );
 
   constructor(
@@ -353,6 +666,8 @@ export class HeadTrees {
     private readonly limits?: TarLimits,
     readonly times?: StepTimes,
     private readonly headFiles?: HeadFileCache,
+    private readonly validationByteLimit = VALIDATION_ARCHIVE_BYTE_LIMIT,
+    private readonly downloadRetry?: DownloadRetryOptions,
   ) {}
 
   private extractEffect(sha: string, paths?: ReadonlySet<string>, dir?: string, checkout?: ArchiveCheckout): Effect.Effect<string, unknown> {
@@ -362,6 +677,11 @@ export class HeadTrees {
   /** Effect workflow that loads a validation repo for `sha` with scoped scratch-directory cleanup. */
   loadValidationRepoEffect(sha: string, issues: Issue[], cache?: RecordCache): Effect.Effect<ReturnType<typeof loadRepo>, unknown> {
     return this.runLoadValidationRepo(sha, issues, cache);
+  }
+
+  /** Extracts `sha` into a reusable in-memory validation checkout; callers own cleanup of `checkout.root`. */
+  loadBaseCheckoutEffect(sha: string): Effect.Effect<ArchiveCheckout, unknown> {
+    return this.runLoadBaseCheckout(sha);
   }
 
   /** A complete head already on disk (e.g. a conflict) needs no second download. */
@@ -423,6 +743,7 @@ export class HeadTrees {
     for (const p of all) void p.then((d) => rmSync(d, { recursive: true, force: true })).catch(() => {});
     this.heads.clear();
     this.roots.clear();
+    this.validationLoads.clear();
     this.specials.clear();
     this.executables.clear();
   }
@@ -439,9 +760,10 @@ const STATUS: Record<string, PrFile["status"]> = { added: "added", removed: "rem
 
 /**
  * Validation work kept by a warm instance between invocations (one per handler, like TrustedConfigLoader).
- * - `records`: parsed front matter and per-record checks by file text. Consecutive trees share almost every file, so
- *   a warm evaluation parses and checks only what changed (2026-12-13, Node 22, one core: 19.3 s to 1.2 s per tree,
- *   byte-identical issues, ~360 MB kept; peak memory over two trees fell from 2.8 to 1.8 GB).
+ * - `records`: parsed front matter and per-record checks via `LeanRecordCache` (SHA-256 content digests and an
+ *   unlinked body spool on disk instead of retaining raw file texts and Markdown bodies in V8 heap). Consecutive
+ *   trees share almost every file, so a warm evaluation parses and checks only what changed while keeping heap
+ *   usage bounded well inside `hygiene`'s 8 GiB RAM even as the repository grows past 700+ MiB.
  * - `results`: the full issue list of a tree already validated, by commit SHA, trusted policy and roster (by
  *   identity: TrustedConfigLoader keeps both objects while their files are unchanged), the live tiers (by content)
  *   and UTC day (eligibility exceptions expire by date). A retried or re-requested evaluation of the same tree skips
@@ -466,10 +788,84 @@ export function designationsKey(designations?: ReadonlyMap<string, Designation>)
     .digest("base64");
 }
 
+/**
+ * Warm-container cache of the extracted validation checkout for one base commit (`main`), bounded to a single
+ * entry. Concurrent requests for the same SHA share one extraction; a rejected load is evicted immediately so the
+ * next invocation retries. Replacing the entry or closing removes any scratch root and prevents late in-flight
+ * loads from repopulating the closed cache.
+ */
+export class BaseArchiveCache {
+  private entry: { sha: string; checkout: ArchiveCheckout } | undefined;
+  private readonly inFlight = new Map<string, Promise<ArchiveCheckout>>();
+  private closed = false;
+
+  /** The cached base checkout SHA, when one is loaded. */
+  get sha(): string | undefined {
+    return this.entry?.sha;
+  }
+
+  /** Active cached root path (when present), so scratch-dir cleanup never removes a live entry. */
+  get activeRoot(): string | undefined {
+    return this.entry?.checkout.root;
+  }
+
+  loadEffect(trees: HeadTrees, sha: string): Effect.Effect<ArchiveCheckout, unknown> {
+    if (this.entry?.sha === sha) return Effect.succeed(this.entry.checkout);
+    const existing = this.inFlight.get(sha);
+    if (existing) {
+      return Effect.tryPromise({ try: () => existing, catch: (e) => e });
+    }
+    const promise = this.load(trees, sha);
+    this.inFlight.set(sha, promise);
+    const clear = () => {
+      if (this.inFlight.get(sha) === promise) this.inFlight.delete(sha);
+    };
+    void promise.then(clear, clear);
+    return Effect.tryPromise({ try: () => promise, catch: (e) => e });
+  }
+
+  private async load(trees: HeadTrees, sha: string): Promise<ArchiveCheckout> {
+    const checkout = await Effect.runPromise(trees.loadBaseCheckoutEffect(sha));
+    if (!checkout.source || this.closed) {
+      rmSync(checkout.root, { recursive: true, force: true });
+      return checkout;
+    }
+    const previous = this.entry;
+    this.entry = { sha, checkout };
+    if (previous && previous.checkout !== checkout) rmSync(previous.checkout.root, { recursive: true, force: true });
+    return checkout;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.inFlight.clear();
+    if (this.entry) rmSync(this.entry.checkout.root, { recursive: true, force: true });
+    this.entry = undefined;
+  }
+}
+
 export class TreeValidation {
-  readonly records = new RecordCache();
+  readonly records: RecordCache;
+  readonly baseArchives = new BaseArchiveCache();
   private readonly results = new Map<string, { policy: Policy; governance: GovernanceRoster; issues: readonly Issue[] }>();
-  constructor(private readonly maxResults = 32, private readonly today: () => string = () => new Date().toISOString().slice(0, 10)) {}
+  constructor(
+    private readonly maxResults = 32,
+    private readonly today: () => string = () => new Date().toISOString().slice(0, 10),
+    spoolDir = tmpdir(),
+  ) {
+    this.records = new LeanRecordCache(spoolDir);
+  }
+
+  /** Release the underlying body spool and cached base checkout when this cache is no longer needed. */
+  close(): void {
+    this.baseArchives.close();
+    if (this.records instanceof LeanRecordCache) this.records.close();
+  }
+
+  /** UTC date (`YYYY-MM-DD`) used for both cache keying and submission-mode prior-work citation checks (#55940). */
+  currentDay(): string {
+    return this.today();
+  }
 
   get(
     sha: string,
@@ -522,7 +918,17 @@ export const validateHeadTreeEffect = Effect.fn("hygiene.validateHeadTree")(func
       : port(() => trees.loadValidationRepo(sha, issues, cache))
   );
   repo.governance = trusted.governance;
-  const check = () => validateContent(repo, trusted.policy, { tiers: o.tiers, designations: o.designations, cache });
+  const submissionDate = memo ? memo.currentDay() : new Date().toISOString().slice(0, 10);
+  const check = () =>
+    validateContent(repo, trusted.policy, {
+      tiers: o.tiers,
+      designations: o.designations,
+      cache,
+      // When `memo` caches full-tree issues per SHA+day across PRs in a merge group, keep submissionDate active on the
+      // whole tree (keepTreeIssues filters strictly to `paths`); without `memo`, restrict submission mode to `paths`.
+      ...(memo ? {} : { citationSubmissionPaths: new Set(paths) }),
+      submissionDate,
+    });
   const validated = yield* Effect.try({
     try: () => (t ? t.timeSync("validate", check) : check()),
     catch: (e) => e,
@@ -541,7 +947,7 @@ export async function validateHeadTree(
 }
 
 /** What merging the PR into its base gives: GitHub's test merge commit, a conflict, or a PR that is no longer open. */
-export type MergeResult = { state: "merged"; sha: string } | { state: "conflict" } | { state: "closed" };
+export type MergeResult = { state: "merged"; sha: string; baseSha?: string } | { state: "conflict" } | { state: "closed" };
 
 export interface MergeResultOptions {
   /** Reads of the PR before giving up (GitHub computes the test merge in the background). */
@@ -575,7 +981,7 @@ export const resolveMergeResultEffect = Effect.fn("hygiene.resolveMergeResult")(
     const sha = p.merge_commit_sha;
     if (p.mergeable !== true || typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return undefined;
     const parents = yield* port(() => gh.getCommitParents(sha));
-    if (parents.length === 2 && parents[1] === headSha) return { state: "merged", sha };
+    if (parents.length === 2 && parents[1] === headSha) return { state: "merged", sha, baseSha: parents[0] };
     return undefined;
   });
   const poll = Schedule.recurs(attempts - 1).pipe(
@@ -607,12 +1013,84 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
   trusted: TrustedConfig,
   pr: { number: number; head_sha: string },
   paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & {
+    groupSha?: string;
+    tiers?: ReadonlyMap<number, Tier>;
+    designations?: ReadonlyMap<string, Designation>;
+    memo?: TreeValidation;
+    overlayPaths?: readonly string[];
+    filesIncomplete?: boolean;
+  } = {},
 ): Effect.fn.Return<Issue[], unknown> {
   const v = { tiers: o.tiers, designations: o.designations, memo: o.memo };
+  const t = trees.times;
+  const memo = o.memo;
   if (o.groupSha) return yield* validateHeadTreeEffect(trees, trusted, o.groupSha, paths, v);
   const merge = yield* resolveMergeResultEffect(gh, pr.number, pr.head_sha, o);
-  if (merge.state === "merged") return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
+  if (merge.state === "merged") {
+    const known = memo?.get(merge.sha, trusted, o.tiers, o.designations);
+    if (known) {
+      t?.count("tree_cached");
+      return keepTreeIssues([...known], paths);
+    }
+    const baseSha = merge.baseSha;
+    const deltaPaths = o.overlayPaths ?? paths;
+    const overlayEligible = !o.filesIncomplete
+      && typeof baseSha === "string" && /^[0-9a-f]{40}$/.test(baseSha)
+      && deltaPaths.length > 0 && deltaPaths.length <= GRAPHQL_HEAD_FILES_MAX
+      && typeof gh.graphqlEffect === "function"
+      && deltaPaths.every((p) => p.length <= 512 && safeRelative(`repo/${p}`) === p);
+    if (overlayEligible && typeof baseSha === "string") {
+      const lookup = graphqlMergeFiles(gh, merge.sha, deltaPaths);
+      const got = yield* (t ? t.timeEffect("merge_files_graphql", lookup) : lookup);
+      if (got) {
+        const validateOverlay = (baseCheckout: ArchiveCheckout): Effect.Effect<Issue[] | undefined, unknown> =>
+          Effect.gen(function* () {
+            // A spilled base checkout has no in-memory source view; fall back to the merge tarball.
+            if (!baseCheckout.source) return undefined;
+            const root = baseCheckout.root;
+            const addedOrModified = new Map<string, Buffer>();
+            for (const [path, bytes] of got.addedOrModified) addedOrModified.set(normalize(join(root, path)), bytes);
+            const deleted = new Set<string>();
+            for (const path of got.deleted) deleted.add(normalize(join(root, path)));
+            const overlay = new OverlayArchiveCheckout(baseCheckout, addedOrModified, deleted);
+            const issues: Issue[] = [];
+            const cache = memo?.records;
+            const load = () => loadRepo(root, issues, cache, undefined, overlay);
+            const repo = yield* Effect.try({ try: () => (t ? t.timeSync("load", load) : load()), catch: (e) => e });
+            repo.governance = trusted.governance;
+            const submissionDate = memo ? memo.currentDay() : new Date().toISOString().slice(0, 10);
+            const check = () =>
+              validateContent(repo, trusted.policy, {
+                tiers: o.tiers,
+                designations: o.designations,
+                cache,
+                ...(memo ? {} : { citationSubmissionPaths: new Set(paths) }),
+                submissionDate,
+              });
+            const validated = yield* Effect.try({ try: () => (t ? t.timeSync("validate", check) : check()), catch: (e) => e });
+            issues.push(...validated);
+            memo?.set(merge.sha, trusted, issues, o.tiers, o.designations);
+            t?.count("base_tree_overlay");
+            return keepTreeIssues(issues, paths);
+          });
+        const result = memo
+          ? yield* Effect.gen(function* () {
+              const baseCheckout = yield* memo.baseArchives.loadEffect(trees, baseSha);
+              return yield* validateOverlay(baseCheckout);
+            })
+          : yield* Effect.gen(function* () {
+              const cache = new BaseArchiveCache();
+              return yield* Effect.gen(function* () {
+                const baseCheckout = yield* cache.loadEffect(trees, baseSha);
+                return yield* validateOverlay(baseCheckout);
+              }).pipe(Effect.ensuring(Effect.sync(() => cache.close())));
+            });
+        if (result) return result;
+      }
+    }
+    return yield* validateHeadTreeEffect(trees, trusted, merge.sha, paths, v);
+  }
   const issues = yield* validateHeadTreeEffect(trees, trusted, pr.head_sha, paths, v);
   if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
   return issues;
@@ -628,7 +1106,14 @@ export const validateMergeTreeEffect = Effect.fn("hygiene.validateMergeTree")(fu
  */
 export async function validateMergeTree(
   gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, pr: { number: number; head_sha: string }, paths: string[],
-  o: MergeResultOptions & { groupSha?: string; tiers?: ReadonlyMap<number, Tier>; designations?: ReadonlyMap<string, Designation>; memo?: TreeValidation } = {},
+  o: MergeResultOptions & {
+    groupSha?: string;
+    tiers?: ReadonlyMap<number, Tier>;
+    designations?: ReadonlyMap<string, Designation>;
+    memo?: TreeValidation;
+    overlayPaths?: readonly string[];
+    filesIncomplete?: boolean;
+  } = {},
 ): Promise<Issue[]> {
   return runHttpClient(validateMergeTreeEffect(gh, trees, trusted, pr, paths, o));
 }
@@ -647,13 +1132,28 @@ export function keepTreeIssues(issues: Issue[], paths: string[]): Issue[] {
 /** Extra attempts for a check-run post that failed without an HTTP response. */
 export const POST_NETWORK_RETRIES = 3;
 
+const VALID_REPO_RE = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+const PR_CHECK_EXTERNAL_ID_RE = /^pr:([1-9]\d{0,9})$/;
+
+function prChecksDetailsUrlFromRepo(repo: string | undefined, externalId: string): string | undefined {
+  if (!repo || !VALID_REPO_RE.test(repo)) return undefined;
+  const m = PR_CHECK_EXTERNAL_ID_RE.exec(externalId);
+  return m ? `https://github.com/${repo}/pull/${m[1]}/checks` : undefined;
+}
+
 /** Effect workflow that posts a completed check run with exponential retry on connection-level TypeError failures. */
 export const postCheckRunEffect = Effect.fn("hygiene.github.postCheckRun")(function* (
-  gh: Pick<GitHubClient, "createCheckRun">,
+  gh: Pick<GitHubClient, "createCheckRun"> & { readonly repo?: string },
   run: Parameters<GithubPort["postCheckRun"]>[0],
 ): Effect.fn.Return<void, unknown> {
   const completedAt = new Date(yield* Clock.currentTimeMillis).toISOString();
-  const body = { ...run, status: "completed" as const, completed_at: completedAt };
+  const detailsUrl = run.details_url ?? prChecksDetailsUrlFromRepo(gh.repo, run.external_id);
+  const body = {
+    ...run,
+    ...(detailsUrl ? { details_url: detailsUrl } : {}),
+    status: "completed" as const,
+    completed_at: completedAt,
+  };
   // A connection-level failure ("fetch failed": no HTTP response) is retried. Without this, one dropped connection
   // lost a merge group's result and the queue waited out check_response_timeout (2026-12-13). A duplicate completed
   // run is harmless: GitHub reads the newest run of a name. HTTP errors (rate limits, 4xx, 5xx) are not retried here.
@@ -665,11 +1165,23 @@ export const postCheckRunEffect = Effect.fn("hygiene.github.postCheckRun")(funct
   });
 });
 
-export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, event: NormalizedEvent): GithubPort {
+export function makeGithubPort(
+  gh: GitHubClient,
+  trees: HeadTrees,
+  trusted: TrustedConfig,
+  event: NormalizedEvent,
+  opts?: { prBrokerBotUserIds?: ReadonlySet<number> | readonly number[] },
+): GithubPort {
   const pulls = new Map<number, Promise<GhPull>>();
   const pull = (n: number) => {
     let p = pulls.get(n);
-    if (!p) pulls.set(n, (p = gh.getPr(n)));
+    if (!p) {
+      p = gh.getPr(n);
+      pulls.set(n, p);
+      void p.catch(() => {
+        if (pulls.get(n) === p) pulls.delete(n);
+      });
+    }
     return p;
   };
   const pullEffect = (n: number) => port(() => pull(n));
@@ -683,6 +1195,7 @@ export function makeGithubPort(gh: GitHubClient, trees: HeadTrees, trusted: Trus
       user: p.user,
       headRepoFullName: p.head.repo?.full_name,
       headRepoOwner: p.head.repo?.owner,
+      ...(opts?.prBrokerBotUserIds !== undefined ? { prBrokerBotUserIds: opts.prBrokerBotUserIds } : {}),
     });
     return { number: p.number, head_sha: p.head.sha, head_ref: p.head.ref, sameRepository, title: p.title, body: p.body, author_id, author_login, state: p.state, draft: Boolean(p.draft), changed_files: p.changed_files };
   });
@@ -861,6 +1374,14 @@ export interface SnapshotPerson {
   login: string;
   tier: Tier;
   maintainer?: boolean;
+  mergedCount?: number;
+  merged_count?: number;
+  tier_inputs?: {
+    accepted_outputs?: number;
+    matched_reviews?: number;
+    findings_accepted?: number;
+    [k: string]: unknown;
+  };
   /** Throughput profile in force (ADR 0020); `limits.open_prs` raises the gate's open-PR limit. */
   throughput?: { profile: string; expires: string; limits: { open_prs?: number | null } } | null;
 }
@@ -1146,39 +1667,81 @@ export function makeTaskApiPort(
   const postEventEffect = Effect.fn("hygiene.taskApi.postEvent")(function* (
     ev: Parameters<TaskApiPort["postEvent"]>[0],
   ): Effect.fn.Return<void, unknown> {
-    // Same webhook delivery → same internal delivery, so redeliveries are no-ops at the API.
-    const delivery = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-").slice(0, 100);
+    // Same webhook delivery, event, PR and evaluated head → same internal delivery, so redeliveries are no-ops at the
+    // API. One close webhook can evaluate several waiting PRs, so the source delivery alone is not unique. A digest
+    // suffix keeps distinct events distinct even when the readable prefix is truncated to the 100-character limit.
+    const base = `${event.delivery}-hyg`.replace(/[^A-Za-z0-9-]/g, "-");
+    const digest = createHash("sha256")
+      .update(JSON.stringify([event.delivery, ev.type ?? null, ev.pr ?? null, ev.head_sha ?? null]))
+      .digest("hex")
+      .slice(0, 16);
+    const delivery = `${base.slice(0, 100 - 1 - digest.length)}-${digest}`;
     yield* port(() => writeApi.postEvent(ev, delivery));
   });
 
+  const oldestPrsCache = new Map<string, number[]>();
+
   const personEffect = Effect.fn("hygiene.taskApi.person")(function* (
     id: number,
-  ): Effect.fn.Return<{ tier: Tier; open_prs: number; open_prs_limit?: number }, unknown> {
+    prNumber?: number,
+  ): Effect.fn.Return<{ tier: Tier; open_prs: number; open_prs_limit?: number; open_pr_rank?: number }, unknown> {
     const p = (yield* readPeopleEffect()).get(id);
     if (!p) return yield* Effect.fail(new PersonNotFoundError(id));
+    const tp = p.throughput;
+    const now = yield* Clock.currentTimeMillis;
+    const tpActive = tp && (!tp.expires || Date.parse(tp.expires) > now);
+    const open_prs_limit = tpActive ? tp.limits.open_prs : undefined;
+    const tierLimit = trusted.policy?.tiers?.tiers?.[p.tier]?.open_prs ?? 0;
+    const effectiveLimit = Math.max(tierLimit, open_prs_limit ?? 0);
+    // Cover at least `effectiveLimit + 100` oldest open issues/PRs (min 3 pages = 300, max 25 pages = 2500).
+    const maxPages = Math.max(3, Math.min(25, Math.ceil((effectiveLimit + 100) / 100)));
+    const listOldest = () => {
+      const cacheKey = `${p.login}:${maxPages}`;
+      const hit = oldestPrsCache.get(cacheKey);
+      if (hit) return Effect.succeed(hit);
+      return port(() => gh.listOpenPrNumbers(p.login, undefined, maxPages)).pipe(
+        Effect.tap((nums) => Effect.sync(() => { oldestPrsCache.set(cacheKey, nums); })),
+      );
+    };
     // The open-PR cap applies only at admission. Queue reconciliation must not depend on Search.
     // After a closed PR (the re-run for the author's waiting PRs) the count is read from the issues listing:
     // the search index may still count the PR that closed a moment ago, and the waiting PR would fail again.
     // The open-PR cap is admission-only. An unknown GitHub count is a retryable author-unverified hold, never a
     // fail-open zero that would admit a PR over the cap. For a valid login the issues listing is the fallback.
-    const countFromListing = () =>
-      port(() => gh.listOpenPrNumbers(p.login)).pipe(Effect.map((nums) => nums.length));
-    const open_prs = event.merge_group || event.workflow_run?.event === "merge_group"
-      ? 0
-      : event.kind === "pull_request.closed" && LOGIN.test(p.login)
-        ? yield* countFromListing()
-        : yield* port(() => gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`)).pipe(
-            Effect.catch(() =>
-              LOGIN.test(p.login)
-                ? countFromListing()
-                : Effect.fail(new Error("open-pr count unavailable")),
-            ),
-          );
-    const tp = p.throughput;
-    const now = yield* Clock.currentTimeMillis;
-    const tpActive = tp && (!tp.expires || Date.parse(tp.expires) > now);
-    const open_prs_limit = tpActive ? tp.limits.open_prs : undefined;
-    return typeof open_prs_limit === "number" ? { tier: p.tier, open_prs, open_prs_limit } : { tier: p.tier, open_prs };
+    let open_prs: number;
+    let listedNums: number[] | undefined;
+    if (event.merge_group || event.workflow_run?.event === "merge_group") {
+      open_prs = 0;
+    } else if (event.kind === "pull_request.closed" && LOGIN.test(p.login)) {
+      listedNums = yield* listOldest();
+      open_prs = listedNums.length;
+    } else {
+      const searched = yield* Effect.result(port(() => gh.searchIssuesCount(`repo:${gh.repo} is:pr is:open author:${p.login}`)));
+      if (Result.isSuccess(searched)) {
+        open_prs = searched.success;
+      } else if (LOGIN.test(p.login)) {
+        listedNums = yield* listOldest();
+        open_prs = listedNums.length;
+      } else {
+        return yield* Effect.fail(new Error("open-pr count unavailable"));
+      }
+    }
+    let open_pr_rank: number | undefined;
+    if (prNumber !== undefined && open_prs > effectiveLimit && effectiveLimit > 0 && LOGIN.test(p.login)) {
+      const nums = listedNums ?? (yield* Effect.result(listOldest()).pipe(
+        Effect.map((r) => (Result.isSuccess(r) ? r.success : undefined)),
+      ));
+      if (nums) {
+        const idx = nums.indexOf(prNumber);
+        if (idx >= 0) open_pr_rank = idx + 1;
+      }
+    }
+    return {
+      tier: p.tier,
+      open_prs,
+      ...(typeof open_prs_limit === "number" ? { open_prs_limit } : {}),
+      ...(open_pr_rank !== undefined ? { open_pr_rank } : {}),
+    };
   });
 
   const approversEffect = Effect.fn("hygiene.taskApi.approvers")(function* (
@@ -1214,7 +1777,7 @@ export function makeTaskApiPort(
       return verifyLeasePatiently(() => api.heldIds(holder), sleep, LEASE_RETRY_WAITS_MS, lookupDeadlineAt);
     },
     postEvent: (ev) => Effect.runPromise(postEventEffect(ev)),
-    person: (id) => runHttpClient(personEffect(id)),
+    person: (id, prNumber) => runHttpClient(personEffect(id, prNumber)),
     approvers: (pr, ids, subject) => runHttpClient(approversEffect(pr, ids, subject)),
   };
 }
